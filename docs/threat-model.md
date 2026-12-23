@@ -1,0 +1,59 @@
+# Threat model
+
+What ceeauth is to defend, against whom, and where. "Built" is in the code now. "Phase N" is planned in
+[decision 0001](decisions/0001-foundations.md) and **not there yet**: an application cannot rely on it.
+
+## What is protected
+
+Accounts (who can act as a user), passwords (also for the other sites where the same one is used), session and
+one-time tokens, and whether a person has an account at all.
+
+## Who attacks
+
+| Attacker | Can | Cannot, by assumption |
+|---|---|---|
+| A client on the internet | send any request, many at once, from many addresses | read the server's memory or storage |
+| Somebody with a list of leaked passwords | try them, slowly, from many addresses | |
+| A thief of the database | read every row, now or in an old backup | change rows, read the process |
+| Another site the user visits | make the browser send requests | read the replies |
+| Somebody with a stolen cookie | act as that session | |
+| Somebody who reads an old mailbox | use links that are sent there | |
+
+Not defended against: whoever runs code in the server's process or can write to its database, malware on the user's
+device, and a mailbox that the attacker reads at the time of a reset (a second factor, phase 3, will help there).
+
+## Threats and defences
+
+| Threat | Defence | State |
+|---|---|---|
+| Stolen database: tokens | only SHA-256 digests of random tokens are stored | store built; making the tokens is phase 1 |
+| Stolen database: passwords | Argon2id, 19 MiB and two passes | hash built; its use is phase 1 |
+| Session used after logout, password change or disabling | sessions are rows; those methods remove them | built |
+| Login finishing after the password changed | the epoch, checked by `createSession` | built |
+| One-time token used twice, or by two requests at once | used up in the transaction that acts on it | built |
+| Reset link sent to an address the user has left | refused when stored, ended when the address changes | built |
+| Token for one purpose used for another | the purpose is part of the lookup | built |
+| Session that never ends | idle and absolute limits; use does not move the absolute one | built |
+| Another user's session ended by guessing its name | `endSessionOf` takes the user too | built |
+| Session fixation | a new token at login | store built; phase 1 |
+| Password guessing, credential stuffing | throttles by account and by address, in the store that all processes share | arithmetic and store built; phase 1 |
+| Locking somebody out on purpose | throttles slow down and never lock | phase 1 |
+| Finding out who has an account | same words, and a hash is computed for unknown addresses too | phase 1 |
+| Exhausting memory or threads with logins | a limit on hashes at once, and throttling before hashing | phase 1 |
+| Account made in advance with the victim's address | verifying an address must not keep a password or session made by whoever did not prove it; a reset ends every session | reset built; the rest is phase 1 |
+| CSRF | tokens that belong to a session, `SameSite` cookies | phase 2 |
+| Cookie read by script or over plain HTTP | `HttpOnly`, `Secure`, `__Host-` | phase 2 |
+| Stolen password | TOTP, then passkeys | phases 3 and 4 |
+| Taking an account through another provider | never joined by an unverified address | phase 5 |
+
+## Known limits
+
+- **Nobody outside has reviewed any of this,** Argon2id included.
+- The second half of Argon2id's first pass, and later passes, read memory at places that depend on the password. That
+  is the algorithm, chosen to cost attackers more; a neighbour who sees the cache might learn something.
+- A request that traps does not run its `drop`s, so secrets it held stay in memory until that is used again.
+- An audit event can be lost: it is written after what it tells of, and its failure stops nothing.
+- ceetls, CeeSafe's TLS library, says it has had no outside review. ceeauth does not use it; an application that
+  serves HTTPS with it has that risk as well.
+- `MemoryStore` is for tests and development: worker processes do not share it, so neither sessions nor throttles hold
+  across them.

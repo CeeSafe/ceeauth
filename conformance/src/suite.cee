@@ -1,0 +1,642 @@
+// The rules of `AuthStore`, as checks that any store can be put through. A store's own tests call `Conformance.run`
+// with a maker of empty stores; its tests need nothing else to show that it keeps the interface's promises.
+import ceeauth;
+
+/// Makes the stores to check.
+public interface StoreMaker {
+    /// A store with nothing in it, which no other check is using.
+    async fn empty(borrow this) -> Result<Box<dyn AuthStore + Send + Share>, TestFailure>;
+}
+
+/// The checks.
+public struct Conformance {
+    /// How many rules there are.
+    public fn count() -> u32 => 17;
+
+    /// Checks every rule, each on a store of its own; fails at the first one broken, with its name.
+    public async fn run(maker: borrow dyn StoreMaker) -> Result<void, TestFailure> {
+        for (n in 0..Conformance.count()) {
+            let store = await maker.empty()?;
+            match (await Conformance.check(n, store)) {
+                Ok() => {}
+                Err(e) => { return Err(named(ruleName(n), borrow e)); }
+            }
+        }
+        return Ok();
+    }
+
+    /// Checks rule `n`, below `count()`, on `store`, which must be empty.
+    public async fn check(n: u32, store: borrow Box<dyn AuthStore + Send + Share>) -> Result<void, TestFailure> {
+        match (n) {
+            0 => { return await accounts(store); }
+            1 => { return await deletedUsers(store); }
+            2 => { return await changedPasswords(store); }
+            3 => { return await upgradedHashes(store); }
+            4 => { return await disabledUsers(store); }
+            5 => { return await openedSessions(store); }
+            6 => { return await sessionTimes(store); }
+            7 => { return await renewedSessions(store); }
+            8 => { return await endedSessions(store); }
+            9 => { return await listedSessions(store); }
+            10 => { return await tokens(store); }
+            11 => { return await verifiedEmails(store); }
+            12 => { return await resetPasswords(store); }
+            13 => { return await throttles(store); }
+            14 => { return await events(store); }
+            15 => { return await purges(store); }
+            16 => { return await races(store); }
+            _ => { return Check.fail("no such rule"); }
+        }
+    }
+}
+
+fn ruleName(n: u32) -> StringView => match (n) {
+    0 => "accounts",
+    1 => "deletedUsers",
+    2 => "changedPasswords",
+    3 => "upgradedHashes",
+    4 => "disabledUsers",
+    5 => "openedSessions",
+    6 => "sessionTimes",
+    7 => "renewedSessions",
+    8 => "endedSessions",
+    9 => "listedSessions",
+    10 => "tokens",
+    11 => "verifiedEmails",
+    12 => "resetPasswords",
+    13 => "throttles",
+    14 => "events",
+    15 => "purges",
+    16 => "races",
+    _ => "?",
+};
+
+/// `e` with the name of the rule it broke before it.
+fn named(rule: StringView, e: borrow TestFailure) -> TestFailure {
+    var text = Vector<u8>.create();
+    let whole = text.extend(rule.bytes()).isOk() && text.extend(": ".bytes()).isOk() &&
+        text.extend(e.message.view()).isOk();
+    return if (whole) TestFailure { message: text } else TestFailure.create(rule);
+}
+
+/// The value of a store's answer, or its error as a failure.
+fn ok<T>(r: Result<T, StoreError>) -> Result<T, TestFailure> => r.mapErr((e) => TestFailure.create(match (e) {
+    StoreError.Unavailable => "the store failed: Unavailable",
+    StoreError.Corrupt => "the store failed: Corrupt",
+    StoreError.OutOfMemory => "the store failed: OutOfMemory",
+}));
+
+fn text(t: StringView) -> Result<String, TestFailure> =>
+    String.from(t).mapErr((e) => TestFailure.create("out of memory"));
+
+/// The digest named `n`.
+fn digest(n: u8) -> Digest => Digest { bytes: [n; 32] };
+
+/// A user who has verified nothing, with the password hash `old`.
+fn person(n: u64, email: StringView) -> Result<User, TestFailure> => Ok(User {
+    id: Id.fromU64(n),
+    email: text(email)?,
+    emailVerifiedAt: null,
+    passwordHash: Some(text("old")?),
+    disabled: false,
+    epoch: 0,
+    createdAt: 1000,
+});
+
+/// Adds `person(n, email)`.
+async fn add(store: borrow dyn AuthStore, n: u64, email: StringView) -> Result<Id, TestFailure> {
+    let made = ok(await store.createUser(person(n, email)?))?;
+    Check.isTrue(made == Created.Done, "a new user is created")?;
+    return Ok(Id.fromU64(n));
+}
+
+/// The user, who must exist.
+async fn user(store: borrow dyn AuthStore, id: Id) -> Result<User, TestFailure> {
+    match (ok(await store.userById(id))?) {
+        Some(u) => { return Ok(u); }
+        null => { return Err(TestFailure.create("the user is gone")); }
+    }
+}
+
+/// A session of `owner` with the token and the name `n`, opened at 1000, good until 2000 unused and 5000 at most.
+fn visit(owner: Id, n: u8) -> Result<Session, TestFailure> => Ok(Session {
+    token: digest(n),
+    id: Id.fromU64(n as u64),
+    user: owner,
+    device: text("a browser")?,
+    createdAt: 1000,
+    authenticatedAt: 1000,
+    seenAt: 1000,
+    idleUntil: 2000,
+    expiresAt: 5000,
+});
+
+/// Opens `visit(owner, n)` at the epoch `epoch`.
+async fn open(store: borrow dyn AuthStore, owner: Id, n: u8, epoch: u64) -> Result<void, TestFailure> =>
+    Check.isTrue(ok(await store.createSession(visit(owner, n)?, epoch))?, "a session opens");
+
+/// Whether the session with the token `n` is live at `now`.
+async fn live(store: borrow dyn AuthStore, n: u8, now: i64) -> Result<bool, TestFailure> =>
+    Ok(ok(await store.session(digest(n), now))?.isSome());
+
+/// Keeps the token `n` of `owner`, good until 5000.
+async fn give(
+    store: borrow dyn AuthStore,
+    owner: Id,
+    n: u8,
+    purpose: Purpose,
+    email: StringView,
+) -> Result<bool, TestFailure> {
+    let token = OneTimeToken { token: digest(n), user: owner, purpose: purpose, email: text(email)?, expiresAt: 5000 };
+    return ok(await store.putToken(token));
+}
+
+/// Whether the token `n` is good for `purpose` at `now`.
+async fn good(store: borrow dyn AuthStore, n: u8, purpose: Purpose, now: i64) -> Result<bool, TestFailure> =>
+    Ok(ok(await store.tokenOwner(digest(n), purpose, now))?.isSome());
+
+/// Checks that the user's password hash is `hash`.
+fn hasHash(u: borrow User, hash: StringView) -> Result<void, TestFailure> {
+    match (borrow u.passwordHash) {
+        Some(h) => { return Check.equalText(hash, h.view()); }
+        null => { return Check.fail("the user has no password"); }
+    }
+}
+
+async fn accounts(store: borrow dyn AuthStore) -> Result<void, TestFailure> {
+    let full = User {
+        id: Id { bytes: [255u8; 16] },
+        email: text("zoë@example.org")?,
+        emailVerifiedAt: Some(1700000000123),
+        passwordHash: Some(text("$argon2id$v=19$m=19456,t=2,p=1$c2FsdA$aGFzaA")?),
+        disabled: false,
+        epoch: 7,
+        createdAt: 1600000000456,
+    };
+    Check.isTrue(ok(await store.createUser(full))? == Created.Done, "a user is created")?;
+    let kept = await user(store, Id { bytes: [255u8; 16] })?;
+    Check.equalText("zoë@example.org", kept.email.view())?;
+    Check.isTrue(kept.emailVerifiedAt == Some(1700000000123), "emailVerifiedAt is kept")?;
+    hasHash(borrow kept, "$argon2id$v=19$m=19456,t=2,p=1$c2FsdA$aGFzaA")?;
+    Check.equalU64(7, kept.epoch)?;
+    Check.equalI64(1600000000456, kept.createdAt)?;
+    Check.isFalse(kept.disabled, "the user is enabled")?;
+
+    var bare = person(1, "a@example.org")?;
+    bare.passwordHash = null;
+    Check.isTrue(ok(await store.createUser(bare))? == Created.Done, "a user without a password is created")?;
+    let found = ok(await store.userByEmail("a@example.org"))? ?? {
+        return Check.fail("a user is found by address");
+    };
+    Check.isTrue(found.id == Id.fromU64(1), "by address, the right user is found")?;
+    Check.isTrue(found.passwordHash.isNull(), "no password stays no password")?;
+    Check.isTrue(found.emailVerifiedAt.isNull(), "an address not verified stays so")?;
+
+    let sameEmail = ok(await store.createUser(person(2, "a@example.org")?))?;
+    Check.isTrue(sameEmail == Created.Taken, "an address is taken once")?;
+    Check.isTrue(ok(await store.userById(Id.fromU64(2)))?.isNull(), "a refused user is not there")?;
+    let sameId = ok(await store.createUser(person(1, "b@example.org")?))?;
+    Check.isTrue(sameId == Created.Taken, "an id is taken once")?;
+    Check.isTrue(ok(await store.userByEmail("b@example.org"))?.isNull(), "a refused address is free")?;
+
+    // Bytes, not a collation: another case, a trailing space and a wildcard are other addresses.
+    Check.isTrue(ok(await store.userByEmail("A@example.org"))?.isNull(), "case matters to a store")?;
+    Check.isTrue(ok(await store.userByEmail("a@example.org "))?.isNull(), "a trailing space matters")?;
+    Check.isTrue(ok(await store.userByEmail("%"))?.isNull(), "an address is not a pattern")?;
+    let _ = await add(store, 3, "A@example.org")?;
+    let _ = await add(store, 4, "o'brien\"; --@example.org")?;
+    let quoted = ok(await store.userByEmail("o'brien\"; --@example.org"))? ?? {
+        return Check.fail("an address with quotes is found");
+    };
+    return Check.isTrue(quoted.id == Id.fromU64(4), "quotes are part of an address");
+}
+
+async fn deletedUsers(store: borrow dyn AuthStore) -> Result<void, TestFailure> {
+    let a = await add(store, 1, "a@x")?;
+    let b = await add(store, 2, "b@x")?;
+    await open(store, a, 1, 0)?;
+    await open(store, b, 2, 0)?;
+    Check.isTrue(await give(store, a, 3, Purpose.ResetPassword, "a@x")?, "a token is kept")?;
+    Check.isTrue(ok(await store.deleteUser(a))?, "a user is deleted")?;
+    Check.isFalse(ok(await store.deleteUser(a))?, "a user is deleted once")?;
+    Check.isTrue(ok(await store.userById(a))?.isNull(), "a deleted user is gone")?;
+    Check.isFalse(await live(store, 1, 1000)?, "a deleted user's session ends")?;
+    Check.isFalse(await good(store, 3, Purpose.ResetPassword, 1000)?, "a deleted user's token ends")?;
+    Check.isTrue(await live(store, 2, 1000)?, "another user's session stays")?;
+    // The address is free, and whoever takes it gets nothing of the user before.
+    let _ = await add(store, 3, "a@x")?;
+    return Ok();
+}
+
+async fn changedPasswords(store: borrow dyn AuthStore) -> Result<void, TestFailure> {
+    let a = await add(store, 1, "a@x")?;
+    let b = await add(store, 2, "b@x")?;
+    await open(store, a, 1, 0)?;
+    await open(store, a, 2, 0)?;
+    await open(store, b, 3, 0)?;
+    Check.isTrue(await give(store, a, 4, Purpose.ResetPassword, "a@x")?, "a token is kept")?;
+    Check.isTrue(await give(store, a, 5, Purpose.VerifyEmail, "a@x")?, "a token is kept")?;
+
+    Check.isFalse(ok(await store.setPassword(a, 1, "new", null))?, "another epoch changes nothing")?;
+    let before = await user(store, a)?;
+    hasHash(borrow before, "old")?;
+    Check.equalU64(0, before.epoch)?;
+    Check.isTrue(await live(store, 1, 1000)?, "a refused change ends no session")?;
+    Check.isFalse(ok(await store.setPassword(Id.fromU64(9), 0, "new", null))?, "nobody's password changes")?;
+
+    Check.isTrue(ok(await store.setPassword(a, 0, "new", Some(digest(2))))?, "the password changes")?;
+    let after = await user(store, a)?;
+    hasHash(borrow after, "new")?;
+    Check.equalU64(1, after.epoch)?;
+    Check.isFalse(await live(store, 1, 1000)?, "the other sessions end")?;
+    Check.isTrue(await live(store, 2, 1000)?, "the session kept stays")?;
+    Check.isTrue(await live(store, 3, 1000)?, "another user's session stays")?;
+    Check.isFalse(await good(store, 4, Purpose.ResetPassword, 1000)?, "a reset token ends")?;
+    Check.isTrue(await good(store, 5, Purpose.VerifyEmail, 1000)?, "a verification token stays")?;
+    Check.isTrue(ok(await store.setPassword(a, 1, "newer", null))?, "the password changes again")?;
+    return Check.isFalse(await live(store, 2, 1000)?, "with none kept, every session ends");
+}
+
+async fn upgradedHashes(store: borrow dyn AuthStore) -> Result<void, TestFailure> {
+    let a = await add(store, 1, "a@x")?;
+    await open(store, a, 1, 0)?;
+    Check.isFalse(ok(await store.upgradePasswordHash(a, "other", "new"))?, "another hash is not replaced")?;
+    Check.isFalse(ok(await store.upgradePasswordHash(a, "OLD", "new"))?, "a hash's case matters")?;
+    hasHash(borrow await user(store, a)?, "old")?;
+    Check.isTrue(ok(await store.upgradePasswordHash(a, "old", "new"))?, "the hash is replaced")?;
+    let after = await user(store, a)?;
+    hasHash(borrow after, "new")?;
+    Check.equalU64(0, after.epoch)?;
+    Check.isTrue(await live(store, 1, 1000)?, "the sessions stay")?;
+    var bare = person(2, "b@x")?;
+    bare.passwordHash = null;
+    Check.isTrue(ok(await store.createUser(bare))? == Created.Done, "a user is created")?;
+    return Check.isFalse(ok(await store.upgradePasswordHash(Id.fromU64(2), "", "new"))?, "no hash is none to replace");
+}
+
+async fn disabledUsers(store: borrow dyn AuthStore) -> Result<void, TestFailure> {
+    let a = await add(store, 1, "a@x")?;
+    let b = await add(store, 2, "b@x")?;
+    await open(store, a, 1, 0)?;
+    await open(store, b, 2, 0)?;
+    Check.isTrue(await give(store, a, 3, Purpose.ResetPassword, "a@x")?, "a token is kept")?;
+    Check.isTrue(await give(store, a, 4, Purpose.VerifyEmail, "a@x")?, "a token is kept")?;
+    Check.isFalse(ok(await store.setDisabled(Id.fromU64(9), true))?, "nobody is not disabled")?;
+    Check.isTrue(ok(await store.setDisabled(a, true))?, "a user is disabled")?;
+    let off = await user(store, a)?;
+    Check.isTrue(off.disabled, "the user is disabled")?;
+    Check.isFalse(await live(store, 1, 1000)?, "their session ends")?;
+    Check.isTrue(await live(store, 2, 1000)?, "another user's session stays")?;
+    Check.isFalse(await good(store, 3, Purpose.ResetPassword, 1000)?, "their reset token ends")?;
+    Check.isFalse(await good(store, 4, Purpose.VerifyEmail, 1000)?, "their verification token ends")?;
+    Check.isFalse(ok(await store.createSession(visit(a, 5)?, off.epoch))?, "they get no session")?;
+    Check.isFalse(await give(store, a, 6, Purpose.ResetPassword, "a@x")?, "they get no token")?;
+    Check.isTrue(ok(await store.setDisabled(a, false))?, "a user is enabled")?;
+    let on = await user(store, a)?;
+    Check.isFalse(on.disabled, "the user is enabled")?;
+    Check.isFalse(await live(store, 1, 1000)?, "an old session does not come back")?;
+    Check.isFalse(ok(await store.createSession(visit(a, 7)?, 0))?, "a login from before opens nothing")?;
+    return await open(store, a, 8, on.epoch);
+}
+
+async fn openedSessions(store: borrow dyn AuthStore) -> Result<void, TestFailure> {
+    let a = await add(store, 1, "a@x")?;
+    Check.isFalse(ok(await store.createSession(visit(Id.fromU64(9), 1)?, 0))?, "nobody gets no session")?;
+    Check.isFalse(ok(await store.createSession(visit(a, 1)?, 1))?, "another epoch opens nothing")?;
+    Check.isFalse(await live(store, 1, 1000)?, "a refused session is not there")?;
+    let opened = Session {
+        token: digest(200),
+        id: Id { bytes: [254u8; 16] },
+        user: a,
+        device: text("Zoë's phone; \"x\"")?,
+        createdAt: 1700000000001,
+        authenticatedAt: 1700000000002,
+        seenAt: 1700000000003,
+        idleUntil: 1700000001004,
+        expiresAt: 1700000002005,
+    };
+    Check.isTrue(ok(await store.createSession(opened, 0))?, "a session opens")?;
+    let s = ok(await store.session(digest(200), 1700000000003))? ?? { return Check.fail("the session is there"); };
+    Check.isTrue(s.token == digest(200), "token is kept")?;
+    Check.isTrue(s.id == Id { bytes: [254u8; 16] }, "id is kept")?;
+    Check.isTrue(s.user == a, "user is kept")?;
+    Check.equalText("Zoë's phone; \"x\"", s.device.view())?;
+    Check.equalI64(1700000000001, s.createdAt)?;
+    Check.equalI64(1700000000002, s.authenticatedAt)?;
+    Check.equalI64(1700000000003, s.seenAt)?;
+    Check.equalI64(1700000001004, s.idleUntil)?;
+    Check.equalI64(1700000002005, s.expiresAt)?;
+    return Check.isFalse(await live(store, 201, 1700000000003)?, "another token opens nothing");
+}
+
+async fn sessionTimes(store: borrow dyn AuthStore) -> Result<void, TestFailure> {
+    let a = await add(store, 1, "a@x")?;
+    await open(store, a, 1, 0)?;
+    Check.isTrue(await live(store, 1, 1999)?, "a session is live before idleUntil")?;
+    Check.isFalse(await live(store, 1, 2000)?, "a session is over at idleUntil")?;
+    Check.isFalse(ok(await store.touchSession(digest(1), 2000, 9000))?, "a use does not bring it back")?;
+    Check.isFalse(await live(store, 1, 2000)?, "it is still over")?;
+
+    Check.isTrue(ok(await store.touchSession(digest(1), 1500, 2500))?, "a live session is used")?;
+    Check.isTrue(await live(store, 1, 2499)?, "a use makes it last")?;
+    // An earlier request that finishes later takes nothing back.
+    Check.isTrue(ok(await store.touchSession(digest(1), 1400, 2400))?, "an earlier use is noted")?;
+    let s = ok(await store.session(digest(1), 2499))? ?? { return Check.fail("idleUntil does not go back"); };
+    Check.equalI64(1500, s.seenAt)?;
+    Check.equalI64(2500, s.idleUntil)?;
+
+    Check.isTrue(ok(await store.touchSession(digest(1), 2000, 9000))?, "a live session is used")?;
+    Check.isTrue(await live(store, 1, 4999)?, "a session is live before expiresAt")?;
+    Check.isFalse(await live(store, 1, 5000)?, "a session is over at expiresAt, however used")?;
+    Check.isFalse(ok(await store.touchSession(digest(1), 5000, 9000))?, "a use does not bring it back")?;
+    return Check.isFalse(ok(await store.touchSession(digest(9), 1000, 9000))?, "no session is not used");
+}
+
+async fn renewedSessions(store: borrow dyn AuthStore) -> Result<void, TestFailure> {
+    let a = await add(store, 1, "a@x")?;
+    await open(store, a, 1, 0)?;
+    await open(store, a, 2, 0)?;
+    Check.isTrue(ok(await store.renewSession(digest(1), digest(3), 1500))?, "a session is renewed")?;
+    Check.isFalse(await live(store, 1, 1500)?, "the old token opens nothing")?;
+    let s = ok(await store.session(digest(3), 1500))? ?? { return Check.fail("the new token opens the session"); };
+    Check.isTrue(s.id == Id.fromU64(1), "the session is the same")?;
+    Check.equalI64(1500, s.authenticatedAt)?;
+    Check.equalI64(1000, s.createdAt)?;
+    Check.equalI64(5000, s.expiresAt)?;
+    Check.isFalse(ok(await store.renewSession(digest(1), digest(4), 1500))?, "an old token renews nothing")?;
+    Check.isFalse(ok(await store.renewSession(digest(2), digest(5), 2000))?, "a session that is over is not renewed")?;
+    return Check.isFalse(await live(store, 5, 1500)?, "a refused token opens nothing");
+}
+
+async fn endedSessions(store: borrow dyn AuthStore) -> Result<void, TestFailure> {
+    let a = await add(store, 1, "a@x")?;
+    let b = await add(store, 2, "b@x")?;
+    for (n in 1..5u8) {
+        await open(store, a, n, 0)?;
+    }
+    await open(store, b, 9, 0)?;
+    Check.isTrue(ok(await store.endSession(digest(1)))?, "a session ends")?;
+    Check.isFalse(ok(await store.endSession(digest(1)))?, "a session ends once")?;
+    Check.isFalse(await live(store, 1, 1000)?, "an ended session is over")?;
+    Check.isFalse(ok(await store.endSessionOf(b, Id.fromU64(2)))?, "a user does not end another's session")?;
+    Check.isTrue(await live(store, 2, 1000)?, "another's session stays")?;
+    Check.isTrue(ok(await store.endSessionOf(a, Id.fromU64(2)))?, "a user ends their own")?;
+    Check.isFalse(await live(store, 2, 1000)?, "the session named is over")?;
+    Check.equalU64(1, ok(await store.endSessions(a, Some(digest(3))))?)?;
+    Check.isTrue(await live(store, 3, 1000)?, "the session kept stays")?;
+    Check.isFalse(await live(store, 4, 1000)?, "the others end")?;
+    // Another user's token keeps nothing of this one's.
+    Check.equalU64(1, ok(await store.endSessions(a, Some(digest(9))))?)?;
+    Check.equalU64(0, ok(await store.endSessions(a, null))?)?;
+    return Check.isTrue(await live(store, 9, 1000)?, "another user's session stays");
+}
+
+async fn listedSessions(store: borrow dyn AuthStore) -> Result<void, TestFailure> {
+    let a = await add(store, 1, "a@x")?;
+    let b = await add(store, 2, "b@x")?;
+    for (n in 1..5u8) {
+        await open(store, a, n, 0)?;
+    }
+    await open(store, b, 9, 0)?;
+    Check.isTrue(ok(await store.touchSession(digest(2), 1900, 3000))?, "a session is used")?;
+    Check.isTrue(ok(await store.touchSession(digest(1), 1800, 3000))?, "a session is used")?;
+    Check.isTrue(ok(await store.touchSession(digest(3), 1700, 3000))?, "a session is used")?;
+    Check.equalU64(4, ok(await store.sessionsOf(a, 1999))?.length as u64)?;
+    let listed = ok(await store.sessionsOf(a, 2000))?;
+    Check.equalU64(3, listed.length as u64)?;
+    Check.isTrue(listed[0].id == Id.fromU64(2), "the last used comes first")?;
+    Check.isTrue(listed[1].id == Id.fromU64(1), "then the one before it")?;
+    Check.isTrue(listed[2].id == Id.fromU64(3), "then the one before that")?;
+    return Check.equalU64(0, ok(await store.sessionsOf(Id.fromU64(7), 1000))?.length as u64);
+}
+
+async fn tokens(store: borrow dyn AuthStore) -> Result<void, TestFailure> {
+    let a = await add(store, 1, "a@x")?;
+    let b = await add(store, 2, "b@x")?;
+    Check.isFalse(await give(store, Id.fromU64(9), 1, Purpose.ResetPassword, "c@x")?, "nobody gets no token")?;
+    Check.isTrue(await give(store, a, 1, Purpose.ResetPassword, "a@x")?, "a token is kept")?;
+    Check.isTrue(await give(store, b, 2, Purpose.ResetPassword, "b@x")?, "a token is kept")?;
+    Check.isTrue(await give(store, a, 3, Purpose.VerifyEmail, "a@x")?, "a token is kept")?;
+    let owner = ok(await store.tokenOwner(digest(1), Purpose.ResetPassword, 4999))?;
+    Check.isTrue(owner == Some(a), "a token is its user's")?;
+    Check.isTrue(await good(store, 1, Purpose.ResetPassword, 4999)?, "looking does not use it up")?;
+    Check.isFalse(await good(store, 1, Purpose.ResetPassword, 5000)?, "a token is over at expiresAt")?;
+    Check.isFalse(await good(store, 1, Purpose.VerifyEmail, 1000)?, "a token has one purpose")?;
+    Check.isFalse(await good(store, 3, Purpose.ResetPassword, 1000)?, "a token has one purpose")?;
+    // The wrong method leaves a token alone.
+    let wrong = ok(await store.verifyEmail(digest(1), 1000))?;
+    Check.isTrue(wrong == Verified.BadToken, "a reset token verifies nothing")?;
+    let none = ok(await store.resetPassword(digest(3), "new", 1000))?;
+    Check.isTrue(none.isNull(), "a verification token resets nothing")?;
+    Check.isTrue(await good(store, 1, Purpose.ResetPassword, 1000)?, "the token is still good")?;
+    Check.isTrue(await good(store, 3, Purpose.VerifyEmail, 1000)?, "the token is still good")?;
+
+    // A reset that was asked for before the address changed must not be stored after it.
+    Check.isFalse(await give(store, a, 5, Purpose.ResetPassword, "old@x")?, "a reset goes to the user's address only")?;
+    Check.isFalse(await good(store, 5, Purpose.ResetPassword, 1000)?, "the refused token is not there")?;
+    Check.isTrue(await good(store, 1, Purpose.ResetPassword, 1000)?, "a refused token replaces none")?;
+
+    Check.isTrue(await give(store, a, 4, Purpose.ResetPassword, "a@x")?, "a second token is kept")?;
+    Check.isFalse(await good(store, 1, Purpose.ResetPassword, 1000)?, "it replaces the first")?;
+    Check.isTrue(await good(store, 4, Purpose.ResetPassword, 1000)?, "it is good")?;
+    Check.isTrue(await good(store, 3, Purpose.VerifyEmail, 1000)?, "another purpose's token stays")?;
+    return Check.isTrue(await good(store, 2, Purpose.ResetPassword, 1000)?, "another user's token stays");
+}
+
+async fn verifiedEmails(store: borrow dyn AuthStore) -> Result<void, TestFailure> {
+    let a = await add(store, 1, "a@x")?;
+    let b = await add(store, 2, "b@x")?;
+    Check.isTrue(await give(store, a, 1, Purpose.VerifyEmail, "a@x")?, "a token is kept")?;
+    Check.isTrue(await give(store, a, 2, Purpose.ResetPassword, "a@x")?, "a token is kept")?;
+    let late = ok(await store.verifyEmail(digest(1), 5000))?;
+    Check.isTrue(late == Verified.BadToken, "a token that is over verifies nothing")?;
+    Check.isTrue((await user(store, a)?).emailVerifiedAt.isNull(), "nothing is verified")?;
+    let first = ok(await store.verifyEmail(digest(1), 3000))?;
+    Check.isTrue(first == Verified.Done(a), "the address is verified")?;
+    Check.isTrue((await user(store, a)?).emailVerifiedAt == Some(3000), "when is kept")?;
+    let again = ok(await store.verifyEmail(digest(1), 3000))?;
+    Check.isTrue(again == Verified.BadToken, "a token is good once")?;
+    Check.isTrue(await good(store, 2, Purpose.ResetPassword, 3000)?, "the same address: the reset token stays")?;
+
+    // A new address: it is the user's from the moment they prove it, and not before.
+    Check.isTrue(await give(store, a, 3, Purpose.VerifyEmail, "new@x")?, "a token is kept")?;
+    Check.equalText("a@x", (await user(store, a)?).email.view())?;
+    let moved = ok(await store.verifyEmail(digest(3), 4000))?;
+    Check.isTrue(moved == Verified.Done(a), "the new address is verified")?;
+    let after = await user(store, a)?;
+    Check.equalText("new@x", after.email.view())?;
+    Check.isTrue(after.emailVerifiedAt == Some(4000), "when is kept")?;
+    Check.isTrue(ok(await store.userByEmail("a@x"))?.isNull(), "the old address is free")?;
+    Check.isFalse(await good(store, 2, Purpose.ResetPassword, 4000)?, "the old address's reset token ends")?;
+
+    // An address that somebody took in the meantime.
+    Check.isTrue(await give(store, a, 4, Purpose.VerifyEmail, "b@x")?, "a token is kept")?;
+    let taken = ok(await store.verifyEmail(digest(4), 4000))?;
+    Check.isTrue(taken == Verified.Taken, "another's address is not given away")?;
+    Check.equalText("new@x", (await user(store, a)?).email.view())?;
+    Check.equalText("b@x", (await user(store, b)?).email.view())?;
+    Check.isTrue((await user(store, b)?).emailVerifiedAt.isNull(), "the other's address is not verified by it")?;
+    return Check.isFalse(await good(store, 4, Purpose.VerifyEmail, 4000)?, "the token is used up");
+}
+
+async fn resetPasswords(store: borrow dyn AuthStore) -> Result<void, TestFailure> {
+    let a = await add(store, 1, "a@x")?;
+    let b = await add(store, 2, "b@x")?;
+    await open(store, a, 1, 0)?;
+    await open(store, b, 2, 0)?;
+    Check.isTrue(await give(store, a, 3, Purpose.ResetPassword, "a@x")?, "a token is kept")?;
+    Check.isTrue(ok(await store.resetPassword(digest(3), "new", 5000))?.isNull(), "a token that is over is refused")?;
+    Check.isTrue(ok(await store.resetPassword(digest(4), "new", 1000))?.isNull(), "an unknown token is refused")?;
+    hasHash(borrow await user(store, a)?, "old")?;
+    Check.isTrue(await live(store, 1, 1000)?, "a refused reset ends no session")?;
+
+    let whose = ok(await store.resetPassword(digest(3), "new", 1500))?;
+    Check.isTrue(whose == Some(a), "the password is reset")?;
+    let after = await user(store, a)?;
+    hasHash(borrow after, "new")?;
+    Check.equalU64(1, after.epoch)?;
+    Check.isTrue(after.emailVerifiedAt == Some(1500), "the token came by the address, so it is verified")?;
+    Check.isFalse(await live(store, 1, 1500)?, "every session ends")?;
+    Check.isTrue(await live(store, 2, 1500)?, "another user's session stays")?;
+    hasHash(borrow await user(store, b)?, "old")?;
+    Check.isTrue(ok(await store.resetPassword(digest(3), "newer", 1500))?.isNull(), "a token is good once")?;
+    hasHash(borrow await user(store, a)?, "new")?;
+
+    Check.isTrue(await give(store, a, 5, Purpose.ResetPassword, "a@x")?, "a token is kept")?;
+    Check.isTrue(ok(await store.resetPassword(digest(5), "newer", 1800))? == Some(a), "it is reset again")?;
+    return Check.isTrue((await user(store, a)?).emailVerifiedAt == Some(1500), "the first proof's time stays");
+}
+
+async fn throttles(store: borrow dyn AuthStore) -> Result<void, TestFailure> {
+    let pace = Pace { intervalMs: 1000, burst: 3 };
+    for (n in 0..3u32) {
+        Check.equalU64(0, ok(await store.takeTry(digest(1), pace, 10000))?)?;
+    }
+    Check.equalU64(1000, ok(await store.takeTry(digest(1), pace, 10000))?)?;
+    Check.equalU64(400, ok(await store.takeTry(digest(1), pace, 10600))?)?;
+    // What was refused took nothing.
+    Check.equalU64(0, ok(await store.takeTry(digest(1), pace, 11000))?)?;
+    Check.equalU64(1000, ok(await store.takeTry(digest(1), pace, 11000))?)?;
+    Check.equalU64(0, ok(await store.takeTry(digest(2), pace, 11000))?)?;
+    ok(await store.forgetTries(digest(1)))?;
+    ok(await store.forgetTries(digest(1)))?;
+    for (n in 0..3u32) {
+        Check.equalU64(0, ok(await store.takeTry(digest(1), pace, 11000))?)?;
+    }
+    return Check.equalU64(1000, ok(await store.takeTry(digest(1), pace, 11000))?);
+}
+
+async fn events(store: borrow dyn AuthStore) -> Result<void, TestFailure> {
+    let a = await add(store, 1, "a@x")?;
+    ok(await store.record(Event { at: 5, kind: EventKind.UserCreated, user: Some(a), address: text("192.0.2.1")? }))?;
+    ok(await store.record(Event { at: 6, kind: EventKind.LoginFailed, user: null, address: text("::1")? }))?;
+    ok(await store.record(Event { at: 7, kind: EventKind.LoggedIn, user: Some(Id.fromU64(2)), address: text("")? }))?;
+    // At the same millisecond as the next one: the order is that of recording.
+    ok(await store.record(Event { at: 8, kind: EventKind.LoggedIn, user: Some(a), address: text("")? }))?;
+    ok(await store.record(Event { at: 8, kind: EventKind.LoggedOut, user: Some(a), address: text("")? }))?;
+    let last = ok(await store.eventsOf(a, 2))?;
+    Check.equalU64(2, last.length as u64)?;
+    Check.isTrue(last[0].kind == EventKind.LoggedOut, "the last recorded comes first")?;
+    Check.isTrue(last[1].kind == EventKind.LoggedIn, "then the one before it")?;
+    Check.isTrue(ok(await store.deleteUser(a))?, "the user is deleted")?;
+    let all = ok(await store.eventsOf(a, 100))?;
+    Check.equalU64(3, all.length as u64)?;
+    Check.isTrue(all[2].kind == EventKind.UserCreated, "a deleted user's events stay")?;
+    Check.isTrue(all[2].user == Some(a), "with whose they were")?;
+    Check.equalI64(5, all[2].at)?;
+    return Check.equalText("192.0.2.1", all[2].address.view());
+}
+
+async fn purges(store: borrow dyn AuthStore) -> Result<void, TestFailure> {
+    let a = await add(store, 1, "a@x")?;
+    await open(store, a, 1, 0)?;
+    await open(store, a, 2, 0)?;
+    Check.isTrue(ok(await store.touchSession(digest(2), 1500, 4000))?, "a session is used")?;
+    Check.isTrue(await give(store, a, 3, Purpose.ResetPassword, "a@x")?, "a token is kept")?;
+    let pace = Pace { intervalMs: 1000, burst: 1 };
+    Check.equalU64(0, ok(await store.takeTry(digest(4), pace, 1000))?)?;
+    Check.equalU64(0, ok(await store.takeTry(digest(5), pace, 3000))?)?;
+    Check.equalU64(0, ok(await store.purge(1000))?)?;
+    // At 3000: the first session and the first throttle are over.
+    Check.equalU64(2, ok(await store.purge(3000))?)?;
+    Check.isTrue(await live(store, 2, 3000)?, "a live session stays")?;
+    Check.isTrue(await good(store, 3, Purpose.ResetPassword, 3000)?, "a good token stays")?;
+    Check.equalU64(1000, ok(await store.takeTry(digest(5), pace, 3000))?)?;
+    Check.equalU64(3, ok(await store.purge(5000))?)?;
+    Check.equalU64(0, ok(await store.purge(5000))?)?;
+    return Check.isTrue(ok(await store.userById(a))?.isSome(), "a user is never purged");
+}
+
+/// What several callers do at once.
+enum Move {
+    Register,
+    Change,
+    Renew,
+    Reset,
+    Verify,
+    Try,
+}
+
+/// Caller `n`'s try at `move`; whether it got what it asked for.
+async fn attempt(store: borrow dyn AuthStore, what: Move, n: u8) -> Result<bool, TestFailure> {
+    let a = Id.fromU64(1);
+    match (what) {
+        Move.Register => { return Ok(ok(await store.createUser(person(100 + n as u64, "new@x")?))? == Created.Done); }
+        Move.Change => { return ok(await store.setPassword(a, 0, "new", Some(digest(1)))); }
+        Move.Renew => { return ok(await store.renewSession(digest(1), digest(100 + n), 1000)); }
+        Move.Reset => { return Ok(ok(await store.resetPassword(digest(2), "newer", 1000))?.isSome()); }
+        Move.Verify => { return Ok(ok(await store.verifyEmail(digest(3), 1000))? != Verified.BadToken); }
+        Move.Try => {
+            return Ok(ok(await store.takeTry(digest(4), Pace { intervalMs: 1000, burst: 3 }, 1000))? == 0);
+        }
+    }
+}
+
+/// How many of eight callers at once get what they ask for.
+async fn winners(store: borrow Box<dyn AuthStore + Send + Share>, what: Move) -> Result<u64, TestFailure> {
+    let won = AtomicU64.create(0);
+    let count = borrow won;
+    await Async.scope(TestFailure.create("out of memory"), (s) => {
+        for (n in 0..8u8) {
+            s.spawnSend(async move () => {
+                if (await attempt(store, what, n)?) {
+                    let _ = count.fetchAdd(1);
+                }
+                return Ok();
+            });
+        }
+    })?;
+    return Ok(won.load());
+}
+
+async fn races(store: borrow Box<dyn AuthStore + Send + Share>) -> Result<void, TestFailure> {
+    let a = await add(store, 1, "a@x")?;
+    await open(store, a, 1, 0)?;
+    Check.equalU64(1, await winners(store, Move.Register)?)?;
+    Check.equalU64(1, await winners(store, Move.Change)?)?;
+    Check.equalU64(1, (await user(store, a)?).epoch)?;
+    Check.equalU64(1, await winners(store, Move.Renew)?)?;
+    Check.equalU64(1, ok(await store.sessionsOf(a, 1000))?.length as u64)?;
+    Check.isTrue(await give(store, a, 2, Purpose.ResetPassword, "a@x")?, "a token is kept")?;
+    Check.isTrue(await give(store, a, 3, Purpose.VerifyEmail, "a@x")?, "a token is kept")?;
+    Check.equalU64(1, await winners(store, Move.Reset)?)?;
+    Check.equalU64(2, (await user(store, a)?).epoch)?;
+    Check.equalU64(1, await winners(store, Move.Verify)?)?;
+    Check.equalU64(3, await winners(store, Move.Try)?)?;
+
+    // Logins that read the epoch before the password changes, finishing before, during and after the change: whichever
+    // comes first, none is left open.
+    await Async.scope(TestFailure.create("out of memory"), (s) => {
+        for (n in 0..8u8) {
+            s.spawnSend(async move () => {
+                if (n == 4) {
+                    Check.isTrue(ok(await store.setPassword(a, 2, "last", null))?, "the password changes")?;
+                } else {
+                    let _ = ok(await store.createSession(visit(a, 50 + n)?, 2))?;
+                }
+                return Ok();
+            });
+        }
+    })?;
+    return Check.equalU64(0, ok(await store.sessionsOf(a, 1000))?.length as u64);
+}

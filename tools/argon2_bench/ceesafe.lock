@@ -1,0 +1,21 @@
+# Written by ceesafec fetch (spec/tooling.md §4.3). Commit it with ceesafe.toml.
+
+[[package]]
+name = "bcrypt"
+source = "git+https://github.com/CeeSafe/CeeSafeLibs.git"
+commit = "ca0a13fec248bbe192f0b61b930c8b8259175eed"
+dir = "bcrypt"
+hash = "sha256:ba079e51a0ce87f622388f51b2133ee614c7d1de8d08666f6a123f8a7e28bb50"
+files = "sha256:3d0dc0c53c0b49b0c2d21d60a6137dda2d9557d430cd1732249f60bd4850d0b2"
+
+[[package]]
+name = "ceeauth_password"
+source = "path+../../password"
+
+[[package]]
+name = "sha256"
+source = "git+https://github.com/CeeSafe/CeeSafeLibs.git"
+commit = "ca0a13fec248bbe192f0b61b930c8b8259175eed"
+dir = "sha256"
+hash = "sha256:253e3f77a1cc0f1df446b32dfca671efc07a6e63de425209d7da0d64a0059b70"
+files = "sha256:cbfe3c127d9867309c6ac7aaa9cc50b3c415d25c8df521af5cab47215e72ac2e"

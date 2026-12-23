@@ -1,0 +1,10 @@
+[package]
+name = "argon2_bench"
+version = "0.1.0"
+kind = "executable"
+sources = ["src"]
+ceesafec = ">=0.95.121"
+
+[dependencies]
+ceeauth_password = { path = "../../password" }
+bcrypt = { git = "https://github.com/CeeSafe/CeeSafeLibs.git", rev = "ca0a13fec248bbe192f0b61b930c8b8259175eed", dir = "bcrypt" }

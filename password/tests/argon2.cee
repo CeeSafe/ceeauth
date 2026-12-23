@@ -1,0 +1,144 @@
+// Argon2id against RFC 9106 and against the reference implementation.
+
+/// The bytes that `hex` writes.
+fn bytesOf(hex: StringView) -> Result<Vector<u8>, TestFailure> {
+    var out = Vector<u8>.create();
+    let text = hex.bytes();
+    for (i in 0..text.length / 2) {
+        let byte = nibble(text[i * 2]) * 16 + nibble(text[i * 2 + 1]);
+        out.push(byte).mapErr((e) => TestFailure.create("out of memory"))?;
+    }
+    return Ok(out);
+}
+
+fn nibble(c: u8) -> u8 => if (c >= 97) c - 87 else c - 48;
+
+/// `n` bytes: `first`, and then each `step` more than the last, modulo 256.
+fn ramp(n: usize, step: usize, first: usize) -> Result<Vector<u8>, TestFailure> {
+    var out = Vector<u8>.create();
+    for (i in 0..n) {
+        out.push(truncate<u8>(i * step + first)).mapErr((e) => TestFailure.create("out of memory"))?;
+    }
+    return Ok(out);
+}
+
+fn hashed(r: Result<void, Argon2Error>) -> Result<void, TestFailure> =>
+    r.mapErr((e) => TestFailure.create("no hash was made"));
+
+@test
+fn theVectorOfRfc9106() -> Result<void, TestFailure> {
+    var tag = [0u8; 32];
+    let cost = Argon2Cost { memoryKiB: 32, passes: 3, lanes: 4 };
+    let password = [1u8; 32];
+    let salt = [2u8; 16];
+    let secret = [3u8; 8];
+    let data = [4u8; 12];
+    hashed(Argon2id.derive(cost, password[..], salt[..], secret[..], data[..], mut tag[..]))?;
+    let wanted = bytesOf("0d640df58d78766c08c037a34a8b53c9d01ef0452d75b65eb52520e96b01e659")?;
+    return Check.equalBytes(wanted.view(), tag[..]);
+}
+
+/// Compares the SHA-256 of a hash with that of the one `argon2-cffi` 25.1.0 (the reference implementation) makes.
+fn agrees(
+    cost: Argon2Cost,
+    password: usize,
+    salt: usize,
+    size: usize,
+    sha256: StringView,
+) -> Result<void, TestFailure> {
+    let p = ramp(password, 7, 1)?;
+    let s = ramp(salt, 3, 5)?;
+    var out = ramp(size, 0, 0)?;
+    hashed(Argon2id.derive(cost, p.view(), s.view(), [][..], [][..], out.viewMut()))?;
+    let wanted = bytesOf(sha256)?;
+    let got = Sha256.of(out.view());
+    return Check.equalBytes(wanted.view(), got[..]);
+}
+
+@test
+fn theReferenceImplementationAgrees() -> Result<void, TestFailure> {
+    agrees(
+        Argon2Cost { memoryKiB: 8, passes: 1, lanes: 1 },
+        0,
+        8,
+        4,
+        "3fae864a527f44a1c870577215f798c6ed07b1202a6122ad5e14f2ccb640ce39",
+    )?;
+    agrees(
+        Argon2Cost { memoryKiB: 9, passes: 1, lanes: 1 },
+        1,
+        8,
+        32,
+        "8eabeeb7900971bffea9a86fd03eeccd14ae48e53daa96921869c5ae28d212b7",
+    )?;
+    agrees(
+        Argon2Cost { memoryKiB: 19456, passes: 2, lanes: 1 },
+        8,
+        16,
+        32,
+        "e08de9fffc54eebc1ec89bd1710501eadaddd5caa043c73235eae0f55599f590",
+    )?;
+    agrees(
+        Argon2Cost { memoryKiB: 64, passes: 3, lanes: 4 },
+        17,
+        16,
+        64,
+        "51b92c0c1d590e51381308d4f0b42295dd2115f82376e56d1799c28dc1d459ab",
+    )?;
+    agrees(
+        Argon2Cost { memoryKiB: 100, passes: 2, lanes: 3 },
+        127,
+        16,
+        65,
+        "b35d9b418098819659a1540192048fd96d528528789532e93d758a68bf5baec3",
+    )?;
+    agrees(
+        Argon2Cost { memoryKiB: 1100, passes: 1, lanes: 1 },
+        128,
+        16,
+        96,
+        "8106475c688f899acd67cae63a83bf58b033ef9c1705d86806c328b794159010",
+    )?;
+    agrees(
+        Argon2Cost { memoryKiB: 1100, passes: 3, lanes: 2 },
+        129,
+        32,
+        128,
+        "d52d7aed5373acbb0467f29d2fe37186030f242ff63f4e9e093fe96163b8b183",
+    )?;
+    agrees(
+        Argon2Cost { memoryKiB: 2048, passes: 1, lanes: 1 },
+        300,
+        16,
+        1000,
+        "69ff4f0e6827a763a102a4d2863fe7cd51b4570a59ac5609e268286386ae5072",
+    )?;
+    return agrees(
+        Argon2Cost { memoryKiB: 4099, passes: 2, lanes: 5 },
+        64,
+        16,
+        24,
+        "3cd2ebece22a092b21db4e18aac7fbdb1c7f7deb4e2059ca055ab137c8662603",
+    );
+}
+
+/// Checks that a hash with this cost, salt length and output length is refused.
+fn refused(cost: Argon2Cost, salt: usize, size: usize) -> Result<void, TestFailure> {
+    let s = ramp(salt, 1, 0)?;
+    var out = ramp(size, 0, 0)?;
+    match (Argon2id.derive(cost, "password".bytes(), s.view(), [][..], [][..], out.viewMut())) {
+        Ok() => { return Check.fail("a hash was made"); }
+        Err(e) => { return Check.isTrue(e == Argon2Error.BadParameters, "the parameters are refused"); }
+    }
+}
+
+@test
+fn parametersOutOfRangeAreRefused() -> Result<void, TestFailure> {
+    refused(Argon2Cost { memoryKiB: 7, passes: 1, lanes: 1 }, 16, 32)?;
+    refused(Argon2Cost { memoryKiB: 31, passes: 1, lanes: 4 }, 16, 32)?;
+    refused(Argon2Cost { memoryKiB: 64, passes: 0, lanes: 1 }, 16, 32)?;
+    refused(Argon2Cost { memoryKiB: 64, passes: 1, lanes: 0 }, 16, 32)?;
+    refused(Argon2Cost { memoryKiB: 0xFFFFFFFF, passes: 1, lanes: 0x1000000 }, 16, 32)?;
+    refused(Argon2Cost { memoryKiB: 64, passes: 1, lanes: 1 }, 7, 32)?;
+    return refused(Argon2Cost { memoryKiB: 64, passes: 1, lanes: 1 }, 16, 3);
+}

@@ -1,0 +1,46 @@
+// The arithmetic of a throttle, whose expected times are worked out by hand.
+
+/// Checks that the try is taken and leaves `until`.
+fn taken(until: i64, r: Result<i64, u64>) -> Result<void, TestFailure> {
+    match (r) {
+        Ok(next) => { return Check.equalI64(until, next); }
+        Err(_) => { return Check.fail("the try was refused"); }
+    }
+}
+
+/// Checks that the try is refused for `wait` milliseconds.
+fn refused(wait: u64, r: Result<i64, u64>) -> Result<void, TestFailure> {
+    match (r) {
+        Ok(_) => { return Check.fail("the try was taken"); }
+        Err(ms) => { return Check.equalU64(wait, ms); }
+    }
+}
+
+@test
+fn aBurstThenOneAnInterval() -> Result<void, TestFailure> {
+    let pace = Pace { intervalMs: 1000, burst: 3 };
+    taken(11000, Throttle.take(null, pace, 10000))?;
+    taken(12000, Throttle.take(Some(11000), pace, 10000))?;
+    taken(13000, Throttle.take(Some(12000), pace, 10000))?;
+    refused(1000, Throttle.take(Some(13000), pace, 10000))?;
+    refused(1, Throttle.take(Some(13000), pace, 10999))?;
+    taken(14000, Throttle.take(Some(13000), pace, 11000))?;
+    // Long after, every try is back.
+    return taken(91000, Throttle.take(Some(14000), pace, 90000));
+}
+
+@test
+fn aClockSetBackCostsAFullKeyAtMost() -> Result<void, TestFailure> {
+    let pace = Pace { intervalMs: 1000, burst: 3 };
+    return refused(1000, Throttle.take(Some(9000000), pace, 10000));
+}
+
+@test
+fn extremesDoNotOverflow() -> Result<void, TestFailure> {
+    let slow = Pace { intervalMs: 0xFFFFFFFF, burst: 65535 };
+    taken(0x7FFFFFFFFFFFFFFF, Throttle.take(null, slow, 0x7FFFFFFFFFFFFFFF))?;
+    refused(4294967295, Throttle.take(Some(0x7FFFFFFFFFFFFFFF), slow, 0))?;
+    // A pace of zeros is one of ones.
+    taken(6, Throttle.take(null, Pace { intervalMs: 0, burst: 0 }, 5))?;
+    return refused(1, Throttle.take(Some(6), Pace { intervalMs: 0, burst: 0 }, 5));
+}

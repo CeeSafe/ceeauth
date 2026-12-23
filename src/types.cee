@@ -1,0 +1,172 @@
+// What the library keeps: users, sessions, one-time tokens and events. Every time is in Unix milliseconds
+// (`Clock.unixMillis()`), and is given by the caller, so that tests choose it.
+
+/// The name of a user or of a session: 16 bytes, random unless the application has names of its own.
+@derive(Equal)
+public struct Id {
+    public bytes: [u8; 16];
+}
+
+impl Id {
+    /// A random id. An `Err` when the system has no random bytes to give.
+    public fn random() -> Result<Id, IoError> {
+        var bytes = [0u8; 16];
+        Random.fill(mut bytes[..])?;
+        return Ok(Id { bytes: bytes });
+    }
+
+    /// The id of a user the application numbers itself: `n`, big-endian, in the last 8 bytes.
+    public fn fromU64(n: u64) -> Id {
+        var bytes = [0u8; 16];
+        ByteOrder.writeU64BE(mut bytes[..], 8, n);
+        return Id { bytes: bytes };
+    }
+}
+
+/// The SHA-256 of a secret the client holds (a session's token, a reset link's), or of a throttle's key. A store is
+/// given this and never the secret, so one that is read by a thief opens no session.
+@derive(Equal)
+public struct Digest {
+    public bytes: [u8; 32];
+}
+
+impl Digest {
+    /// The digest of `secret`, which must have at least 128 random bits: a password's hash is not this.
+    public fn of(secret: Slice<u8>) -> Digest => Digest { bytes: Sha256.of(secret) };
+}
+
+/// An account.
+public struct User {
+    public id: Id;
+    /// The address, as the core normalised it. Two users never have the same one; stores compare its bytes.
+    public email: String;
+    /// When the user proved that the address is theirs; null: not yet.
+    public emailVerifiedAt: i64?;
+    /// The password's hash in PHC format or bcrypt's; null for a user who logs in another way.
+    public passwordHash: String?;
+    /// A disabled user has no session and gets none.
+    public disabled: bool;
+    /// Goes up whenever what the user logs in with changes. A login reads it with the password's hash and gives it
+    /// back to `AuthStore.createSession`, so a login that began before the change opens nothing after it.
+    public epoch: u64;
+    public createdAt: i64;
+}
+
+impl User {
+    /// A copy.
+    public fn copy(borrow this) -> Result<User, AllocError> {
+        let email = this.email.clone()?;
+        let hash: String? = match (borrow this.passwordHash) {
+            Some(h) => Some(h.clone()?),
+            null => null,
+        };
+        return Ok(User {
+            id: this.id,
+            email: email,
+            emailVerifiedAt: this.emailVerifiedAt,
+            passwordHash: hash,
+            disabled: this.disabled,
+            epoch: this.epoch,
+            createdAt: this.createdAt,
+        });
+    }
+}
+
+/// A login on one device.
+public struct Session {
+    /// The digest of the token in the client's cookie.
+    public token: Digest;
+    /// The session's name, which may be shown: it opens nothing, and stays when the token changes.
+    public id: Id;
+    public user: Id;
+    /// What the user calls the device by, such as its browser's name.
+    public device: String;
+    public createdAt: i64;
+    /// When the user last proved who they are, for actions that ask for a recent login.
+    public authenticatedAt: i64;
+    /// When the session was last used, as `touchSession` wrote it.
+    public seenAt: i64;
+    /// The session ends here unless it is used before.
+    public idleUntil: i64;
+    /// The session ends here however much it is used.
+    public expiresAt: i64;
+}
+
+impl Session {
+    /// Whether the session is still good at `now`: it is not at the very millisecond it ends.
+    public fn liveAt(borrow this, now: i64) -> bool => now < this.idleUntil && now < this.expiresAt;
+
+    /// A copy.
+    public fn copy(borrow this) -> Result<Session, AllocError> => Ok(Session {
+        token: this.token,
+        id: this.id,
+        user: this.user,
+        device: this.device.clone()?,
+        createdAt: this.createdAt,
+        authenticatedAt: this.authenticatedAt,
+        seenAt: this.seenAt,
+        idleUntil: this.idleUntil,
+        expiresAt: this.expiresAt,
+    });
+}
+
+/// What a one-time token is for. A token for one purpose is nothing for another.
+@derive(Equal)
+public enum Purpose {
+    /// Proves that `OneTimeToken.email` is the user's, which makes it their address if it was not.
+    VerifyEmail,
+    /// Lets its holder choose a new password.
+    ResetPassword,
+}
+
+/// A secret mailed to a user, good once.
+public struct OneTimeToken {
+    public token: Digest;
+    public user: Id;
+    public purpose: Purpose;
+    /// The address it was sent to.
+    public email: String;
+    public expiresAt: i64;
+}
+
+/// How fast something may be tried: `burst` times at once, and then once every `intervalMs`.
+public struct Pace {
+    /// From 1.
+    public intervalMs: u32;
+    /// From 1.
+    public burst: u16;
+}
+
+/// What happened, for the audit log.
+@derive(Equal)
+public enum EventKind {
+    UserCreated,
+    LoggedIn,
+    LoginFailed,
+    LoginThrottled,
+    LoggedOut,
+    SessionsRevoked,
+    PasswordChanged,
+    PasswordResetRequested,
+    PasswordReset,
+    EmailVerified,
+    UserDisabled,
+    UserEnabled,
+    UserDeleted,
+}
+
+/// A line of the audit log. It must hold no secret: no password, no token, not even one that was refused.
+public struct Event {
+    public at: i64;
+    public kind: EventKind;
+    /// Null when no account is known, as for a login to an address nobody has.
+    public user: Id?;
+    /// The client's network address, or empty.
+    public address: String;
+}
+
+impl Event {
+    /// A copy.
+    public fn copy(borrow this) -> Result<Event, AllocError> =>
+        Ok(Event { at: this.at, kind: this.kind, user: this.user, address: this.address.clone()? });
+}

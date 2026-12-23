@@ -1,0 +1,155 @@
+// Where accounts, sessions and tokens are kept.
+
+/// Why a store did not do what it was asked. What a caller has to tell apart (an address taken, a token used) is in
+/// each method's result instead.
+@derive(Equal)
+public enum StoreError {
+    /// The database could not be reached, or gave up. The change may or may not have been made.
+    Unavailable,
+    /// What is stored is not something this library wrote.
+    Corrupt,
+    OutOfMemory,
+}
+
+/// `StoreError.OutOfMemory`, for `mapErr`.
+public fn storeMemory(e: AllocError) -> StoreError => StoreError.OutOfMemory;
+
+/// What `createUser` did.
+@derive(Equal)
+public enum Created {
+    Done,
+    /// Another user has the address, or the id.
+    Taken,
+}
+
+/// What `verifyEmail` did.
+@derive(Equal)
+public enum Verified {
+    /// The token's address is now this user's, and proven.
+    Done(Id),
+    /// No such token, or it was used, replaced or is too old.
+    BadToken,
+    /// Another user took the address after the token was sent. The token is used up.
+    Taken,
+}
+
+/// Storage for the library. The rules that every implementation keeps, and `ceeauth_conformance` checks:
+///
+/// - **Each method is one transaction.** It happens whole or not at all, also when it fails, when its task is
+///   cancelled, and when another process calls the same method at the same moment. Where a method says that one caller
+///   gets something, two callers at once never both get it.
+/// - **A method decides by what is stored when it runs,** not by what its caller read before.
+/// - **What has expired is not there.** Expired rows may stay until `purge`, but no method acts on one.
+/// - **Text is compared by its bytes,** without a collation: `A@x` and `a@x` are two addresses here.
+///
+/// The interface may gain methods until version 1.0.
+public interface AuthStore {
+    /// Adds `user`, unless the address or the id is taken.
+    async fn createUser(borrow this, user: User) -> Result<Created, StoreError>;
+
+    /// The user named `id`.
+    async fn userById(borrow this, id: Id) -> Result<User?, StoreError>;
+
+    /// The user whose address is `email`.
+    async fn userByEmail(borrow this, email: StringView) -> Result<User?, StoreError>;
+
+    /// Changes the password of `user` if their epoch is still `epoch`; false if not, or without such a user. The epoch
+    /// goes up, every session but `keep` ends, and so do the reset tokens.
+    async fn setPassword(
+        borrow this,
+        user: Id,
+        epoch: u64,
+        passwordHash: StringView,
+        keep: Digest?,
+    ) -> Result<bool, StoreError>;
+
+    /// Replaces `old` with `new`, another hash of the same password, if `old` is still what is stored. Nothing else
+    /// changes: the user logs in with what they did before.
+    async fn upgradePasswordHash(borrow this, user: Id, old: StringView, new: StringView) -> Result<bool, StoreError>;
+
+    /// Disables or enables `user`; false without such a user. Disabling raises the epoch and ends the user's sessions
+    /// and tokens.
+    async fn setDisabled(borrow this, user: Id, disabled: bool) -> Result<bool, StoreError>;
+
+    /// Removes `user` with their sessions and tokens; false without such a user. Their events stay.
+    async fn deleteUser(borrow this, user: Id) -> Result<bool, StoreError>;
+
+    /// Opens `session` if its user exists, is not disabled, and still has the epoch `epoch`; false if not.
+    async fn createSession(borrow this, session: Session, epoch: u64) -> Result<bool, StoreError>;
+
+    /// The session whose token has the digest `token`, if it is live at `now`.
+    async fn session(borrow this, token: Digest, now: i64) -> Result<Session?, StoreError>;
+
+    /// Notes that a session live at `now` was used then, and is good until `idleUntil` without another use; false if it
+    /// is not live. `expiresAt` does not move. Neither time goes back when two requests finish out of order.
+    async fn touchSession(borrow this, token: Digest, now: i64, idleUntil: i64) -> Result<bool, StoreError>;
+
+    /// Gives a session live at `now` the token `next` in place of `token`, which opens nothing from then on, and notes
+    /// that the user proved who they are at `now`; false if the session is not live.
+    async fn renewSession(borrow this, token: Digest, next: Digest, now: i64) -> Result<bool, StoreError>;
+
+    /// Ends the session with this token: logging out. False if there is none.
+    async fn endSession(borrow this, token: Digest) -> Result<bool, StoreError>;
+
+    /// Ends the session named `session` if it is one of `user`'s; false if not.
+    async fn endSessionOf(borrow this, user: Id, session: Id) -> Result<bool, StoreError>;
+
+    /// Ends the sessions of `user`, all but the one with the token `keep`; how many.
+    async fn endSessions(borrow this, user: Id, keep: Digest?) -> Result<u64, StoreError>;
+
+    /// The sessions of `user` that are live at `now`, the last used first.
+    async fn sessionsOf(borrow this, user: Id, now: i64) -> Result<Vector<Session>, StoreError>;
+
+    /// Keeps `token` in place of the user's earlier one for the same purpose; false if the user does not exist or is
+    /// disabled, or if it is a `ResetPassword` token for an address that is not the user's. The last is what stops a
+    /// reset asked for just before the address changed from being stored just after, for the old mailbox to use.
+    async fn putToken(borrow this, token: OneTimeToken) -> Result<bool, StoreError>;
+
+    /// Whose `token` for `purpose` this is, if it is good at `now`. It stays good: this is to show a form, and to
+    /// refuse a wrong token before a password is hashed for it. Only `verifyEmail` and `resetPassword` use one up.
+    async fn tokenOwner(borrow this, token: Digest, purpose: Purpose, now: i64) -> Result<Id?, StoreError>;
+
+    /// Uses up a `VerifyEmail` token. The address it was sent to becomes the user's, verified at `now`. When that
+    /// changes the user's address, their reset tokens, which went to the old one, end.
+    async fn verifyEmail(borrow this, token: Digest, now: i64) -> Result<Verified, StoreError>;
+
+    /// Uses up a `ResetPassword` token and changes its user's password, ending all their sessions and raising the
+    /// epoch. It verifies the address too, since the token came by it. Whose password it was; null, with nothing
+    /// changed, if the token is not good at `now`.
+    async fn resetPassword(borrow this, token: Digest, passwordHash: StringView, now: i64) -> Result<Id?, StoreError>;
+
+    /// Takes one try at `key` at `now`, at the pace `pace`: 0 if it may go ahead, else how many milliseconds until one
+    /// may, and then nothing is taken.
+    async fn takeTry(borrow this, key: Digest, pace: Pace, now: i64) -> Result<u64, StoreError>;
+
+    /// Forgets the tries taken at `key`, as after a login that succeeded.
+    async fn forgetTries(borrow this, key: Digest) -> Result<void, StoreError>;
+
+    /// Appends `event` to the audit log.
+    async fn record(borrow this, event: Event) -> Result<void, StoreError>;
+
+    /// The last `limit` events of `user`, the latest recorded first.
+    async fn eventsOf(borrow this, user: Id, limit: u32) -> Result<Vector<Event>, StoreError>;
+
+    /// Removes the sessions, tokens and throttles that are over at `now`; how many.
+    async fn purge(borrow this, now: i64) -> Result<u64, StoreError>;
+}
+
+/// The arithmetic of `takeTry`, which every store shares: a key keeps one time, that at which all its tries will have
+/// been given back.
+public struct Throttle {
+    /// What a try at `now` does to a key whose stored time is `until` (null: none stored). `Ok`: the try is taken, and
+    /// this is the time to store. `Err`: it is not, and one may be taken after so many milliseconds. A stored time too
+    /// far ahead, which a clock set back leaves, counts as a key with every try taken, no more.
+    public fn take(until: i64?, pace: Pace, now: i64) -> Result<i64, u64> {
+        let interval: i64 = if (pace.intervalMs == 0) 1 else pace.intervalMs as i64;
+        let burst: i64 = if (pace.burst == 0) 1 else pace.burst as i64;
+        let ahead = (until ?? now).saturatingSub(now);
+        let used = if (ahead < 0) 0i64 else if (ahead > interval * burst) interval * burst else ahead;
+        let room = interval * (burst - 1);
+        if (used > room) {
+            return Err(truncate<u64>(used - room));
+        }
+        return Ok(now.saturatingAdd(used + interval));
+    }
+}

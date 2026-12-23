@@ -1,0 +1,24 @@
+// The in-memory store keeps the rules.
+import ceeauth;
+
+struct Memories {}
+
+impl StoreMaker for Memories {
+    async fn empty(borrow this) -> Result<Box<dyn AuthStore + Send + Share>, TestFailure> {
+        let store = MemoryStore.create().mapErr((e) => TestFailure.create("out of memory"))?;
+        let boxed: Box<dyn AuthStore + Send + Share> =
+            Box.create(store).mapErr((e) => TestFailure.create("out of memory"))?;
+        return Ok(boxed);
+    }
+}
+
+@test
+async fn theMemoryStoreKeepsTheRules() -> Result<void, TestFailure> => await Conformance.run(borrow Memories {});
+
+@test
+fn alsoOnSeveralThreads() -> Result<void, TestFailure> {
+    for (round in 0..20u32) {
+        Async.runWorkers(4, Conformance.run(borrow Memories {}))?;
+    }
+    return Ok();
+}

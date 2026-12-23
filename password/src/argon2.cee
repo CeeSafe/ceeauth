@@ -1,0 +1,321 @@
+// Argon2id (RFC 9106), version 1.3.
+
+/// The 64-bit words of a block of 1 KiB.
+const WORDS: usize = 128;
+
+/// The parts a pass is cut into, at whose ends the lanes meet.
+const SLICES: u32 = 4;
+
+/// What a hash costs.
+@derive(Equal)
+public struct Argon2Cost {
+    /// The memory, in KiB: at least 8 for each lane.
+    public memoryKiB: u32;
+    /// How many times the memory is passed over: at least 1.
+    public passes: u32;
+    /// How many lanes the memory has: 1 to 16777215. They are filled one after the other here, on the calling thread;
+    /// the hash is the one that filling them side by side gives.
+    public lanes: u32;
+}
+
+impl Argon2Cost {
+    /// 19 MiB, two passes, one lane: the first choice of OWASP's Password Storage Cheat Sheet.
+    public fn defaults() -> Argon2Cost => Argon2Cost { memoryKiB: 19456, passes: 2, lanes: 1 };
+}
+
+/// Why no hash was made.
+@derive(Equal)
+public enum Argon2Error {
+    /// The cost, or the length of the salt (8 bytes at least) or of the output (4 at least), is out of its range.
+    BadParameters,
+    OutOfMemory,
+}
+
+/// Argon2id.
+public struct Argon2id {
+    /// Fills `into` with the hash of `password` and `salt`. `secret` (a key kept apart from the hashes) and `data` may
+    /// be empty. It takes `cost.memoryKiB` of memory, which it wipes, and does not wait: async code calls it through
+    /// `Async.blocking`, and bounds how many run at once.
+    public fn derive(
+        cost: Argon2Cost,
+        password: Slice<u8>,
+        salt: Slice<u8>,
+        secret: Slice<u8>,
+        data: Slice<u8>,
+        into: SliceMut<u8>,
+    ) -> Result<void, Argon2Error> {
+        let most: usize = 0xFFFFFFFF;
+        if (cost.lanes < 1 || cost.lanes > 0xFFFFFF || cost.passes < 1 || cost.memoryKiB / 8 < cost.lanes ||
+            salt.length < 8 || into.length < 4 || password.length > most || salt.length > most ||
+            secret.length > most || data.length > most || into.length > most) {
+            return Err(Argon2Error.BadParameters);
+        }
+        var first = Blake2b.create(64);
+        first.updateU32(cost.lanes);
+        first.updateU32(truncate<u32>(into.length));
+        first.updateU32(cost.memoryKiB);
+        first.updateU32(cost.passes);
+        first.updateU32(0x13);
+        first.updateU32(2);
+        for (part in [password, salt, secret, data]) {
+            first.updateU32(truncate<u32>(part.length));
+            first.update(part);
+        }
+        // The digest, then the numbers of the block and of the lane.
+        var seed = [0u8; 72];
+        first.finish(mut seed[0..64]);
+        let done = fill(cost, mut seed, into);
+        Secret.wipe(mut seed);
+        return done;
+    }
+}
+
+/// Argon2's memory, and where the filling is in it.
+struct Filling {
+    memory: Vector<u64>;
+    lanes: u32;
+    /// Blocks in a lane.
+    length: u32;
+    /// Blocks in a slice of a lane.
+    part: u32;
+    passes: u32;
+
+    drop {
+        let words = this.memory.viewMut();
+        for (i in 0..words.length / WORDS) {
+            Secret.wipe(mut words[i * WORDS..(i + 1) * WORDS]);
+        }
+    }
+}
+
+fn fill(cost: Argon2Cost, seed: borrow mut [u8; 72], into: SliceMut<u8>) -> Result<void, Argon2Error> {
+    let part = cost.memoryKiB / (SLICES * cost.lanes);
+    let blocks = (part * SLICES * cost.lanes) as usize;
+    var memory = Vector<u64>.create();
+    memory.resize(blocks * WORDS, 0).mapErr((e) => Argon2Error.OutOfMemory)?;
+    var f = Filling { memory: memory, lanes: cost.lanes, length: part * SLICES, part: part, passes: cost.passes };
+    var bytes = [0u8; 1024];
+    for (lane in 0..f.lanes) {
+        for (k in 0..2u32) {
+            ByteOrder.writeU32LE(mut seed[..], 64, k);
+            ByteOrder.writeU32LE(mut seed[..], 68, lane);
+            stretch(seed[..], mut bytes[..]);
+            let at = f.at(lane, k);
+            for (i in 0..WORDS) {
+                f.memory[at + i] = ByteOrder.readU64LE(bytes[..], i * 8);
+            }
+        }
+    }
+    for (pass in 0..f.passes) {
+        for (slice in 0..SLICES) {
+            for (lane in 0..f.lanes) {
+                f.segment(pass, slice, lane);
+            }
+        }
+    }
+    var last = [0u64; 128];
+    for (lane in 0..f.lanes) {
+        let at = f.at(lane, f.length - 1);
+        for (i in 0..WORDS) {
+            last[i] = last[i] ^ f.memory[at + i];
+        }
+    }
+    for (i in 0..WORDS) {
+        ByteOrder.writeU64LE(mut bytes[..], i * 8, last[i]);
+    }
+    stretch(bytes[..], into);
+    Secret.wipe(mut last);
+    Secret.wipe(mut bytes);
+    return Ok();
+}
+
+/// Argon2's hash of any length, H' (RFC 9106 §3.3).
+fn stretch(data: Slice<u8>, into: SliceMut<u8>) {
+    let total = truncate<u32>(into.length);
+    var h = Blake2b.create(if (into.length < 64) into.length else 64);
+    h.updateU32(total);
+    h.update(data);
+    if (into.length <= 64) {
+        h.finish(into);
+        return;
+    }
+    var v = [0u8; 64];
+    h.finish(mut v[..]);
+    var at: usize = 0;
+    loop {
+        for (i in 0..32usize) {
+            into[at + i] = v[i];
+        }
+        at += 32;
+        let left = into.length - at;
+        let size: usize = if (left <= 64) left else 64;
+        var next = Blake2b.create(size);
+        next.update(v[..]);
+        next.finish(mut v[..]);
+        if (left <= 64) {
+            for (i in 0..left) {
+                into[at + i] = v[i];
+            }
+            break;
+        }
+    }
+    Secret.wipe(mut v);
+}
+
+impl Filling {
+    /// Where the words of a block begin.
+    fn at(borrow this, lane: u32, index: u32) -> usize =>
+        (lane as usize * this.length as usize + index as usize) * WORDS;
+
+    /// Fills one lane's part of the slice `slice`.
+    fn segment(borrow mut this, pass: u32, slice: u32, lane: u32) {
+        // Argon2id: the first half of the first pass picks its blocks without looking at the memory, so that what a
+        // neighbour can see of the cache says nothing of the password; the rest looks.
+        let blind = pass == 0 && slice < 2;
+        var input = [0u64; 128];
+        var addresses = [0u64; 128];
+        if (blind) {
+            input[0] = pass as u64;
+            input[1] = lane as u64;
+            input[2] = slice as u64;
+            input[3] = (this.length * this.lanes) as u64;
+            input[4] = this.passes as u64;
+            input[5] = 2;
+        }
+        let start: u32 = if (pass == 0 && slice == 0) 2 else 0;
+        for (i in start..this.part) {
+            let index = slice * this.part + i;
+            let before = this.at(lane, if (index == 0) this.length - 1 else index - 1);
+            if (blind && (i % 128 == 0 || i == start)) {
+                input[6] += 1;
+                let zero = [0u64; 128];
+                var middle = [0u64; 128];
+                compress(zero[..], input[..], mut middle[..], false);
+                compress(zero[..], middle[..], mut addresses[..], false);
+            }
+            let pick = if (blind) addresses[(i % 128) as usize] else this.memory[before];
+            let from = this.reference(pass, slice, lane, i, pick);
+            let to = this.at(lane, index);
+            this.step(before, from, to, pass > 0);
+        }
+    }
+
+    /// Where the block that `pick` names begins (RFC 9106 §3.4).
+    fn reference(borrow this, pass: u32, slice: u32, lane: u32, i: u32, pick: u64) -> usize {
+        let other: u32 = if (pass == 0 && slice == 0) lane else truncate<u32>((pick >> 32) % this.lanes as u64);
+        // How many blocks may be picked: those finished, but not the one just before.
+        let finished: u32 = if (pass == 0) slice * this.part else this.length - this.part;
+        let area: u32 = if (other == lane) finished + i - 1 else if (i == 0) finished - 1 else finished;
+        let x = pick & 0xFFFFFFFF;
+        let y = (area as u64 * ((x * x) >> 32)) >> 32;
+        let back = area as u64 - 1 - y;
+        let first: u32 = if (pass == 0 || slice == 3) 0 else (slice + 1) * this.part;
+        return this.at(other, truncate<u32>((first as u64 + back) % this.length as u64));
+    }
+
+    /// Fills the block at `to` from those at `before` and `from`.
+    fn step(borrow mut this, before: usize, from: usize, to: usize, over: bool) {
+        var a = [0u64; 128];
+        var b = [0u64; 128];
+        let words = this.memory.view();
+        a[..].copyFrom(words[before..before + WORDS]);
+        b[..].copyFrom(words[from..from + WORDS]);
+        compress(a[..], b[..], mut this.memory.viewMut()[to..to + WORDS], over);
+    }
+}
+
+/// Argon2's compression function G of `x` and `y`, into `out`, or xored into it when `over` (RFC 9106 §3.5).
+fn compress(x: Slice<u64>, y: Slice<u64>, out: SliceMut<u64>, over: bool) {
+    var r = [0u64; 128];
+    for (i in 0..WORDS) {
+        r[i] = x[i] ^ y[i];
+    }
+    var z = r;
+    for (row in 0..8usize) {
+        let k = row * 16;
+        permute(
+            mut z,
+            k,
+            k + 1,
+            k + 2,
+            k + 3,
+            k + 4,
+            k + 5,
+            k + 6,
+            k + 7,
+            k + 8,
+            k + 9,
+            k + 10,
+            k + 11,
+            k + 12,
+            k + 13,
+            k + 14,
+            k + 15,
+        );
+    }
+    for (column in 0..8usize) {
+        let k = column * 2;
+        permute(
+            mut z,
+            k,
+            k + 1,
+            k + 16,
+            k + 17,
+            k + 32,
+            k + 33,
+            k + 48,
+            k + 49,
+            k + 64,
+            k + 65,
+            k + 80,
+            k + 81,
+            k + 96,
+            k + 97,
+            k + 112,
+            k + 113,
+        );
+    }
+    for (i in 0..WORDS) {
+        let w = r[i] ^ z[i];
+        out[i] = if (over) out[i] ^ w else w;
+    }
+}
+
+/// BLAKE2b's round on sixteen words of `v`, with multiplications in it (RFC 9106 §3.6).
+fn permute(
+    v: borrow mut [u64; 128],
+    a: usize, b: usize, c: usize, d: usize, e: usize, f: usize, g: usize, h: usize,
+    i: usize, j: usize, k: usize, l: usize, m: usize, n: usize, o: usize, p: usize,
+) {
+    quarter(mut v, a, e, i, m);
+    quarter(mut v, b, f, j, n);
+    quarter(mut v, c, g, k, o);
+    quarter(mut v, d, h, l, p);
+    quarter(mut v, a, f, k, p);
+    quarter(mut v, b, g, l, m);
+    quarter(mut v, c, h, i, n);
+    quarter(mut v, d, e, j, o);
+}
+
+/// `x + y + 2 * low32(x) * low32(y)`, modulo 2^64.
+fn blend(x: u64, y: u64) -> u64 =>
+    x.wrappingAdd(y).wrappingAdd((x & 0xFFFFFFFF).wrappingMul(y & 0xFFFFFFFF).wrappingMul(2));
+
+fn quarter(v: borrow mut [u64; 128], ia: usize, ib: usize, ic: usize, id: usize) {
+    var a = v[ia];
+    var b = v[ib];
+    var c = v[ic];
+    var d = v[id];
+    a = blend(a, b);
+    d = (d ^ a).rotateRight(32);
+    c = blend(c, d);
+    b = (b ^ c).rotateRight(24);
+    a = blend(a, b);
+    d = (d ^ a).rotateRight(16);
+    c = blend(c, d);
+    b = (b ^ c).rotateRight(63);
+    v[ia] = a;
+    v[ib] = b;
+    v[ic] = c;
+    v[id] = d;
+}

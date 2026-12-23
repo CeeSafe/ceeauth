@@ -1,0 +1,441 @@
+// A store in this process's memory.
+
+/// The tries taken at a key.
+struct Tries {
+    key: Digest;
+    until: i64;
+}
+
+struct Tables {
+    users: Vector<User>;
+    sessions: Vector<Session>;
+    tokens: Vector<OneTimeToken>;
+    tries: Vector<Tries>;
+    events: Vector<Event>;
+}
+
+/// A store that keeps everything in memory, for tests and for trying the library out. It forgets everything when the
+/// process ends, worker processes do not share it, and every lookup reads the whole table.
+public struct MemoryStore {
+    private tables: AsyncMutex<Tables>;
+}
+
+impl MemoryStore {
+    /// An empty store.
+    public fn create() -> Result<MemoryStore, AllocError> => Ok(MemoryStore {
+        tables: AsyncMutex<Tables>.create(Tables {
+            users: Vector<User>.create(),
+            sessions: Vector<Session>.create(),
+            tokens: Vector<OneTimeToken>.create(),
+            tries: Vector<Tries>.create(),
+            events: Vector<Event>.create(),
+        })?,
+    });
+
+    /// The tables, for one caller at a time. Nothing awaits while it holds them, so a cancelled task has either done
+    /// nothing or everything. After a task that trapped holding them they may be half changed: they are not lent again.
+    async fn lock(borrow this) -> Result<AsyncMutexGuard<Tables>, StoreError> {
+        match (await this.tables.recover()) {
+            Ok(guard) => {
+                if (guard.poisoned()) {
+                    return Err(StoreError.Corrupt);
+                }
+                return Ok(guard);
+            }
+            Err(_) => { return Err(StoreError.Unavailable); }
+        }
+    }
+}
+
+// Each change below allocates what it needs before it writes anything, so running out of memory changes nothing.
+impl Tables {
+    fn userAt(borrow this, id: Id) -> usize? {
+        for (i in 0..this.users.length) {
+            if (this.users[i].id == id) {
+                return Some(i);
+            }
+        }
+        return null;
+    }
+
+    fn emailAt(borrow this, email: StringView) -> usize? {
+        for (i in 0..this.users.length) {
+            if (this.users[i].email.view() == email) {
+                return Some(i);
+            }
+        }
+        return null;
+    }
+
+    fn sessionAt(borrow this, token: Digest) -> usize? {
+        for (i in 0..this.sessions.length) {
+            if (this.sessions[i].token == token) {
+                return Some(i);
+            }
+        }
+        return null;
+    }
+
+    fn liveAt(borrow this, token: Digest, now: i64) -> usize? {
+        let i = this.sessionAt(token) ?? { return null; };
+        return if (this.sessions[i].liveAt(now)) Some(i) else null;
+    }
+
+    fn tokenAt(borrow this, token: Digest, purpose: Purpose, now: i64) -> usize? {
+        for (i in 0..this.tokens.length) {
+            let t = borrow this.tokens[i];
+            if (t.token == token && t.purpose == purpose && now < t.expiresAt) {
+                return Some(i);
+            }
+        }
+        return null;
+    }
+
+    /// Ends `user`'s sessions but the one with the token `keep`; how many.
+    fn dropSessions(borrow mut this, user: Id, keep: Digest?) -> u64 {
+        var ended: u64 = 0;
+        var i: usize = 0;
+        while (i < this.sessions.length) {
+            if (this.sessions[i].user == user && Some(this.sessions[i].token) != keep) {
+                let _ = this.sessions.swapRemove(i);
+                ended += 1;
+            } else {
+                i += 1;
+            }
+        }
+        return ended;
+    }
+
+    /// Ends `user`'s tokens for `purpose`, or for every purpose when it is null.
+    fn dropTokens(borrow mut this, user: Id, purpose: Purpose?) {
+        var i: usize = 0;
+        while (i < this.tokens.length) {
+            let wanted = purpose.isNull() || Some(this.tokens[i].purpose) == purpose;
+            if (this.tokens[i].user == user && wanted) {
+                let _ = this.tokens.swapRemove(i);
+            } else {
+                i += 1;
+            }
+        }
+    }
+}
+
+impl AuthStore for MemoryStore {
+    async fn createUser(borrow this, user: User) -> Result<Created, StoreError> {
+        var guard = await this.lock()?;
+        let t = guard.data();
+        if (t.userAt(user.id).isSome() || t.emailAt(user.email.view()).isSome()) {
+            return Ok(Created.Taken);
+        }
+        t.users.push(user).mapErr(storeMemory)?;
+        return Ok(Created.Done);
+    }
+
+    async fn userById(borrow this, id: Id) -> Result<User?, StoreError> {
+        var guard = await this.lock()?;
+        let t = guard.data();
+        let i = t.userAt(id) ?? { return Ok(null); };
+        return Ok(Some(t.users[i].copy().mapErr(storeMemory)?));
+    }
+
+    async fn userByEmail(borrow this, email: StringView) -> Result<User?, StoreError> {
+        var guard = await this.lock()?;
+        let t = guard.data();
+        let i = t.emailAt(email) ?? { return Ok(null); };
+        return Ok(Some(t.users[i].copy().mapErr(storeMemory)?));
+    }
+
+    async fn setPassword(
+        borrow this,
+        user: Id,
+        epoch: u64,
+        passwordHash: StringView,
+        keep: Digest?,
+    ) -> Result<bool, StoreError> {
+        let hash = String.from(passwordHash).mapErr(storeMemory)?;
+        var guard = await this.lock()?;
+        let t = guard.data();
+        let i = t.userAt(user) ?? { return Ok(false); };
+        if (t.users[i].epoch != epoch) {
+            return Ok(false);
+        }
+        t.users[i].passwordHash = Some(hash);
+        t.users[i].epoch += 1;
+        let _ = t.dropSessions(user, keep);
+        t.dropTokens(user, Some(Purpose.ResetPassword));
+        return Ok(true);
+    }
+
+    async fn upgradePasswordHash(borrow this, user: Id, old: StringView, new: StringView) -> Result<bool, StoreError> {
+        let hash = String.from(new).mapErr(storeMemory)?;
+        var guard = await this.lock()?;
+        let t = guard.data();
+        let i = t.userAt(user) ?? { return Ok(false); };
+        let same = match (borrow t.users[i].passwordHash) {
+            Some(h) => h.view() == old,
+            null => false,
+        };
+        if (same) {
+            t.users[i].passwordHash = Some(hash);
+        }
+        return Ok(same);
+    }
+
+    async fn setDisabled(borrow this, user: Id, disabled: bool) -> Result<bool, StoreError> {
+        var guard = await this.lock()?;
+        let t = guard.data();
+        let i = t.userAt(user) ?? { return Ok(false); };
+        t.users[i].disabled = disabled;
+        if (disabled) {
+            t.users[i].epoch += 1;
+            let _ = t.dropSessions(user, null);
+            t.dropTokens(user, null);
+        }
+        return Ok(true);
+    }
+
+    async fn deleteUser(borrow this, user: Id) -> Result<bool, StoreError> {
+        var guard = await this.lock()?;
+        let t = guard.data();
+        let i = t.userAt(user) ?? { return Ok(false); };
+        let _ = t.users.swapRemove(i);
+        let _ = t.dropSessions(user, null);
+        t.dropTokens(user, null);
+        return Ok(true);
+    }
+
+    async fn createSession(borrow this, session: Session, epoch: u64) -> Result<bool, StoreError> {
+        var guard = await this.lock()?;
+        let t = guard.data();
+        let i = t.userAt(session.user) ?? { return Ok(false); };
+        if (t.users[i].disabled || t.users[i].epoch != epoch) {
+            return Ok(false);
+        }
+        t.sessions.push(session).mapErr(storeMemory)?;
+        return Ok(true);
+    }
+
+    async fn session(borrow this, token: Digest, now: i64) -> Result<Session?, StoreError> {
+        var guard = await this.lock()?;
+        let t = guard.data();
+        let i = t.liveAt(token, now) ?? { return Ok(null); };
+        return Ok(Some(t.sessions[i].copy().mapErr(storeMemory)?));
+    }
+
+    async fn touchSession(borrow this, token: Digest, now: i64, idleUntil: i64) -> Result<bool, StoreError> {
+        var guard = await this.lock()?;
+        let t = guard.data();
+        let i = t.liveAt(token, now) ?? { return Ok(false); };
+        if (now > t.sessions[i].seenAt) {
+            t.sessions[i].seenAt = now;
+        }
+        if (idleUntil > t.sessions[i].idleUntil) {
+            t.sessions[i].idleUntil = idleUntil;
+        }
+        return Ok(true);
+    }
+
+    async fn renewSession(borrow this, token: Digest, next: Digest, now: i64) -> Result<bool, StoreError> {
+        var guard = await this.lock()?;
+        let t = guard.data();
+        let i = t.liveAt(token, now) ?? { return Ok(false); };
+        t.sessions[i].token = next;
+        t.sessions[i].authenticatedAt = now;
+        return Ok(true);
+    }
+
+    async fn endSession(borrow this, token: Digest) -> Result<bool, StoreError> {
+        var guard = await this.lock()?;
+        let t = guard.data();
+        let i = t.sessionAt(token) ?? { return Ok(false); };
+        let _ = t.sessions.swapRemove(i);
+        return Ok(true);
+    }
+
+    async fn endSessionOf(borrow this, user: Id, session: Id) -> Result<bool, StoreError> {
+        var guard = await this.lock()?;
+        let t = guard.data();
+        for (i in 0..t.sessions.length) {
+            if (t.sessions[i].id == session && t.sessions[i].user == user) {
+                let _ = t.sessions.swapRemove(i);
+                return Ok(true);
+            }
+        }
+        return Ok(false);
+    }
+
+    async fn endSessions(borrow this, user: Id, keep: Digest?) -> Result<u64, StoreError> {
+        var guard = await this.lock()?;
+        return Ok(guard.data().dropSessions(user, keep));
+    }
+
+    async fn sessionsOf(borrow this, user: Id, now: i64) -> Result<Vector<Session>, StoreError> {
+        var guard = await this.lock()?;
+        let t = guard.data();
+        var found = Vector<Session>.create();
+        for (i in 0..t.sessions.length) {
+            if (t.sessions[i].user == user && t.sessions[i].liveAt(now)) {
+                var at = found.length;
+                while (at > 0 && found[at - 1].seenAt < t.sessions[i].seenAt) {
+                    at -= 1;
+                }
+                found.insert(at, t.sessions[i].copy().mapErr(storeMemory)?).mapErr(storeMemory)?;
+            }
+        }
+        return Ok(found);
+    }
+
+    async fn putToken(borrow this, token: OneTimeToken) -> Result<bool, StoreError> {
+        var guard = await this.lock()?;
+        let t = guard.data();
+        let i = t.userAt(token.user) ?? { return Ok(false); };
+        if (t.users[i].disabled) {
+            return Ok(false);
+        }
+        if (token.purpose == Purpose.ResetPassword && token.email.view() != t.users[i].email.view()) {
+            return Ok(false);
+        }
+        t.tokens.reserve(1).mapErr(storeMemory)?;
+        t.dropTokens(token.user, Some(token.purpose));
+        t.tokens.push(token).mapErr(storeMemory)?;
+        return Ok(true);
+    }
+
+    async fn tokenOwner(borrow this, token: Digest, purpose: Purpose, now: i64) -> Result<Id?, StoreError> {
+        var guard = await this.lock()?;
+        let t = guard.data();
+        let i = t.tokenAt(token, purpose, now) ?? { return Ok(null); };
+        return Ok(Some(t.tokens[i].user));
+    }
+
+    async fn verifyEmail(borrow this, token: Digest, now: i64) -> Result<Verified, StoreError> {
+        var guard = await this.lock()?;
+        let t = guard.data();
+        let i = t.tokenAt(token, Purpose.VerifyEmail, now) ?? { return Ok(Verified.BadToken); };
+        let user = t.tokens[i].user;
+        let at = t.userAt(user) ?? { return Ok(Verified.BadToken); };
+        let holder = t.emailAt(t.tokens[i].email.view());
+        let used = t.tokens.swapRemove(i);
+        match (holder) {
+            Some(h) => {
+                if (h != at) {
+                    return Ok(Verified.Taken);
+                }
+            }
+            null => {
+                t.users[at].email = used.email;
+                t.dropTokens(user, Some(Purpose.ResetPassword));
+            }
+        }
+        t.users[at].emailVerifiedAt = Some(now);
+        return Ok(Verified.Done(user));
+    }
+
+    async fn resetPassword(borrow this, token: Digest, passwordHash: StringView, now: i64) -> Result<Id?, StoreError> {
+        let hash = String.from(passwordHash).mapErr(storeMemory)?;
+        var guard = await this.lock()?;
+        let t = guard.data();
+        let i = t.tokenAt(token, Purpose.ResetPassword, now) ?? { return Ok(null); };
+        let user = t.tokens[i].user;
+        let at = t.userAt(user) ?? { return Ok(null); };
+        t.users[at].passwordHash = Some(hash);
+        t.users[at].epoch += 1;
+        if (t.users[at].emailVerifiedAt.isNull()) {
+            t.users[at].emailVerifiedAt = Some(now);
+        }
+        let _ = t.dropSessions(user, null);
+        t.dropTokens(user, Some(Purpose.ResetPassword));
+        return Ok(Some(user));
+    }
+
+    async fn takeTry(borrow this, key: Digest, pace: Pace, now: i64) -> Result<u64, StoreError> {
+        var guard = await this.lock()?;
+        let t = guard.data();
+        var at: usize? = null;
+        for (i in 0..t.tries.length) {
+            if (t.tries[i].key == key) {
+                at = Some(i);
+            }
+        }
+        let until: i64? = match (at) {
+            Some(i) => Some(t.tries[i].until),
+            null => null,
+        };
+        match (Throttle.take(until, pace, now)) {
+            Ok(next) => {
+                match (at) {
+                    Some(i) => { t.tries[i].until = next; }
+                    null => { t.tries.push(Tries { key: key, until: next }).mapErr(storeMemory)?; }
+                }
+                return Ok(0);
+            }
+            Err(wait) => { return Ok(wait); }
+        }
+    }
+
+    async fn forgetTries(borrow this, key: Digest) -> Result<void, StoreError> {
+        var guard = await this.lock()?;
+        let t = guard.data();
+        for (i in 0..t.tries.length) {
+            if (t.tries[i].key == key) {
+                let _ = t.tries.swapRemove(i);
+                return Ok();
+            }
+        }
+        return Ok();
+    }
+
+    async fn record(borrow this, event: Event) -> Result<void, StoreError> {
+        var guard = await this.lock()?;
+        guard.data().events.push(event).mapErr(storeMemory)?;
+        return Ok();
+    }
+
+    async fn eventsOf(borrow this, user: Id, limit: u32) -> Result<Vector<Event>, StoreError> {
+        var guard = await this.lock()?;
+        let t = guard.data();
+        var found = Vector<Event>.create();
+        var i = t.events.length;
+        while (i > 0 && found.length < limit as usize) {
+            i -= 1;
+            if (t.events[i].user == Some(user)) {
+                found.push(t.events[i].copy().mapErr(storeMemory)?).mapErr(storeMemory)?;
+            }
+        }
+        return Ok(found);
+    }
+
+    async fn purge(borrow this, now: i64) -> Result<u64, StoreError> {
+        var guard = await this.lock()?;
+        let t = guard.data();
+        var gone: u64 = 0;
+        var i: usize = 0;
+        while (i < t.sessions.length) {
+            if (t.sessions[i].liveAt(now)) {
+                i += 1;
+            } else {
+                let _ = t.sessions.swapRemove(i);
+                gone += 1;
+            }
+        }
+        i = 0;
+        while (i < t.tokens.length) {
+            if (now < t.tokens[i].expiresAt) {
+                i += 1;
+            } else {
+                let _ = t.tokens.swapRemove(i);
+                gone += 1;
+            }
+        }
+        i = 0;
+        while (i < t.tries.length) {
+            if (now < t.tries[i].until) {
+                i += 1;
+            } else {
+                let _ = t.tries.swapRemove(i);
+                gone += 1;
+            }
+        }
+        return Ok(gone);
+    }
+}

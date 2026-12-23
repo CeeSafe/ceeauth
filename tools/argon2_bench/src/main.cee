@@ -1,0 +1,53 @@
+// How long one password hash takes on this machine, for the choice of its cost (docs/decisions/0001).
+import ceeauth_password;
+import bcrypt;
+
+enum Kind {
+    Argon2(Argon2Cost),
+    Pbkdf2(u32),
+    Bcrypt(u32),
+}
+
+/// Makes one hash; whether it was made.
+fn once(kind: Kind) -> bool {
+    let password = "correct horse battery staple".bytes();
+    let salt = [7u8; 16];
+    var out = [0u8; 32];
+    match (kind) {
+        Kind.Argon2(cost) => {
+            return Argon2id.derive(cost, password, salt[..], [][..], [][..], mut out[..]).isOk();
+        }
+        Kind.Pbkdf2(rounds) => {
+            Pbkdf2HmacSha256.derive(password, salt[..], rounds, mut out[..]);
+            return true;
+        }
+        Kind.Bcrypt(cost) => { return Bcrypt.hash(password, cost).isOk(); }
+    }
+}
+
+/// Prints the fastest and the median of 15 hashes, after one that is not counted.
+fn measure(name: StringView, kind: Kind) {
+    if (!once(kind)) {
+        Console.writeLine($"{name}: failed");
+        return;
+    }
+    var times = [0u64; 15];
+    for (i in 0..15usize) {
+        let start = Clock.monotonicNanos();
+        let _ = once(kind);
+        times[i] = (Clock.monotonicNanos() - start) / 1000;
+    }
+    times[..].sortBy((a, b) => if (a < b) -1 else if (a > b) 1 else 0);
+    let least = times[0];
+    let median = times[7];
+    Console.writeLine($"{name}: median {median} us, least {least} us");
+}
+
+fn main() {
+    measure("Argon2id 19456 KiB, 2 passes", Kind.Argon2(Argon2Cost.defaults()));
+    measure("Argon2id 47104 KiB, 1 pass", Kind.Argon2(Argon2Cost { memoryKiB: 47104, passes: 1, lanes: 1 }));
+    measure("Argon2id 65536 KiB, 3 passes", Kind.Argon2(Argon2Cost { memoryKiB: 65536, passes: 3, lanes: 1 }));
+    measure("PBKDF2-HMAC-SHA256, 600000 rounds", Kind.Pbkdf2(600000));
+    measure("bcrypt, cost 10", Kind.Bcrypt(10));
+    measure("bcrypt, cost 12", Kind.Bcrypt(12));
+}

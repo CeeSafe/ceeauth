@@ -1,0 +1,8 @@
+# ceeauth's design decisions
+
+A change to a public API, or to what its documented behaviour means, is written here first: its context, the decision,
+the alternatives, the consequences, how it is tested, and the questions the owner settles.
+
+| # | Decision | Status |
+|---|---|---|
+| [0001](0001-foundations.md) | What ceeauth is, its packages and phases, the storage interface, and Argon2id | Accepted 2026-12-24; phase 0 built (§7) |

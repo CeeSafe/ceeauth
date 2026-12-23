@@ -1,0 +1,10 @@
+[package]
+name = "ceeauth_conformance"
+version = "0.1.0"
+kind = "library"
+sources = ["src"]
+tests = ["tests"]
+ceesafec = ">=0.95.121"
+
+[dependencies]
+ceeauth = { path = ".." }
