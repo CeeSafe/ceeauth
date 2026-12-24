@@ -1,0 +1,98 @@
+// The password hash that ceeauth's login flows use.
+import ceeauth;
+
+const SALT: usize = 16;
+const HASH: usize = 32;
+
+/// Argon2id for `ceeauth.Auth`. Each hash is made on a worker thread. So many are made at once and no more, since each
+/// takes `Argon2Cost.memoryKiB` of memory; so many others wait for their turn, and what comes then is `Busy`.
+public struct Argon2Passwords {
+    private cost: Argon2Cost;
+    /// A value in it is a hash being made.
+    private turns: Channel<u8>;
+    private waiting: AtomicU32;
+    private queue: u32;
+}
+
+impl Argon2Passwords {
+    /// At the default cost, with half of the machine's processors, and 16 requests waiting for each. With several
+    /// worker processes, each has these limits: use `create`.
+    public fn defaults() -> Result<Argon2Passwords, Argon2Error> {
+        let half = Thread.cpuCount() / 2;
+        let atOnce: u32 = if (half < 1) 1 else half;
+        return Argon2Passwords.create(Argon2Cost.defaults(), atOnce, atOnce * 16);
+    }
+
+    /// At most `atOnce` hashes (1 at least) at one time, with `queue` more waiting.
+    public fn create(cost: Argon2Cost, atOnce: u32, queue: u32) -> Result<Argon2Passwords, Argon2Error> {
+        // What `verify` would not read must not be made.
+        if (atOnce < 1 || cost.memoryKiB > MEMORY_MOST || cost.passes < 1 || cost.passes > 64 || cost.lanes < 1 ||
+            cost.lanes > 64 || cost.memoryKiB / 8 < cost.lanes) {
+            return Err(Argon2Error.BadParameters);
+        }
+        return Ok(Argon2Passwords {
+            cost: cost,
+            turns: Channel<u8>.create(atOnce as usize).mapErr((e) => Argon2Error.OutOfMemory)?,
+            waiting: AtomicU32.create(0),
+            queue: queue,
+        });
+    }
+
+    /// Fills `into` on a worker thread, when it is this caller's turn. A task that is cancelled meanwhile waits for the
+    /// worker, so the turn is given back when the memory is.
+    async fn derive(
+        borrow this,
+        cost: Argon2Cost,
+        password: Slice<u8>,
+        salt: Slice<u8>,
+        into: SliceMut<u8>,
+    ) -> Result<void, HashError> {
+        if (this.turns.trySend(0).isErr()) {
+            if (this.waiting.fetchAdd(1) >= this.queue) {
+                let _ = this.waiting.fetchSub(1);
+                return Err(HashError.Busy);
+            }
+            let sent = await this.turns.sendAsync(0);
+            let _ = this.waiting.fetchSub(1);
+            if (sent.isErr()) {
+                return Err(HashError.Busy);
+            }
+        }
+        let made = await Async.blocking(() => Argon2id.derive(cost, password, salt, [][..], [][..], into));
+        let _ = this.turns.tryRecv();
+        return made.mapErr((e) => match (e) {
+            Argon2Error.BadParameters => HashError.BadHash,
+            Argon2Error.OutOfMemory => HashError.OutOfMemory,
+        });
+    }
+}
+
+impl PasswordHasher for Argon2Passwords {
+    async fn hash(borrow this, password: StringView) -> Result<String, HashError> {
+        var salt = [0u8; 16];
+        Random.fill(mut salt[..]).mapErr((e) => HashError.NoRandom)?;
+        var hash = [0u8; 32];
+        await this.derive(this.cost, password.bytes(), salt[..], mut hash[..])?;
+        return writePhc(this.cost, salt[..], hash[..]).mapErr((e) => HashError.OutOfMemory);
+    }
+
+    async fn verify(borrow this, password: StringView, stored: StringView) -> Result<Checked, HashError> {
+        let phc = readPhc(stored).mapErr((e) => HashError.OutOfMemory)? ?? { return Err(HashError.BadHash); };
+        var hash = [0u8; 64];
+        let size = phc.hash.length;
+        await this.derive(phc.cost, password.bytes(), phc.salt.view(), mut hash[0..size])?;
+        if (!ConstantTime.equal(hash[0..size], phc.hash.view())) {
+            return Ok(Checked.Wrong);
+        }
+        let present = phc.cost == this.cost && phc.salt.length == SALT && size == HASH;
+        return Ok(if (present) Checked.Right else Checked.RightButOld);
+    }
+
+    async fn pretend(borrow this, password: StringView) -> Result<void, HashError> {
+        let salt = [0u8; 16];
+        var hash = [0u8; 32];
+        await this.derive(this.cost, password.bytes(), salt[..], mut hash[..])?;
+        Secret.wipe(mut hash);
+        return Ok();
+    }
+}

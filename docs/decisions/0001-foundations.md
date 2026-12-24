@@ -90,7 +90,7 @@ Lanes are filled one after the other on the calling thread. The memory is wiped 
 
 - `ceeauth_conformance` has 17 rules, each checked on an empty store. The last has eight callers at once at each method
   that only one may win, and logins racing a change of password.
-- `tools/mutate_store.py` checks the suite: it breaks `MemoryStore` in one way at a time and expects a failure.
+- `tools/mutate.py` checks the suite: it breaks `MemoryStore` in one way at a time and expects a failure.
 - The suite is run with every allocation failing in turn and with every wait cancelled in turn.
 - Argon2id is compared with RFC 9106's vector and with nine hashes made by `argon2-cffi`, chosen for the edges of its
   block and lane arithmetic and for lengths around BLAKE2b's block.
@@ -108,7 +108,7 @@ Answered on 2026-12-24.
 Phase 0, 2026-12-24, with ceesafec 0.95.121.
 
 **Tests.** All pass on Windows 11 and on Ubuntu (WSL). The sweeps of the conformance suite, run on Windows, found
-nothing. `tools/mutate_store.py` has 50 mutations, three of which make a method look in one transaction and act in
+nothing. `tools/mutate.py` has 50 mutations, three of which make a method look in one transaction and act in
 another; the suite catches every one, by the rule that it breaks.
 
 **The time of one hash** on an Intel Core i7-8700B under Windows, compiled with Visual Studio's `cl`; medians of 15

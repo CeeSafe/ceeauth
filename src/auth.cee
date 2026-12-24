@@ -1,0 +1,703 @@
+// The flows: signing up, logging in, sessions, and changing a password or an address.
+
+/// Why a request got no answer. What a user can do something about is in each method's result instead.
+@derive(Equal)
+public enum AuthError {
+    /// The store could not be reached, or gave up.
+    Unavailable,
+    /// The store has something that this library did not write.
+    Corrupt,
+    /// Too many passwords are being checked at the moment.
+    Busy,
+    NoRandom,
+    OutOfMemory,
+}
+
+fn noMemory(e: AllocError) -> AuthError => AuthError.OutOfMemory;
+
+fn stored(e: StoreError) -> AuthError => match (e) {
+    StoreError.Unavailable => AuthError.Unavailable,
+    StoreError.Corrupt => AuthError.Corrupt,
+    StoreError.OutOfMemory => AuthError.OutOfMemory,
+};
+
+fn hashing(e: HashError) -> AuthError => match (e) {
+    HashError.Busy => AuthError.Busy,
+    HashError.BadHash => AuthError.Corrupt,
+    HashError.NoRandom => AuthError.NoRandom,
+    HashError.OutOfMemory => AuthError.OutOfMemory,
+};
+
+/// Who sends a request.
+public struct Client {
+    /// The network address, for throttling and for the audit log. An IPv6 client has a whole /64 to choose from, so the
+    /// caller gives the prefix. Behind a proxy it must be the client's and not the proxy's. When it is empty, nothing
+    /// is throttled by address.
+    public address: String;
+    /// What to call the device by in the list of sessions. The first 200 bytes are kept.
+    public device: String;
+}
+
+/// A session that was opened, or has a new token.
+public struct Login {
+    /// For the client's cookie. It is a secret, and is not kept here: this is the only time that it is seen.
+    public token: String;
+    public session: Session;
+}
+
+/// What `login` and `confirmLogin` did.
+public enum LoginResult {
+    Done(Login),
+    /// The address or the password is wrong, or the account is disabled. Which one is not told.
+    Refused,
+    /// Too many tries: one may be made after so many milliseconds. The password was not looked at.
+    Wait(u64),
+}
+
+/// What a request for a mail did.
+@derive(Equal)
+public enum MailResult {
+    /// If there is a mail to send, it is sent. Whether there is one is not told: the user is to look at their mailbox.
+    Sent,
+    /// This cannot be an address.
+    BadAddress,
+    /// Too many requests from this client: one may be made after so many milliseconds.
+    Wait(u64),
+    /// For `changeEmail`: there is no such session.
+    NoSession,
+    /// For `changeEmail`: the user has to prove who they are first, with `confirmLogin`.
+    LoginAgain,
+}
+
+/// What a new password did.
+public enum PasswordResult {
+    /// It is the password now, and this is the user's session. Every other one has ended.
+    Done(Login),
+    /// `changePassword`: the present password is wrong. `choosePassword`: the link is used up, or too old.
+    Refused,
+    /// It has fewer characters than `AuthSettings.passwordLength`.
+    TooShort,
+    /// It has more than 1024 bytes.
+    TooLong,
+    /// Too many tries at the present password.
+    Wait(u64),
+    /// There is no such session.
+    NoSession,
+}
+
+/// What `confirmEmail` did.
+@derive(Equal)
+public enum EmailResult {
+    /// The address is the user's now, and verified.
+    Done,
+    /// The link is used up, too old, or another user's.
+    Refused,
+    /// Another user took the address in the meantime.
+    Taken,
+    /// There is no such session.
+    NoSession,
+}
+
+/// The longest password that is looked at, in bytes.
+const PASSWORD_MOST: usize = 1024;
+
+/// What time it is.
+public interface TimeSource {
+    /// Unix milliseconds.
+    @effects()
+    fn now(borrow this) -> i64;
+}
+
+/// The system's clock.
+struct SystemTime {}
+
+impl TimeSource for SystemTime {
+    @effects()
+    fn now(borrow this) -> i64 => Clock.unixMillis();
+}
+
+/// The login flows, over a store, a password hash and a mailer.
+public struct Auth {
+    private accounts: Box<dyn AuthStore + Send + Share>;
+    private passwords: Box<dyn PasswordHasher + Send + Share>;
+    private mailer: Box<dyn Mailer + Send + Share>;
+    private settings: AuthSettings;
+    private clock: Box<dyn TimeSource + Send + Share>;
+}
+
+impl Auth {
+    /// The flows over `store`.
+    public fn create(
+        store: Box<dyn AuthStore + Send + Share>,
+        passwords: Box<dyn PasswordHasher + Send + Share>,
+        mailer: Box<dyn Mailer + Send + Share>,
+        settings: AuthSettings,
+    ) -> Result<Auth, AllocError> {
+        let clock: Box<dyn TimeSource + Send + Share> = Box.create(SystemTime {})?;
+        return Ok(Auth.withClock(store, passwords, mailer, settings, clock));
+    }
+
+    /// `create`, with the time in Unix milliseconds from `clock`: for tests.
+    public fn withClock(
+        store: Box<dyn AuthStore + Send + Share>,
+        passwords: Box<dyn PasswordHasher + Send + Share>,
+        mailer: Box<dyn Mailer + Send + Share>,
+        settings: AuthSettings,
+        clock: Box<dyn TimeSource + Send + Share>,
+    ) -> Auth => Auth {
+        accounts: store,
+        passwords: passwords,
+        mailer: mailer,
+        settings: settings,
+        clock: clock,
+    };
+
+    /// The store, for what has no flow: organisations, disabling a user, purging.
+    public fn store(borrow this) -> borrow Box<dyn AuthStore + Send + Share> => borrow this.accounts;
+
+    // ---- Accounts
+
+    /// Asks for an account for `email`. A new user gets a mail with a link, and chooses a password with it
+    /// (`choosePassword`). Nobody can prepare an account for somebody else's address, since a password only comes from
+    /// that mailbox. An address that has an account gets a mail that says so, and the answer here is the same.
+    public async fn signUp(borrow this, email: StringView, client: borrow Client) -> Result<MailResult, AuthError> {
+        let began = Clock.monotonicNanos();
+        let done = await this.askForMail(email, client, true);
+        await this.settle(began);
+        return done;
+    }
+
+    /// Asks for a link to choose a new password with (`choosePassword`). An address without an account gets no mail, and
+    /// the answer here is the same.
+    public async fn requestPasswordReset(
+        borrow this,
+        email: StringView,
+        client: borrow Client,
+    ) -> Result<MailResult, AuthError> {
+        let began = Clock.monotonicNanos();
+        let done = await this.askForMail(email, client, false);
+        await this.settle(began);
+        return done;
+    }
+
+    async fn askForMail(
+        borrow this,
+        typed: StringView,
+        client: borrow Client,
+        signingUp: bool,
+    ) -> Result<MailResult, AuthError> {
+        let now = this.clock.now();
+        let email = normalEmail(typed).mapErr(noMemory)? ?? { return Ok(MailResult.BadAddress); };
+        let wait = await this.tryAddress("mail", client, this.settings.mailsByAddress, now)?;
+        if (wait > 0) {
+            return Ok(MailResult.Wait(wait));
+        }
+        // Too many mails to one address: none is sent, and nobody is told.
+        if (await this.tryKey("mail to", email.view(), this.settings.mailsByAccount, now)? > 0) {
+            return Ok(MailResult.Sent);
+        }
+        var found = (await this.accounts.userByEmail(email.view())).mapErr(stored)?;
+        if (signingUp && found.isNull()) {
+            let fresh = User {
+                id: Id.random().mapErr((e) => AuthError.NoRandom)?,
+                email: email.clone().mapErr(noMemory)?,
+                emailVerifiedAt: null,
+                passwordHash: null,
+                disabled: false,
+                epoch: 0,
+                createdAt: now,
+            };
+            let id = fresh.id;
+            if ((await this.accounts.createUser(fresh)).mapErr(stored)? == Created.Done) {
+                await this.note(EventKind.UserCreated, Some(id), client, now);
+            }
+            // Also when somebody else has just made it.
+            found = (await this.accounts.userByEmail(email.view())).mapErr(stored)?;
+        }
+        let user = found ?? { return Ok(MailResult.Sent); };
+        if (user.disabled) {
+            return Ok(MailResult.Sent);
+        }
+        let unfinished = user.passwordHash.isNull() && user.emailVerifiedAt.isNull();
+        if (signingUp && !unfinished) {
+            await this.mailer.send(Mail { kind: MailKind.AccountExists, to: user.email, token: null, expiresAt: null });
+            return Ok(MailResult.Sent);
+        }
+        let kind = if (signingUp) MailKind.ChoosePassword else MailKind.ResetPassword;
+        let good = if (signingUp) this.settings.verifyMs else this.settings.resetMs;
+        let id = user.id;
+        await this.sendToken(id, Purpose.ResetPassword, kind, user.email, now + good)?;
+        await this.note(EventKind.PasswordResetRequested, Some(id), client, now);
+        return Ok(MailResult.Sent);
+    }
+
+    /// Whether `mailToken`, from a link of `signUp` or `requestPasswordReset`, is good, to show the form or not. It stays
+    /// good.
+    public async fn canChoosePassword(borrow this, mailToken: StringView) -> Result<bool, AuthError> {
+        let digest = tokenDigest(mailToken) ?? { return Ok(false); };
+        let owner = await this.accounts.tokenOwner(digest, Purpose.ResetPassword, this.clock.now());
+        return Ok(owner.mapErr(stored)?.isSome());
+    }
+
+    /// Chooses the password of the user whom `mailToken` was mailed to, uses the token up, and logs them in. Every other
+    /// session of theirs ends.
+    public async fn choosePassword(
+        borrow this,
+        mailToken: StringView,
+        password: StringView,
+        client: borrow Client,
+    ) -> Result<PasswordResult, AuthError> {
+        let now = this.clock.now();
+        match (this.unfit(password)) {
+            Some(r) => { return Ok(r); }
+            null => {}
+        }
+        // Before a hash is paid for.
+        let digest = tokenDigest(mailToken) ?? { return Ok(PasswordResult.Refused); };
+        let owner = (await this.accounts.tokenOwner(digest, Purpose.ResetPassword, now)).mapErr(stored)? ?? {
+            return Ok(PasswordResult.Refused);
+        };
+        let before = (await this.accounts.userById(owner)).mapErr(stored)? ?? { return Ok(PasswordResult.Refused); };
+        let hash = (await this.passwords.hash(password)).mapErr(hashing)?;
+        // The clock again: a hash may have waited for its turn, and the token ends when it ends.
+        let at = this.clock.now();
+        let changed = (await this.accounts.resetPassword(digest, hash.view(), at)).mapErr(stored)?;
+        if (changed.isNull()) {
+            return Ok(PasswordResult.Refused);
+        }
+        await this.note(EventKind.PasswordReset, Some(owner), client, at);
+        let user = (await this.accounts.userById(owner)).mapErr(stored)? ?? { return Ok(PasswordResult.Refused); };
+        await this.forget("login to", user.email.view());
+        if (before.passwordHash.isSome()) {
+            await this.tell(MailKind.PasswordChanged, user.email.view())?;
+        }
+        // A `match` and not `??`: docs/msvc-optimizer.md.
+        match (await this.open(borrow user, client, at)?) {
+            Some(login) => { return Ok(PasswordResult.Done(login)); }
+            null => { return Ok(PasswordResult.Refused); }
+        }
+    }
+
+    // ---- Sessions
+
+    /// Logs in with a password. A wrong password and an address without an account take the same time and get the same
+    /// answer.
+    public async fn login(
+        borrow this,
+        email: StringView,
+        password: StringView,
+        client: borrow Client,
+    ) -> Result<LoginResult, AuthError> {
+        let now = this.clock.now();
+        let address = normalEmail(email).mapErr(noMemory)? ?? { return Ok(LoginResult.Refused); };
+        if (password.length > PASSWORD_MOST) {
+            return Ok(LoginResult.Refused);
+        }
+        let wait = await this.tryLogin(address.view(), client, now)?;
+        if (wait > 0) {
+            return Ok(LoginResult.Wait(wait));
+        }
+        let found = (await this.accounts.userByEmail(address.view())).mapErr(stored)?;
+        let user = found ?? {
+            (await this.passwords.pretend(password)).mapErr(hashing)?;
+            await this.note(EventKind.LoginFailed, null, client, now);
+            return Ok(LoginResult.Refused);
+        };
+        if (!await this.proves(borrow user, password)? || user.disabled) {
+            await this.note(EventKind.LoginFailed, Some(user.id), client, now);
+            return Ok(LoginResult.Refused);
+        }
+        let login = await this.open(borrow user, client, now)? ?? { return Ok(LoginResult.Refused); };
+        await this.forget("login to", address.view());
+        await this.note(EventKind.LoggedIn, Some(user.id), client, now);
+        return Ok(LoginResult.Done(login));
+    }
+
+    /// The session whose token this is, or null; and notes that it is used.
+    public async fn session(borrow this, token: StringView) -> Result<Session?, AuthError> {
+        let digest = tokenDigest(token) ?? { return Ok(null); };
+        let now = this.clock.now();
+        let session = (await this.accounts.session(digest, now)).mapErr(stored)? ?? { return Ok(null); };
+        if (now - session.seenAt >= this.settings.touchMs) {
+            let until = now + this.settings.sessionIdleMs;
+            // False: it ended since it was read, so it is not one to answer with.
+            if (!(await this.accounts.touchSession(digest, now, until)).mapErr(stored)?) {
+                return Ok(null);
+            }
+        }
+        return Ok(Some(session));
+    }
+
+    /// Whether the user of `session` proved who they are recently enough for an action that is sensitive.
+    public fn isRecent(borrow this, session: borrow Session) -> bool =>
+        this.clock.now() - session.authenticatedAt < this.settings.recentMs;
+
+    /// Asks a user who is logged in for their password again, before something sensitive. The session gets a new token,
+    /// and the old one opens nothing.
+    public async fn confirmLogin(
+        borrow this,
+        token: StringView,
+        password: StringView,
+        client: borrow Client,
+    ) -> Result<LoginResult, AuthError> {
+        let now = this.clock.now();
+        let session = await this.session(token)? ?? { return Ok(LoginResult.Refused); };
+        let user = (await this.accounts.userById(session.user)).mapErr(stored)? ?? { return Ok(LoginResult.Refused); };
+        if (password.length > PASSWORD_MOST) {
+            return Ok(LoginResult.Refused);
+        }
+        let wait = await this.tryLogin(user.email.view(), client, now)?;
+        if (wait > 0) {
+            return Ok(LoginResult.Wait(wait));
+        }
+        if (!await this.proves(borrow user, password)?) {
+            await this.note(EventKind.LoginFailed, Some(user.id), client, now);
+            return Ok(LoginResult.Refused);
+        }
+        let login = await this.renew(session.token, now)? ?? { return Ok(LoginResult.Refused); };
+        await this.forget("login to", user.email.view());
+        return Ok(LoginResult.Done(login));
+    }
+
+    /// Ends the session with this token. It is no error if there is none.
+    public async fn logout(borrow this, token: StringView, client: borrow Client) -> Result<void, AuthError> {
+        let digest = tokenDigest(token) ?? { return Ok(); };
+        let now = this.clock.now();
+        let session = (await this.accounts.session(digest, now)).mapErr(stored)?;
+        let ended = (await this.accounts.endSession(digest)).mapErr(stored)?;
+        if (session is Some(s) && ended) {
+            await this.note(EventKind.LoggedOut, Some(s.user), client, now);
+        }
+        return Ok();
+    }
+
+    /// The live sessions of the user whose token this is, the last used first; none when the token opens nothing.
+    public async fn sessions(borrow this, token: StringView) -> Result<Vector<Session>, AuthError> {
+        let own = await this.session(token)? ?? { return Ok(Vector<Session>.create()); };
+        return (await this.accounts.sessionsOf(own.user, this.clock.now())).mapErr(stored);
+    }
+
+    /// Ends another session of the user whose token this is, by its name; false if it is not theirs.
+    public async fn endSession(
+        borrow this,
+        token: StringView,
+        id: Id,
+        client: borrow Client,
+    ) -> Result<bool, AuthError> {
+        let own = await this.session(token)? ?? { return Ok(false); };
+        let ended = (await this.accounts.endSessionOf(own.user, id)).mapErr(stored)?;
+        if (ended) {
+            await this.note(EventKind.SessionsRevoked, Some(own.user), client, this.clock.now());
+        }
+        return Ok(ended);
+    }
+
+    /// Ends every session of the user whose token this is, but this one; false if the token opens nothing.
+    public async fn endOtherSessions(
+        borrow this,
+        token: StringView,
+        client: borrow Client,
+    ) -> Result<bool, AuthError> {
+        let own = await this.session(token)? ?? { return Ok(false); };
+        let _ = (await this.accounts.endSessions(own.user, Some(own.token))).mapErr(stored)?;
+        await this.note(EventKind.SessionsRevoked, Some(own.user), client, this.clock.now());
+        return Ok(true);
+    }
+
+    // ---- Changes
+
+    /// Changes the password of a user who is logged in and knows the present one. Every other session ends, and this one
+    /// gets a new token.
+    public async fn changePassword(
+        borrow this,
+        token: StringView,
+        present: StringView,
+        password: StringView,
+        client: borrow Client,
+    ) -> Result<PasswordResult, AuthError> {
+        let now = this.clock.now();
+        let session = await this.session(token)? ?? { return Ok(PasswordResult.NoSession); };
+        let user = (await this.accounts.userById(session.user)).mapErr(stored)? ?? {
+            return Ok(PasswordResult.NoSession);
+        };
+        match (this.unfit(password)) {
+            Some(r) => { return Ok(r); }
+            null => {}
+        }
+        if (present.length > PASSWORD_MOST) {
+            return Ok(PasswordResult.Refused);
+        }
+        let wait = await this.tryLogin(user.email.view(), client, now)?;
+        if (wait > 0) {
+            return Ok(PasswordResult.Wait(wait));
+        }
+        if (!await this.proves(borrow user, present)?) {
+            await this.note(EventKind.LoginFailed, Some(user.id), client, now);
+            return Ok(PasswordResult.Refused);
+        }
+        let hash = (await this.passwords.hash(password)).mapErr(hashing)?;
+        let kept = Some(session.token);
+        // False: the password was changed since it was checked, and the one that was checked is no longer it.
+        if (!(await this.accounts.setPassword(user.id, user.epoch, hash.view(), kept)).mapErr(stored)?) {
+            return Ok(PasswordResult.Refused);
+        }
+        await this.note(EventKind.PasswordChanged, Some(user.id), client, now);
+        await this.forget("login to", user.email.view());
+        await this.tell(MailKind.PasswordChanged, user.email.view())?;
+        // A `match` and not `??`: docs/msvc-optimizer.md.
+        match (await this.renew(session.token, this.clock.now())?) {
+            Some(login) => { return Ok(PasswordResult.Done(login)); }
+            null => { return Ok(PasswordResult.NoSession); }
+        }
+    }
+
+    /// Asks to change the address of a user who logged in recently, or to verify the one they have. A mail with a link
+    /// goes to `email`, and nothing changes before `confirmEmail`.
+    public async fn changeEmail(
+        borrow this,
+        token: StringView,
+        email: StringView,
+        client: borrow Client,
+    ) -> Result<MailResult, AuthError> {
+        let began = Clock.monotonicNanos();
+        let done = await this.askForEmail(token, email, client);
+        await this.settle(began);
+        return done;
+    }
+
+    async fn askForEmail(
+        borrow this,
+        token: StringView,
+        typed: StringView,
+        client: borrow Client,
+    ) -> Result<MailResult, AuthError> {
+        let now = this.clock.now();
+        let session = await this.session(token)? ?? { return Ok(MailResult.NoSession); };
+        if (!this.isRecent(borrow session)) {
+            return Ok(MailResult.LoginAgain);
+        }
+        let email = normalEmail(typed).mapErr(noMemory)? ?? { return Ok(MailResult.BadAddress); };
+        let wait = await this.tryAddress("mail", client, this.settings.mailsByAddress, now)?;
+        if (wait > 0) {
+            return Ok(MailResult.Wait(wait));
+        }
+        if (await this.tryKey("mail to", email.view(), this.settings.mailsByAccount, now)? > 0) {
+            return Ok(MailResult.Sent);
+        }
+        if ((await this.accounts.userByEmail(email.view())).mapErr(stored)? is Some(holder)) {
+            if (holder.id != session.user) {
+                await this.tell(MailKind.AccountExists, holder.email.view())?;
+                return Ok(MailResult.Sent);
+            }
+        }
+        let until = now + this.settings.verifyMs;
+        await this.sendToken(session.user, Purpose.VerifyEmail, MailKind.VerifyEmail, email, until)?;
+        return Ok(MailResult.Sent);
+    }
+
+    /// Uses up a link of `changeEmail`. The user must be logged in to the account that asked for it: a mail to a mistyped
+    /// address reaches a stranger, whose click must not make the account theirs.
+    public async fn confirmEmail(
+        borrow this,
+        token: StringView,
+        mailToken: StringView,
+        client: borrow Client,
+    ) -> Result<EmailResult, AuthError> {
+        let now = this.clock.now();
+        let session = await this.session(token)? ?? { return Ok(EmailResult.NoSession); };
+        let digest = tokenDigest(mailToken) ?? { return Ok(EmailResult.Refused); };
+        // Whose a token is never changes, so this may be asked before.
+        let owner = (await this.accounts.tokenOwner(digest, Purpose.VerifyEmail, now)).mapErr(stored)?;
+        if (owner != Some(session.user)) {
+            return Ok(EmailResult.Refused);
+        }
+        let before = (await this.accounts.userById(session.user)).mapErr(stored)? ?? {
+            return Ok(EmailResult.NoSession);
+        };
+        match ((await this.accounts.verifyEmail(digest, now)).mapErr(stored)?) {
+            Verified.Done(_) => {}
+            Verified.BadToken => { return Ok(EmailResult.Refused); }
+            Verified.Taken => { return Ok(EmailResult.Taken); }
+        }
+        await this.note(EventKind.EmailVerified, Some(session.user), client, now);
+        if ((await this.accounts.userById(session.user)).mapErr(stored)? is Some(after)) {
+            if (after.email.view() != before.email.view()) {
+                await this.tell(MailKind.EmailChanged, before.email.view())?;
+            }
+        }
+        return Ok(EmailResult.Done);
+    }
+
+    // ---- What the flows share
+
+    /// Whether `password` is the user's. It takes as long when they have none, and makes an old hash again.
+    async fn proves(borrow this, user: borrow User, password: StringView) -> Result<bool, AuthError> {
+        match (borrow user.passwordHash) {
+            Some(hash) => {
+                match ((await this.passwords.verify(password, hash.view())).mapErr(hashing)?) {
+                    Checked.Wrong => { return Ok(false); }
+                    Checked.Right => { return Ok(true); }
+                    Checked.RightButOld => {
+                        // Best effort: with no room for another hash now, the next login makes it.
+                        if (await this.passwords.hash(password) is Ok(fresh)) {
+                            let _ = await this.accounts.upgradePasswordHash(user.id, hash.view(), fresh.view());
+                        }
+                        return Ok(true);
+                    }
+                }
+            }
+            null => {
+                (await this.passwords.pretend(password)).mapErr(hashing)?;
+                return Ok(false);
+            }
+        }
+    }
+
+    /// Opens a session for `user`, as they were when their password was checked; null if that is no longer so.
+    async fn open(
+        borrow this,
+        user: borrow User,
+        client: borrow Client,
+        now: i64,
+    ) -> Result<Login?, AuthError> {
+        let token = newToken()?;
+        let session = Session {
+            token: Digest.of(token.view().bytes()),
+            id: Id.random().mapErr((e) => AuthError.NoRandom)?,
+            user: user.id,
+            device: shortened(client.device.view(), 200).mapErr(noMemory)?,
+            createdAt: now,
+            authenticatedAt: now,
+            seenAt: now,
+            idleUntil: now + this.settings.sessionIdleMs,
+            expiresAt: now + this.settings.sessionMs,
+        };
+        let kept = session.copy().mapErr(noMemory)?;
+        if (!(await this.accounts.createSession(kept, user.epoch)).mapErr(stored)?) {
+            return Ok(null);
+        }
+        return Ok(Some(Login { token: token, session: session }));
+    }
+
+    /// Gives a session a new token; null if it has ended.
+    async fn renew(borrow this, old: Digest, now: i64) -> Result<Login?, AuthError> {
+        let token = newToken()?;
+        let digest = Digest.of(token.view().bytes());
+        if (!(await this.accounts.renewSession(old, digest, now)).mapErr(stored)?) {
+            return Ok(null);
+        }
+        let session = (await this.accounts.session(digest, now)).mapErr(stored)? ?? { return Ok(null); };
+        return Ok(Some(Login { token: token, session: session }));
+    }
+
+    /// Why `password` cannot be chosen; null if it can.
+    fn unfit(borrow this, password: StringView) -> PasswordResult? {
+        if (password.length > PASSWORD_MOST) {
+            return Some(PasswordResult.TooLong);
+        }
+        var characters: u32 = 0;
+        for (c in password.chars()) {
+            characters += 1;
+        }
+        return if (characters < this.settings.passwordLength) Some(PasswordResult.TooShort) else null;
+    }
+
+    /// Takes a try to log in to the account of `email`, which need not exist; how long to wait, or 0.
+    async fn tryLogin(borrow this, email: StringView, client: borrow Client, now: i64) -> Result<u64, AuthError> {
+        var wait = await this.tryAddress("login", client, this.settings.loginsByAddress, now)?;
+        if (wait == 0) {
+            wait = await this.tryKey("login to", email, this.settings.loginsByAccount, now)?;
+        }
+        if (wait > 0) {
+            await this.note(EventKind.LoginThrottled, null, client, now);
+        }
+        return Ok(wait);
+    }
+
+    async fn tryAddress(
+        borrow this,
+        what: StringView,
+        client: borrow Client,
+        pace: Pace,
+        now: i64,
+    ) -> Result<u64, AuthError> {
+        if (client.address.length == 0) {
+            return Ok(0);
+        }
+        return await this.tryKey(what, client.address.view(), pace, now);
+    }
+
+    async fn tryKey(
+        borrow this,
+        what: StringView,
+        whose: StringView,
+        pace: Pace,
+        now: i64,
+    ) -> Result<u64, AuthError> {
+        let key = throttleKey(what, whose).mapErr(noMemory)?;
+        return (await this.accounts.takeTry(key, pace, now)).mapErr(stored);
+    }
+
+    /// Forgets the tries at a key. If it cannot, they are given back in time.
+    async fn forget(borrow this, what: StringView, whose: StringView) {
+        if (throttleKey(what, whose) is Ok(key)) {
+            let _ = await this.accounts.forgetTries(key);
+        }
+    }
+
+    /// Mails `to` a link that is good until `until`.
+    async fn sendToken(
+        borrow this,
+        user: Id,
+        purpose: Purpose,
+        kind: MailKind,
+        to: String,
+        until: i64,
+    ) -> Result<void, AuthError> {
+        let token = newToken()?;
+        let kept = OneTimeToken {
+            token: Digest.of(token.view().bytes()),
+            user: user,
+            purpose: purpose,
+            email: to.clone().mapErr(noMemory)?,
+            expiresAt: until,
+        };
+        if ((await this.accounts.putToken(kept)).mapErr(stored)?) {
+            await this.mailer.send(Mail { kind: kind, to: to, token: Some(token), expiresAt: Some(until) });
+        }
+        return Ok();
+    }
+
+    /// Mails `to` a notice.
+    async fn tell(borrow this, kind: MailKind, to: StringView) -> Result<void, AuthError> {
+        let copy = String.from(to).mapErr(noMemory)?;
+        await this.mailer.send(Mail { kind: kind, to: copy, token: null, expiresAt: null });
+        return Ok();
+    }
+
+    /// Writes to the audit log, if it can: what happened has happened.
+    async fn note(borrow this, kind: EventKind, user: Id?, client: borrow Client, now: i64) {
+        if (shortened(client.address.view(), 200) is Ok(address)) {
+            let event = Event { at: now, kind: kind, user: user, by: null, organization: null, address: address };
+            let _ = await this.accounts.record(event);
+        }
+    }
+
+    /// Waits until `answerMs` after `began`.
+    async fn settle(borrow this, began: u64) {
+        let spent = (Clock.monotonicNanos() - began) / 1000000;
+        let least = this.settings.answerMs as u64;
+        if (spent < least) {
+            let _ = await Timer.sleep(least - spent);
+        }
+    }
+}
+
+/// The key of the tries at `what` by or to `whose`.
+fn throttleKey(what: StringView, whose: StringView) -> Result<Digest, AllocError> {
+    var text = Vector<u8>.create();
+    text.extend(what.bytes())?;
+    text.push(0)?;
+    text.extend(whose.bytes())?;
+    return Ok(Digest.of(text.view()));
+}

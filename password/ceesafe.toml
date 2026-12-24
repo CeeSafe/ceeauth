@@ -7,3 +7,4 @@ tests = ["tests"]
 ceesafec = ">=0.95.121"
 
 [dependencies]
+ceeauth = { path = ".." }

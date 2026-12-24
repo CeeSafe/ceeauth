@@ -1,0 +1,37 @@
+// What the library has to say to a user by mail.
+
+/// What a mail is about. The application writes the text.
+@derive(Equal)
+public enum MailKind {
+    /// To a new user: a link with the token, to choose a password. Whoever did not sign up can ignore it.
+    ChoosePassword,
+    /// Somebody signed up with, or changed theirs to, an address that has an account: the user can log in, or ask for
+    /// a new password.
+    AccountExists,
+    /// A link with the token, to choose a new password.
+    ResetPassword,
+    /// To the new address of a user who is changing it, or theirs to verify: a link with the token.
+    VerifyEmail,
+    /// The password was changed. Whoever did not do it should reset it.
+    PasswordChanged,
+    /// To the old address: the account has another one now.
+    EmailChanged,
+}
+
+/// A mail to send.
+public struct Mail {
+    public kind: MailKind;
+    public to: String;
+    /// What the link carries: 64 characters that need no escaping in a URL. It is a secret, and must not be logged.
+    public token: String?;
+    /// When the token ends.
+    public expiresAt: i64?;
+}
+
+/// Sends mail.
+public interface Mailer {
+    /// Takes `mail` to be sent. It should put it in a queue and return: an answer that waits for a mail server tells by
+    /// how long it takes that the address has an account. Failures are the mailer's to retry and to log, since the
+    /// client must not be told of them either.
+    async fn send(borrow this, mail: Mail);
+}

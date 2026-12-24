@@ -1,16 +1,17 @@
 #!/usr/bin/env python3
-"""Checks the conformance suite itself: each mutation below breaks one rule of AuthStore in a copy of the in-memory
-store, and the suite must fail on every one of them.
+"""Checks the tests themselves: each mutation below breaks one rule in a copy of the sources, and the tests must fail on
+every one of them. STORE breaks the in-memory store, and the conformance suite must notice; AUTH breaks the login flows,
+and PASSWORD the hasher, and the tests of their packages must.
 
-usage: python3 tools/mutate_store.py [TEXT]     only the mutations whose name contains TEXT
+usage: python3 tools/mutate.py [TEXT]     only the mutations whose name contains TEXT
 """
 import pathlib, shutil, subprocess, sys, tempfile
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 
-# (name, the text in src/memory.cee, what replaces it, which occurrence of the text); or, for several changes at once,
+# (name, the text in the source, what replaces it, which occurrence of the text); or, for several changes at once,
 # a list of (text, replacement) in place of the text
-MUTATIONS = [
+STORE = [
     ("an address may be taken twice", "|| t.emailAt(user.email.view()).isSome()", "", 0),
     ("an id may be taken twice", "t.userAt(user.id).isSome() || ", "", 0),
     ("setPassword ignores the epoch", "if (t.users[i].epoch != epoch) {", "if (false) {", 0),
@@ -169,20 +170,83 @@ MUTATIONS = [
     ("purge takes live throttles", "if (now < t.tries[i].until) {", "if (false) {", 0),
 ]
 
+AUTH = [
+    ("auth: an unknown address is answered at once", "            (await this.passwords.pretend(password)).mapErr(hashing)?;\n            await this.note", "            await this.note", 0),
+    ("auth: no password is answered at once", "                (await this.passwords.pretend(password)).mapErr(hashing)?;\n", "", 0),
+    ("auth: any password is right", "Checked.Wrong => { return Ok(false); }", "Checked.Wrong => { return Ok(true); }", 0),
+    ("auth: an old hash is kept", "if (await this.passwords.hash(password) is Ok(fresh)) {", "if (false && await this.passwords.hash(password) is Ok(fresh)) {", 0),
+    ("auth: accounts are not throttled", "if (wait == 0) {", "if (false) {", 0),
+    ("auth: addresses are not throttled", "if (client.address.length == 0) {", "if (true) {", 0),
+    ("auth: a login gives no tries back", '        await this.forget("login to", address.view());\n', "", 0),
+    ("auth: a new password gives no tries back", '        await this.forget("login to", user.email.view());\n        if (before', "        if (before", 0),
+    ("auth: a login does not wait", "return Ok(LoginResult.Wait(wait));", "", 0),
+    ("auth: confirming does not wait", "return Ok(LoginResult.Wait(wait));", "", 1),
+    ("auth: changing does not wait", "return Ok(PasswordResult.Wait(wait));", "", 0),
+    ("auth: a mailbox is flooded", "this.settings.mailsByAccount, now)? > 0) {", "this.settings.mailsByAccount, now)? > 1000000000) {", 0),
+    ("auth: signing up again sends a link", "if (signingUp && !unfinished) {", "if (false) {", 0),
+    ("auth: a reset makes an account", "if (signingUp && found.isNull()) {", "if (found.isNull()) {", 0),
+    ("auth: answers do not take their time", "if (spent < least) {", "if (false) {", 0),
+    ("auth: a link lasts a day", "else this.settings.resetMs;", "else this.settings.verifyMs;", 0),
+    ("auth: short passwords", "characters < this.settings.passwordLength", "false", 0),
+    ("auth: bytes are counted", "for (c in password.chars()) {", "for (c in password.bytes()) {", 0),
+    ("auth: a reset is not told", "if (before.passwordHash.isSome()) {", "if (false) {", 0),
+    ("auth: a first password is told as a change", "if (before.passwordHash.isSome()) {", "if (true) {", 0),
+    ("auth: use is not noted", "if (now - session.seenAt >= this.settings.touchMs) {", "if (false) {", 0),
+    ("auth: sessions last for ever", "expiresAt: now + this.settings.sessionMs,", "expiresAt: now + 100 * this.settings.sessionMs,", 0),
+    ("auth: every login is recent", "this.clock.now() - session.authenticatedAt < this.settings.recentMs", "true", 0),
+    ("auth: confirming proves nothing", "if (!await this.proves(borrow user, password)?) {", "if (false) {", 0),
+    ("auth: confirming keeps the token", "(await this.accounts.renewSession(old, digest, now)).mapErr(stored)?", "(await this.accounts.touchSession(old, now, now + 1000000)).mapErr(stored)?", 0),
+    ("auth: logging out does nothing", "let ended = (await this.accounts.endSession(digest)).mapErr(stored)?;", "let ended = true;", 0),
+    ("auth: the others go on", "let _ = (await this.accounts.endSessions(own.user, Some(own.token))).mapErr(stored)?;", "", 0),
+    ("auth: the present password is not asked", "if (!await this.proves(borrow user, present)?) {", "if (false) {", 0),
+    ("auth: a change ends this session", "let kept = Some(session.token);", "let kept: Digest? = null;", 0),
+    ("auth: an address changes without asking", "if (!this.isRecent(borrow session)) {", "if (false) {", 0),
+    ("auth: a taken address gets a link", "if (holder.id != session.user) {", "if (false) {", 0),
+    ("auth: anybody confirms an address", "if (owner != Some(session.user)) {", "if (false) {", 0),
+    ("auth: the old address is not told", "if (after.email.view() != before.email.view()) {", "if (false) {", 0),
+    ("auth: a login outlives its password", "(await this.accounts.createSession(kept, user.epoch)).mapErr(stored)?", "(await this.accounts.createSession(kept, (await this.accounts.userById(user.id)).mapErr(stored)?!.epoch)).mapErr(stored)?", 0),
+    ("auth: the log is empty", "let _ = await this.accounts.record(event);", "", 0),
+]
 
-def replaced(text, old, new, nth):
+PASSWORD = [
+    ("hash: every hash matches", "if (!ConstantTime.equal(hash[0..size], phc.hash.view())) {", "if (false) {", 0),
+    ("hash: the stored cost is not used", "await this.derive(phc.cost,", "await this.derive(this.cost,", 0),
+    ("hash: no hash is old", "if (present) Checked.Right else Checked.RightButOld", "Checked.Right", 0),
+    ("hash: one salt for all", "Random.fill(mut salt[..]).mapErr((e) => HashError.NoRandom)?;", "salt[0] = 1;", 0),
+    ("hash: the queue has no end", "if (this.waiting.fetchAdd(1) >= this.queue) {", "if (this.waiting.fetchAdd(1) >= 1000) {", 0),
+    ("hash: a turn is not given back", "let _ = this.turns.tryRecv();", "", 0),
+]
+
+PHC = [
+    ("phc: any memory", "memory > MEMORY_MOST || ", "", 0),
+    ("phc: a cut hash", "hash.length < 16 || ", "", 0),
+    ("phc: bits left over", "bits == 6 || held & ((1u32 << bits) - 1) != 0", "bits == 6", 0),
+    ("phc: text before it", "if (halves.left.length == 0) Some(halves.right) else null", "Some(halves.right)", 0),
+    ("phc: signs", "if (c < '0' || c > '9') {", "if (false) {", 0),
+]
+
+# (mutations, the file they change, the package whose tests must notice, further arguments of `ceesafec test`)
+SETS = [
+    (STORE, "src/memory.cee", "conformance", ["--filter", "theMemoryStoreKeepsTheRules"]),
+    (AUTH, "src/auth.cee", ".", []),
+    (PASSWORD, "password/src/hasher.cee", "password", []),
+    (PHC, "password/src/phc.cee", "password", []),
+]
+
+
+def replaced(text, old, new, nth, file):
     at = -1
     for _ in range(nth + 1):
         at = text.find(old, at + 1)
         if at < 0:
-            raise SystemExit(f"mutate_store: not in src/memory.cee: {old!r} ({nth})")
+            raise SystemExit(f"mutate: not in {file}: {old!r} ({nth})")
     return text[:at] + new + text[at + len(old):]
 
 
 def reason(out):
-    """The line under the failed test's header: the rule's name and what was expected."""
+    """The first failed test and the line under its header: what was expected."""
     lines = out.splitlines()
-    return next((b.strip() for a, b in zip(lines, lines[1:]) if a.startswith("---- ")), "?")
+    return next((a.split()[1].rstrip(":") + ": " + b.strip() for a, b in zip(lines, lines[1:]) if a.startswith("---- ")), "?")
 
 
 def main():
@@ -191,28 +255,30 @@ def main():
     with tempfile.TemporaryDirectory() as tmp:
         copy = pathlib.Path(tmp) / "ceeauth"
         shutil.copytree(ROOT, copy, ignore=shutil.ignore_patterns(".git", "out"))
-        source = copy / "src" / "memory.cee"
-        original = source.read_text(encoding="utf-8")
-        for name, old, new, nth in MUTATIONS:
-            if wanted not in name:
-                continue
-            ran += 1
-            changed = original
-            for a, b in old if isinstance(old, list) else [(old, new)]:
-                changed = replaced(changed, a, b, nth)
-            source.write_text(changed, encoding="utf-8", newline="\n")
-            r = subprocess.run(["ceesafec", "test", "--filter", "theMemoryStoreKeepsTheRules"], cwd=copy / "conformance",
-                               capture_output=True, text=True, encoding="utf-8", errors="replace")
-            out = r.stdout + r.stderr
-            if "1 passed" in out:
-                survived.append(name)
-                verdict = "SURVIVED"
-            elif "0 passed, 1 failed" in out:
-                verdict = "caught: " + reason(out)
-            else:
-                broken.append(name)
-                verdict = "DID NOT BUILD\n" + out[-800:]
-            print(f"{name:42} {verdict}", flush=True)
+        for mutations, file, package, more in SETS:
+            source = copy / file
+            original = source.read_text(encoding="utf-8")
+            for name, old, new, nth in mutations:
+                if wanted not in name:
+                    continue
+                ran += 1
+                changed = original
+                for a, b in old if isinstance(old, list) else [(old, new)]:
+                    changed = replaced(changed, a, b, nth, file)
+                source.write_text(changed, encoding="utf-8", newline="\n")
+                r = subprocess.run(["ceesafec", "test", *more], cwd=copy / package, capture_output=True, text=True,
+                                   encoding="utf-8", errors="replace")
+                out = r.stdout + r.stderr
+                if ", 0 failed" in out:
+                    survived.append(name)
+                    verdict = "SURVIVED"
+                elif " passed, " in out:
+                    verdict = "caught: " + reason(out)
+                else:
+                    broken.append(name)
+                    verdict = "DID NOT BUILD\n" + out[-800:]
+                print(f"{name:46} {verdict}", flush=True)
+            source.write_text(original, encoding="utf-8", newline="\n")
     print(f"{ran} mutations, {len(survived)} survived, {len(broken)} did not build")
     sys.exit(1 if survived or broken else 0)
 

@@ -1,0 +1,557 @@
+// The login flows, over the store in memory, with a hash, a mailbox and a clock of the tests' own.
+
+/// Counts the hashes it is asked for. A "hash" is the password after a version: `2:` now, `1:` for an old one.
+struct FakeHasher {
+    asked: Arc<AtomicU32>;
+    /// How long a check takes.
+    delayMs: u64;
+}
+
+impl PasswordHasher for FakeHasher {
+    async fn hash(borrow this, password: StringView) -> Result<String, HashError> =>
+        String.format($"2:{password}").mapErr((e) => HashError.OutOfMemory);
+
+    async fn verify(borrow this, password: StringView, stored: StringView) -> Result<Checked, HashError> {
+        let _ = this.asked.get().fetchAdd(1);
+        if (this.delayMs > 0) {
+            let _ = await Timer.sleep(this.delayMs);
+        }
+        let halves = stored.splitOnce(":") ?? { return Err(HashError.BadHash); };
+        if (halves.right != password) {
+            return Ok(Checked.Wrong);
+        }
+        return Ok(if (halves.left == "2") Checked.Right else Checked.RightButOld);
+    }
+
+    async fn pretend(borrow this, password: StringView) -> Result<void, HashError> {
+        let _ = this.asked.get().fetchAdd(1);
+        return Ok();
+    }
+}
+
+struct Mailbox {
+    mails: Arc<AsyncMutex<Vector<Mail>>>;
+}
+
+impl Mailer for Mailbox {
+    async fn send(borrow this, mail: Mail) {
+        if (await this.mails.get().lock() is Ok(guard)) {
+            var g = guard;
+            let _ = g.data().push(mail);
+        }
+    }
+}
+
+struct TestTime {
+    ms: Arc<AtomicU64>;
+}
+
+impl TimeSource for TestTime {
+    @effects()
+    fn now(borrow this) -> i64 => truncate<i64>(this.ms.get().load());
+}
+
+struct World {
+    auth: Auth;
+    mails: Arc<AsyncMutex<Vector<Mail>>>;
+    ms: Arc<AtomicU64>;
+    asked: Arc<AtomicU32>;
+    client: Client;
+}
+
+fn memory(e: AllocError) -> TestFailure => TestFailure.create("out of memory");
+
+fn ok<T>(r: Result<T, AuthError>) -> Result<T, TestFailure> => r.mapErr((e) => TestFailure.create(match (e) {
+    AuthError.Unavailable => "Unavailable",
+    AuthError.Corrupt => "Corrupt",
+    AuthError.Busy => "Busy",
+    AuthError.NoRandom => "NoRandom",
+    AuthError.OutOfMemory => "OutOfMemory",
+}));
+
+fn kept<T>(r: Result<T, StoreError>) -> Result<T, TestFailure> => r.mapErr((e) => TestFailure.create("the store failed"));
+
+fn world(delayMs: u64, answerMs: u32) -> Result<World, TestFailure> {
+    let mails = Arc<AsyncMutex<Vector<Mail>>>.create(AsyncMutex<Vector<Mail>>.create(Vector<Mail>.create()).mapErr(memory)?).mapErr(memory)?;
+    let ms = Arc<AtomicU64>.create(AtomicU64.create(1000000)).mapErr(memory)?;
+    let asked = Arc<AtomicU32>.create(AtomicU32.create(0)).mapErr(memory)?;
+    let store: Box<dyn AuthStore + Send + Share> = Box.create(MemoryStore.create().mapErr(memory)?).mapErr(memory)?;
+    let hasher: Box<dyn PasswordHasher + Send + Share> =
+        Box.create(FakeHasher { asked: asked.clone(), delayMs: delayMs }).mapErr(memory)?;
+    let mailer: Box<dyn Mailer + Send + Share> = Box.create(Mailbox { mails: mails.clone() }).mapErr(memory)?;
+    let time: Box<dyn TimeSource + Send + Share> = Box.create(TestTime { ms: ms.clone() }).mapErr(memory)?;
+    var settings = AuthSettings.defaults();
+    settings.answerMs = answerMs;
+    return Ok(World {
+        auth: Auth.withClock(store, hasher, mailer, settings, time),
+        mails: mails,
+        ms: ms,
+        asked: asked,
+        client: Client {
+            address: String.from("192.0.2.1").mapErr(memory)?,
+            device: String.from("a browser").mapErr(memory)?,
+        },
+    });
+}
+
+impl World {
+    fn pass(borrow this, ms: i64) {
+        let _ = this.ms.get().fetchAdd(truncate<u64>(ms));
+    }
+
+    /// Takes the mails that are there.
+    async fn takeMails(borrow this) -> Result<Vector<Mail>, TestFailure> {
+        var taken = Vector<Mail>.create();
+        match (await this.mails.get().lock()) {
+            Ok(guard) => {
+                var g = guard;
+                let box = g.data();
+                while (box.pop() is Some(m)) {
+                    taken.push(m).mapErr(memory)?;
+                }
+            }
+            Err(_) => { return Err(TestFailure.create("cancelled")); }
+        }
+        return Ok(taken);
+    }
+
+    /// Takes the only mail there is, which must be of this kind and to this address; its token, or "".
+    async fn mail(borrow this, kind: MailKind, to: StringView) -> Result<String, TestFailure> {
+        var box = await this.takeMails()?;
+        Check.equalU64(1, box.length as u64)?;
+        let m = box.pop() ?? { return Err(TestFailure.create("no mail")); };
+        Check.isTrue(m.kind == kind, "the mail is of another kind")?;
+        Check.equalText(to, m.to.view())?;
+        match (m.token) {
+            Some(token) => { return Ok(token); }
+            null => { return Ok(String.create()); }
+        }
+    }
+
+    async fn noMail(borrow this) -> Result<void, TestFailure> =>
+        Check.equalU64(0, await this.takeMails()?.length as u64);
+
+    /// Signs `email` up with `password`; the session's token.
+    async fn join(borrow this, email: StringView, password: StringView) -> Result<String, TestFailure> {
+        let asked = ok(await this.auth.signUp(email, borrow this.client))?;
+        Check.isTrue(asked == MailResult.Sent, "signing up is answered")?;
+        let link = await this.mail(MailKind.ChoosePassword, email)?;
+        return opened(ok(await this.auth.choosePassword(link.view(), password, borrow this.client))?);
+    }
+
+    async fn login(borrow this, email: StringView, password: StringView) -> Result<LoginResult, TestFailure> =>
+        ok(await this.auth.login(email, password, borrow this.client));
+
+    async fn live(borrow this, token: borrow String) -> Result<bool, TestFailure> =>
+        Ok(ok(await this.auth.session(token.view()))?.isSome());
+}
+
+fn opened(r: PasswordResult) -> Result<String, TestFailure> {
+    match (r) {
+        PasswordResult.Done(login) => { return Ok(login.token); }
+        _ => { return Err(TestFailure.create("the password was not taken")); }
+    }
+}
+
+fn entered(r: LoginResult) -> Result<String, TestFailure> {
+    match (r) {
+        LoginResult.Done(login) => { return Ok(login.token); }
+        LoginResult.Refused => { return Err(TestFailure.create("the login was refused")); }
+        LoginResult.Wait(_) => { return Err(TestFailure.create("the login has to wait")); }
+    }
+}
+
+fn denied(r: LoginResult, what: StringView) -> Result<void, TestFailure> => Check.isTrue(r is LoginResult.Refused, what);
+
+fn waits(r: LoginResult, ms: u64) -> Result<void, TestFailure> {
+    match (r) {
+        LoginResult.Wait(n) => { return Check.equalU64(ms, n); }
+        _ => { return Check.fail("the login does not wait"); }
+    }
+}
+
+const LONG: StringView = "correct horse battery";
+const OTHER: StringView = "another long password";
+
+@test
+async fn signingUpAndLoggingIn() -> Result<void, TestFailure> {
+    let w = world(0, 0)?;
+    Check.isTrue(ok(await w.auth.signUp("nobody", borrow w.client))? == MailResult.BadAddress, "an address has an @")?;
+    Check.isTrue(ok(await w.auth.signUp(" Ann@X.org", borrow w.client))? == MailResult.Sent, "signing up is answered")?;
+    let link = await w.mail(MailKind.ChoosePassword, "ann@x.org")?;
+    Check.equalU64(64, link.length as u64)?;
+    denied(await w.login("ann@x.org", LONG)?, "there is no password yet")?;
+    Check.isTrue(ok(await w.auth.canChoosePassword(link.view()))?, "the link is good")?;
+
+    // What cannot be a password leaves the link good.
+    let short = ok(await w.auth.choosePassword(link.view(), "14 characters.", borrow w.client))?;
+    Check.isTrue(short is PasswordResult.TooShort, "14 characters are too few")?;
+    let bytes = ok(await w.auth.choosePassword(link.view(), "ëëëëëëëëëëëëëë", borrow w.client))?;
+    Check.isTrue(bytes is PasswordResult.TooShort, "characters are counted, not bytes")?;
+    let first = opened(ok(await w.auth.choosePassword(link.view(), LONG, borrow w.client))?)?;
+    Check.isTrue(await w.live(borrow first)?, "choosing a password logs in")?;
+    Check.isFalse(ok(await w.auth.canChoosePassword(link.view()))?, "the link is used up")?;
+    let again = ok(await w.auth.choosePassword(link.view(), OTHER, borrow w.client))?;
+    Check.isTrue(again is PasswordResult.Refused, "the link is good once")?;
+    // No notice of a change: there was no password before.
+    await w.noMail()?;
+
+    let second = entered(await w.login("ANN@x.org ", LONG)?)?;
+    Check.isTrue(first.view() != second.view(), "each login has its own token")?;
+    denied(await w.login("ann@x.org", OTHER)?, "a wrong password is refused")?;
+    denied(await w.login("ann@x.org", "")?, "no password is refused")?;
+    let user = kept(await w.auth.store().userByEmail("ann@x.org"))? ?? { return Check.fail("the user is there"); };
+    return Check.isTrue(user.emailVerifiedAt.isSome(), "the link verified the address");
+}
+
+@test
+async fn nothingTellsWhoHasAnAccount() -> Result<void, TestFailure> {
+    let w = world(0, 0)?;
+    let token = await w.join("ann@x.org", LONG)?;
+    // Signing up again changes nothing, and says so in the mailbox only.
+    Check.isTrue(ok(await w.auth.signUp("ann@x.org", borrow w.client))? == MailResult.Sent, "the same answer")?;
+    let none = await w.mail(MailKind.AccountExists, "ann@x.org")?;
+    Check.equalText("", none.view())?;
+    Check.isTrue(await w.live(borrow token)?, "the session stays")?;
+    let unknown = ok(await w.auth.requestPasswordReset("bob@x.org", borrow w.client))?;
+    Check.isTrue(unknown == MailResult.Sent, "the same answer")?;
+    await w.noMail()?;
+    Check.isTrue(kept(await w.auth.store().userByEmail("bob@x.org"))?.isNull(), "a reset makes no account")?;
+
+    // One hash is made for every login, whoever it is for.
+    let before = w.asked.get().load();
+    denied(await w.login("ann@x.org", OTHER)?, "a wrong password is refused")?;
+    Check.equalU64(1, (w.asked.get().load() - before) as u64)?;
+    denied(await w.login("bob@x.org", OTHER)?, "an unknown address is refused")?;
+    Check.equalU64(2, (w.asked.get().load() - before) as u64)?;
+    Check.isTrue(ok(await w.auth.signUp("cat@x.org", borrow w.client))? == MailResult.Sent, "signing up is answered")?;
+    denied(await w.login("cat@x.org", OTHER)?, "an account without a password is refused")?;
+    Check.equalU64(3, (w.asked.get().load() - before) as u64)?;
+    let ann = kept(await w.auth.store().userByEmail("ann@x.org"))? ?? { return Check.fail("the user is there"); };
+    Check.isTrue(kept(await w.auth.store().setDisabled(ann.id, true))?, "a user is disabled")?;
+    denied(await w.login("ann@x.org", LONG)?, "a disabled user is refused")?;
+    return Check.equalU64(4, (w.asked.get().load() - before) as u64);
+}
+
+@test
+async fn answersAboutMailTakeTheirTime() -> Result<void, TestFailure> {
+    let w = world(0, 80)?;
+    let began = Clock.monotonicNanos();
+    let _ = ok(await w.auth.requestPasswordReset("bob@x.org", borrow w.client))?;
+    return Check.isTrue(Clock.monotonicNanos() - began >= 80000000, "an answer without a mail is not quicker");
+}
+
+@test
+async fn guessingIsSlowed() -> Result<void, TestFailure> {
+    let w = world(0, 0)?;
+    let _ = await w.join("ann@x.org", LONG)?;
+    for (n in 0..10u32) {
+        denied(await w.login("ann@x.org", OTHER)?, "a wrong password is refused")?;
+        denied(await w.login("bob@x.org", OTHER)?, "an unknown address is refused")?;
+    }
+    // The same for the account that is there and the one that is not; and no password is looked at.
+    let before = w.asked.get().load();
+    waits(await w.login("ann@x.org", LONG)?, 30000)?;
+    waits(await w.login("bob@x.org", LONG)?, 30000)?;
+    Check.equalU64(before as u64, w.asked.get().load() as u64)?;
+    w.pass(30000);
+    let _ = entered(await w.login("ann@x.org", LONG)?)?;
+    // A login that succeeds gives the account its tries back.
+    for (n in 0..5u32) {
+        denied(await w.login("ann@x.org", OTHER)?, "a wrong password is refused")?;
+    }
+    // By now the network address has none left, whatever the account: 30, and 3 that came back.
+    var tries: u32 = 0;
+    while (await w.login("cat@x.org", OTHER)? is LoginResult.Refused && tries < 50) {
+        tries += 1;
+    }
+    Check.equalU64(5, tries as u64)?;
+    var elsewhere = Client { address: String.create(), device: String.create() };
+    elsewhere.address.append("198.51.100.7").mapErr(memory)?;
+    return denied(ok(await w.auth.login("dog@x.org", OTHER, borrow elsewhere))?, "another address has its own tries");
+}
+
+@test
+async fn aMailboxIsNotFlooded() -> Result<void, TestFailure> {
+    let w = world(0, 0)?;
+    let _ = await w.join("ann@x.org", LONG)?;
+    var links = Vector<String>.create();
+    for (n in 0..2u32) {
+        let _ = ok(await w.auth.requestPasswordReset("ann@x.org", borrow w.client))?;
+        links.push(await w.mail(MailKind.ResetPassword, "ann@x.org")?).mapErr(memory)?;
+    }
+    // The fourth, with the one for signing up: the answer is the same, and there is no mail.
+    Check.isTrue(ok(await w.auth.requestPasswordReset("ann@x.org", borrow w.client))? == MailResult.Sent, "the same")?;
+    await w.noMail()?;
+    Check.isFalse(ok(await w.auth.canChoosePassword(links[0].view()))?, "a newer link ends an older one")?;
+    Check.isTrue(ok(await w.auth.canChoosePassword(links[1].view()))?, "one not sent ends none")?;
+    for (n in 0..6u32) {
+        let _ = ok(await w.auth.requestPasswordReset("bob@x.org", borrow w.client))?;
+    }
+    let last = ok(await w.auth.requestPasswordReset("cat@x.org", borrow w.client))?;
+    return Check.isTrue(last == MailResult.Wait(60000), "one client asks for so many");
+}
+
+@test
+async fn sessionsEnd() -> Result<void, TestFailure> {
+    let w = world(0, 0)?;
+    let day: i64 = 86400000;
+    let a = await w.join("ann@x.org", LONG)?;
+    let b = entered(await w.login("ann@x.org", LONG)?)?;
+    Check.isFalse(ok(await w.auth.session("short"))?.isSome(), "text that is no token opens nothing")?;
+    w.pass(6 * day);
+    Check.isTrue(await w.live(borrow a)?, "a session lasts")?;
+    w.pass(2 * day);
+    Check.isTrue(await w.live(borrow a)?, "being used makes it last")?;
+    Check.isFalse(await w.live(borrow b)?, "not being used ends it")?;
+    for (n in 0..3u32) {
+        w.pass(6 * day);
+        Check.isTrue(await w.live(borrow a)?, "being used makes it last")?;
+    }
+    w.pass(4 * day);
+    Check.isFalse(await w.live(borrow a)?, "it ends after 30 days however it is used")?;
+
+    let c = entered(await w.login("ann@x.org", LONG)?)?;
+    let d = entered(await w.login("ann@x.org", LONG)?)?;
+    let e = entered(await w.login("ann@x.org", LONG)?)?;
+    let bob = await w.join("bob@x.org", LONG)?;
+    let hers = ok(await w.auth.session(d.view()))? ?? { return Check.fail("the session is there"); };
+    Check.equalText("a browser", hers.device.view())?;
+    Check.equalU64(3, ok(await w.auth.sessions(c.view()))?.length as u64)?;
+    Check.isFalse(ok(await w.auth.endSession(bob.view(), hers.id, borrow w.client))?, "another's session is not theirs")?;
+    Check.isTrue(await w.live(borrow d)?, "it stays")?;
+    Check.isTrue(ok(await w.auth.endSession(c.view(), hers.id, borrow w.client))?, "a user ends their own")?;
+    Check.isFalse(await w.live(borrow d)?, "it has ended")?;
+    Check.isTrue(ok(await w.auth.endOtherSessions(c.view(), borrow w.client))?, "a user ends the others")?;
+    Check.isFalse(await w.live(borrow e)?, "the others have ended")?;
+    ok(await w.auth.logout(c.view(), borrow w.client))?;
+    Check.isFalse(await w.live(borrow c)?, "logging out ends the session")?;
+    ok(await w.auth.logout(c.view(), borrow w.client))?;
+    return Check.isTrue(await w.live(borrow bob)?, "another user's session stays");
+}
+
+@test
+async fn sensitiveActionsAskAgain() -> Result<void, TestFailure> {
+    let w = world(0, 0)?;
+    let a = await w.join("ann@x.org", LONG)?;
+    let s = ok(await w.auth.session(a.view()))? ?? { return Check.fail("the session is there"); };
+    Check.isTrue(w.auth.isRecent(borrow s), "a login is recent")?;
+    w.pass(15 * 60000);
+    Check.isFalse(w.auth.isRecent(borrow s), "for 15 minutes")?;
+    let old = ok(await w.auth.changeEmail(a.view(), "new@x.org", borrow w.client))?;
+    Check.isTrue(old == MailResult.LoginAgain, "changing the address asks for a recent login")?;
+    await w.noMail()?;
+    denied(ok(await w.auth.confirmLogin(a.view(), OTHER, borrow w.client))?, "a wrong password confirms nothing")?;
+    Check.isTrue(await w.live(borrow a)?, "the session stays")?;
+    let b = entered(ok(await w.auth.confirmLogin(a.view(), LONG, borrow w.client))?)?;
+    Check.isFalse(await w.live(borrow a)?, "the old token opens nothing")?;
+    let t = ok(await w.auth.session(b.view()))? ?? { return Check.fail("the new token opens the session"); };
+    Check.isTrue(t.id == s.id, "the session is the same")?;
+    Check.isTrue(w.auth.isRecent(borrow t), "the login is recent")?;
+    return denied(ok(await w.auth.confirmLogin(a.view(), LONG, borrow w.client))?, "no session confirms nothing");
+}
+
+@test
+async fn changingAPassword() -> Result<void, TestFailure> {
+    let w = world(0, 0)?;
+    let a = await w.join("ann@x.org", LONG)?;
+    let b = entered(await w.login("ann@x.org", LONG)?)?;
+    let _ = ok(await w.auth.requestPasswordReset("ann@x.org", borrow w.client))?;
+    let link = await w.mail(MailKind.ResetPassword, "ann@x.org")?;
+    let wrong = ok(await w.auth.changePassword(a.view(), OTHER, OTHER, borrow w.client))?;
+    Check.isTrue(wrong is PasswordResult.Refused, "the present password is asked for")?;
+    let short = ok(await w.auth.changePassword(a.view(), LONG, "short", borrow w.client))?;
+    Check.isTrue(short is PasswordResult.TooShort, "a short one is refused")?;
+    Check.isTrue(await w.live(borrow b)?, "a refused change ends nothing")?;
+    let c = opened(ok(await w.auth.changePassword(a.view(), LONG, OTHER, borrow w.client))?)?;
+    let _ = await w.mail(MailKind.PasswordChanged, "ann@x.org")?;
+    Check.isTrue(await w.live(borrow c)?, "this session goes on, with a new token")?;
+    Check.isFalse(await w.live(borrow a)?, "the old token opens nothing")?;
+    Check.isFalse(await w.live(borrow b)?, "the other sessions end")?;
+    Check.isFalse(ok(await w.auth.canChoosePassword(link.view()))?, "a link sent before ends")?;
+    denied(await w.login("ann@x.org", LONG)?, "the old password is refused")?;
+    let _ = entered(await w.login("ann@x.org", OTHER)?)?;
+    let none = ok(await w.auth.changePassword(a.view(), OTHER, LONG, borrow w.client))?;
+    return Check.isTrue(none is PasswordResult.NoSession, "without a session nothing changes");
+}
+
+@test
+async fn resettingAPassword() -> Result<void, TestFailure> {
+    let w = world(0, 0)?;
+    let a = await w.join("ann@x.org", LONG)?;
+    let _ = ok(await w.auth.requestPasswordReset("ann@x.org", borrow w.client))?;
+    let late = await w.mail(MailKind.ResetPassword, "ann@x.org")?;
+    w.pass(3600000);
+    let over = ok(await w.auth.choosePassword(late.view(), OTHER, borrow w.client))?;
+    Check.isTrue(over is PasswordResult.Refused, "a link is good for an hour")?;
+    // Somebody keeps the account waiting; the mailbox is a way in all the same.
+    for (n in 0..10u32) {
+        denied(await w.login("ann@x.org", "guess")?, "a wrong password is refused")?;
+    }
+    let _ = ok(await w.auth.requestPasswordReset("ann@x.org", borrow w.client))?;
+    let link = await w.mail(MailKind.ResetPassword, "ann@x.org")?;
+    let b = opened(ok(await w.auth.choosePassword(link.view(), OTHER, borrow w.client))?)?;
+    let _ = await w.mail(MailKind.PasswordChanged, "ann@x.org")?;
+    Check.isTrue(await w.live(borrow b)?, "choosing a password logs in")?;
+    Check.isFalse(await w.live(borrow a)?, "every other session ends")?;
+    denied(await w.login("ann@x.org", LONG)?, "the old password is refused")?;
+    let _ = entered(await w.login("ann@x.org", OTHER)?)?;
+    let ann = kept(await w.auth.store().userByEmail("ann@x.org"))? ?? { return Check.fail("the user is there"); };
+    let events = kept(await w.auth.store().eventsOf(ann.id, 3))?;
+    Check.isTrue(events[0].kind == EventKind.LoggedIn, "the log has the login")?;
+    Check.isTrue(events[1].kind == EventKind.LoginFailed, "and the refused one")?;
+    Check.isTrue(events[2].kind == EventKind.PasswordReset, "and the reset")?;
+    return Check.equalText("192.0.2.1", events[2].address.view());
+}
+
+@test
+async fn changingAnAddress() -> Result<void, TestFailure> {
+    let w = world(0, 0)?;
+    let ann = await w.join("ann@x.org", LONG)?;
+    let bob = await w.join("bob@x.org", LONG)?;
+    let bad = ok(await w.auth.changeEmail(ann.view(), "new", borrow w.client))?;
+    Check.isTrue(bad == MailResult.BadAddress, "an address has an @")?;
+    // Somebody else's address: the same answer, and nothing for her.
+    Check.isTrue(ok(await w.auth.changeEmail(ann.view(), "bob@x.org", borrow w.client))? == MailResult.Sent, "the same")?;
+    let _ = await w.mail(MailKind.AccountExists, "bob@x.org")?;
+
+    Check.isTrue(ok(await w.auth.changeEmail(ann.view(), "New@x.org", borrow w.client))? == MailResult.Sent, "it is sent")?;
+    let link = await w.mail(MailKind.VerifyEmail, "new@x.org")?;
+    let _ = entered(await w.login("ann@x.org", LONG)?)?;
+    // A stranger who gets the mail, because it was mistyped, has an account too, and clicks.
+    let stranger = ok(await w.auth.confirmEmail(bob.view(), link.view(), borrow w.client))?;
+    Check.isTrue(stranger == EmailResult.Refused, "only who asked confirms it")?;
+    let nobody = ok(await w.auth.confirmEmail("", link.view(), borrow w.client))?;
+    Check.isTrue(nobody == EmailResult.NoSession, "and logged in")?;
+    let asReset = ok(await w.auth.choosePassword(link.view(), OTHER, borrow w.client))?;
+    Check.isTrue(asReset is PasswordResult.Refused, "a link to verify resets nothing")?;
+    let done = ok(await w.auth.confirmEmail(ann.view(), link.view(), borrow w.client))?;
+    Check.isTrue(done == EmailResult.Done, "the address is changed")?;
+    let _ = await w.mail(MailKind.EmailChanged, "ann@x.org")?;
+    let again = ok(await w.auth.confirmEmail(ann.view(), link.view(), borrow w.client))?;
+    Check.isTrue(again == EmailResult.Refused, "a link is good once")?;
+    denied(await w.login("ann@x.org", LONG)?, "the old address logs nobody in")?;
+    let _ = entered(await w.login("new@x.org", LONG)?)?;
+    return Check.isTrue(await w.live(borrow bob)?, "the stranger is still themself");
+}
+
+@test
+async fn anOldHashIsMadeAgain() -> Result<void, TestFailure> {
+    let w = world(0, 0)?;
+    let a = await w.join("ann@x.org", LONG)?;
+    let store = w.auth.store();
+    let ann = kept(await store.userByEmail("ann@x.org"))? ?? { return Check.fail("the user is there"); };
+    Check.isTrue(kept(await store.upgradePasswordHash(ann.id, "2:correct horse battery", "1:correct horse battery"))?, "an old hash")?;
+    denied(await w.login("ann@x.org", OTHER)?, "a wrong password is refused")?;
+    let _ = entered(await w.login("ann@x.org", LONG)?)?;
+    let after = kept(await store.userById(ann.id))? ?? { return Check.fail("the user is there"); };
+    match (borrow after.passwordHash) {
+        Some(h) => { Check.equalText("2:correct horse battery", h.view())?; }
+        null => { return Check.fail("the user has a password"); }
+    }
+    return Check.isTrue(await w.live(borrow a)?, "no session ends for it");
+}
+
+@test
+async fn aLoginDoesNotOutliveItsPassword() -> Result<void, TestFailure> {
+    // The check takes 100 ms, and the password is changed in the middle of it.
+    let w = world(100, 0)?;
+    let _ = await w.join("ann@x.org", LONG)?;
+    let store = w.auth.store();
+    let ann = kept(await store.userByEmail("ann@x.org"))? ?? { return Check.fail("the user is there"); };
+    let world = borrow w;
+    await Async.scope(TestFailure.create("out of memory"), (s) => {
+        s.spawn(async () => denied(await world.login("ann@x.org", LONG)?, "the login comes too late"));
+        s.spawn(async () => {
+            let _ = await Timer.sleep(30);
+            return Check.isTrue(kept(await store.setPassword(ann.id, ann.epoch, "2:x", null))?, "it is changed");
+        });
+    })?;
+    return Check.equalU64(0, kept(await store.sessionsOf(ann.id, 1000000))?.length as u64);
+}
+
+@test
+async fn oneLinkOpensOneSession() -> Result<void, TestFailure> {
+    let w = world(0, 0)?;
+    let _ = ok(await w.auth.signUp("ann@x.org", borrow w.client))?;
+    let link = await w.mail(MailKind.ChoosePassword, "ann@x.org")?;
+    let done = AtomicU64.create(0);
+    let count = borrow done;
+    let world = borrow w;
+    let text = link.view();
+    await Async.scope(TestFailure.create("out of memory"), (s) => {
+        for (n in 0..8u8) {
+            s.spawn(async move () => {
+                if (ok(await world.auth.choosePassword(text, LONG, borrow world.client))? is PasswordResult.Done(_)) {
+                    let _ = count.fetchAdd(1);
+                }
+                return Ok();
+            });
+        }
+    })?;
+    return Check.equalU64(1, done.load());
+}
+
+@test
+async fn aStolenSessionDoesNotHelpToGuess() -> Result<void, TestFailure> {
+    let w = world(0, 0)?;
+    let a = await w.join("ann@x.org", LONG)?;
+    for (n in 0..5u32) {
+        denied(ok(await w.auth.confirmLogin(a.view(), OTHER, borrow w.client))?, "a wrong password confirms nothing")?;
+        let changed = ok(await w.auth.changePassword(a.view(), OTHER, OTHER, borrow w.client))?;
+        Check.isTrue(changed is PasswordResult.Refused, "a wrong password changes nothing")?;
+    }
+    // Tries are counted with those at logging in.
+    waits(ok(await w.auth.confirmLogin(a.view(), LONG, borrow w.client))?, 30000)?;
+    waits(await w.login("ann@x.org", LONG)?, 30000)?;
+    let last = ok(await w.auth.changePassword(a.view(), LONG, OTHER, borrow w.client))?;
+    return Check.isTrue(last is PasswordResult.Wait(_), "changing the password waits too");
+}
+
+/// Whether a session that a flow answers with is whole: what ann's browser opened at `opened`, proved at `proved`.
+fn whole(login: borrow Login, id: Id?, opened: i64, proved: i64, what: StringView) -> Result<void, TestFailure> {
+    let s = borrow login.session;
+    Check.equalU64(64, login.token.length as u64)?;
+    Check.isTrue(s.token == Digest.of(login.token.view().bytes()), what)?;
+    Check.isTrue(id.isNull() || id == Some(s.id), what)?;
+    Check.equalText("a browser", s.device.view())?;
+    Check.isTrue(s.createdAt == opened && s.authenticatedAt == proved, what)?;
+    Check.isTrue(s.expiresAt == opened + 30 * 86400000, what)?;
+    return Check.isTrue(s.idleUntil > proved && s.seenAt >= opened, what);
+}
+
+@test
+async fn sessionsAreAnsweredWhole() -> Result<void, TestFailure> {
+    let w = world(0, 0)?;
+    let start: i64 = 1000000;
+    let _ = ok(await w.auth.signUp("ann@x.org", borrow w.client))?;
+    let link = await w.mail(MailKind.ChoosePassword, "ann@x.org")?;
+    match (ok(await w.auth.choosePassword(link.view(), LONG, borrow w.client))?) {
+        PasswordResult.Done(l) => { whole(borrow l, null, start, start, "choosePassword")?; }
+        _ => { return Err(TestFailure.create("choosePassword was refused")); }
+    }
+    w.pass(5000);
+    match (await w.login("ann@x.org", LONG)?) {
+        LoginResult.Done(l) => {
+            whole(borrow l, null, start + 5000, start + 5000, "login")?;
+            w.pass(70000);
+            let s = ok(await w.auth.session(l.token.view()))? ?? { return Err(TestFailure.create("no session")); };
+            Check.isTrue(s.id == l.session.id && s.user == l.session.user && s.token == l.session.token, "session")?;
+            Check.equalText("a browser", s.device.view())?;
+            match (ok(await w.auth.confirmLogin(l.token.view(), LONG, borrow w.client))?) {
+                LoginResult.Done(c) => {
+                    whole(borrow c, Some(l.session.id), start + 5000, start + 75000, "confirmLogin")?;
+                    match (ok(await w.auth.changePassword(c.token.view(), LONG, OTHER, borrow w.client))?) {
+                        PasswordResult.Done(p) => {
+                            whole(borrow p, Some(l.session.id), start + 5000, start + 75000, "changePassword")?;
+                        }
+                        _ => { return Err(TestFailure.create("changePassword was refused")); }
+                    }
+                }
+                _ => { return Err(TestFailure.create("confirmLogin was refused")); }
+            }
+        }
+        _ => { return Err(TestFailure.create("login was refused")); }
+    }
+    return Ok();
+}

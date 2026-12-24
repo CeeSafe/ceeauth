@@ -125,7 +125,8 @@ public interface AuthStore {
     /// Ends the session named `session` if it is one of `user`'s; false if not.
     async fn endSessionOf(borrow this, user: Id, session: Id) -> Result<bool, StoreError>;
 
-    /// Ends the sessions of `user`, all but the one with the token `keep`; how many.
+    /// Ends the sessions of `user`, all but the one with the token `keep`; how many
+    /// rows that were, with those that had expired and were not purged.
     async fn endSessions(borrow this, user: Id, keep: Digest?) -> Result<u64, StoreError>;
 
     /// The sessions of `user` that are live at `now`, the last used first.

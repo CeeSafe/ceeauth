@@ -1,0 +1,60 @@
+// Addresses and tokens as text.
+
+/// `typed` as addresses are kept: without space around it and with ASCII letters in lower case. Null if it cannot be an
+/// address. Only a mail that arrives shows that it is one.
+public fn normalEmail(typed: StringView) -> Result<String?, AllocError> {
+    let text = typed.trim();
+    let bytes = text.bytes();
+    let at = text.indexOf("@") ?? { return Ok(null); };
+    let last = bytes.length - 1;
+    // RFC 5321 §4.5.3.1: at most 64 bytes before the @, and 254 in all.
+    if (at < 1 || at > 64 || at == last || bytes.length > 254 || text.lastIndexOf("@") != Some(at)) {
+        return Ok(null);
+    }
+    if (bytes[at + 1] == '.' || bytes[last] == '.') {
+        return Ok(null);
+    }
+    var out = Vector<u8>.withCapacity(bytes.length)?;
+    for (b in bytes) {
+        // Nothing that would end the address in a mail's header, or put another beside it.
+        if (b <= ' ' || b == 127 || b == '<' || b == '>' || b == ',' || b == ';' || b == '"') {
+            return Ok(null);
+        }
+        out.push(if (b >= 'A' && b <= 'Z') b + 32 else b)?;
+    }
+    match (String.fromUtf8(out)) {
+        Ok(s) => { return Ok(Some(s)); }
+        Err(_) => { return Ok(null); }
+    }
+}
+
+/// How many characters a token has.
+const TOKEN_LENGTH: usize = 64;
+
+/// A new token: 32 random bytes in hexadecimal.
+fn newToken() -> Result<String, AuthError> {
+    var bytes = [0u8; 32];
+    Random.fill(mut bytes[..]).mapErr((e) => AuthError.NoRandom)?;
+    var text = String.withCapacity(TOKEN_LENGTH).mapErr(noMemory)?;
+    for (b in bytes[..]) {
+        text.appendHex(b as u64, 2, false).mapErr(noMemory)?;
+    }
+    Secret.wipe(mut bytes);
+    return Ok(text);
+}
+
+/// What the store knows a token by; null for text that is no token, which needs no question to the store.
+fn tokenDigest(token: StringView) -> Digest? =>
+    if (token.length == TOKEN_LENGTH) Some(Digest.of(token.bytes())) else null;
+
+/// The first `most` bytes of `t`, or fewer, so as not to cut a character.
+fn shortened(t: StringView, most: usize) -> Result<String, AllocError> {
+    var out = String.create();
+    for (c in t.chars()) {
+        if (c.offset + c.length > most) {
+            break;
+        }
+        let _ = out.appendChar(c.value)?;
+    }
+    return Ok(out);
+}

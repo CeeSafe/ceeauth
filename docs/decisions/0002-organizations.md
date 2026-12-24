@@ -57,7 +57,7 @@ The signatures are in `src/store.cee`: `createOrganization` to `acceptInvitation
 ## 5 Testing
 
 Seven more rules in `ceeauth_conformance`, 24 in all. The last has two owners leave, step down and delete their
-accounts at the same moment, and eight requests accept one invitation. `tools/mutate_store.py` breaks these rules too.
+accounts at the same moment, and eight requests accept one invitation. `tools/mutate.py` breaks these rules too.
 
 ## 6 Questions for the owner
 

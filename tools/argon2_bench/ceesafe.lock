@@ -9,6 +9,10 @@ hash = "sha256:ba079e51a0ce87f622388f51b2133ee614c7d1de8d08666f6a123f8a7e28bb50"
 files = "sha256:3d0dc0c53c0b49b0c2d21d60a6137dda2d9557d430cd1732249f60bd4850d0b2"
 
 [[package]]
+name = "ceeauth"
+source = "path+../.."
+
+[[package]]
 name = "ceeauth_password"
 source = "path+../../password"
 

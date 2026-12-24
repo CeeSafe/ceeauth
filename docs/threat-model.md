@@ -27,8 +27,8 @@ device, and a mailbox that the attacker reads at the time of a reset (a second f
 
 | Threat | Defence | State |
 |---|---|---|
-| Stolen database: tokens | only SHA-256 digests of random tokens are stored | store built; making the tokens is phase 1 |
-| Stolen database: passwords | Argon2id, 19 MiB and two passes | hash built; its use is phase 1 |
+| Stolen database: tokens | only SHA-256 digests of random tokens are stored | built |
+| Stolen database: passwords | Argon2id, 19 MiB and two passes | built |
 | Session used after logout, password change or disabling | sessions are rows; those methods remove them | built |
 | Login finishing after the password changed | the epoch, checked by `createSession` | built |
 | One-time token used twice, or by two requests at once | used up in the transaction that acts on it | built |
@@ -41,12 +41,14 @@ device, and a mailbox that the attacker reads at the time of a reset (a second f
 | Joining with an address that is not theirs | an invitation needs the address verified before, and verifies nothing | built |
 | An organisation left without an owner, also by two leaving at once | refused in the transaction | built |
 | One organisation's data shown to another | `AuthStore.member` says who belongs; **naming the organisation in every query is the application's part** | lookup built; middleware is phase 2 |
-| Session fixation | a new token at login | store built; phase 1 |
-| Password guessing, credential stuffing | throttles by account and by address, in the store that all processes share | arithmetic and store built; phase 1 |
-| Locking somebody out on purpose | throttles slow down and never lock | phase 1 |
-| Finding out who has an account | same words, and a hash is computed for unknown addresses too | phase 1 |
-| Exhausting memory or threads with logins | a limit on hashes at once, and throttling before hashing | phase 1 |
-| Account made in advance with the victim's address | verifying an address must not keep a password or session made by whoever did not prove it; a reset ends every session | reset built; the rest is phase 1 |
+| Session fixation | a new token at login, and when the user proves who they are again | built |
+| Password guessing, credential stuffing | throttles by account and by address, in the store that all processes share | built |
+| Locking somebody out on purpose | throttles slow down and never lock; a link by mail is a way in that they do not close | built |
+| Finding out who has an account | same words and a least time for what sends mail; a hash is computed for unknown addresses too | built |
+| Exhausting memory or threads with logins | a limit on hashes at once, and throttling before hashing | built |
+| Account made in advance with the victim's address | a password is only chosen by a link from the mailbox | built |
+| Link to a mistyped address opened by a stranger | it needs a session of the user who asked for it | built |
+| Guessing the password with a stolen session | counted with the tries at logging in | built |
 | CSRF | tokens that belong to a session, `SameSite` cookies | phase 2 |
 | Cookie read by script or over plain HTTP | `HttpOnly`, `Secure`, `__Host-` | phase 2 |
 | Stolen password | TOTP, then passkeys | phases 3 and 4 |
@@ -61,5 +63,7 @@ device, and a mailbox that the attacker reads at the time of a reset (a second f
 - An audit event can be lost: it is written after what it tells of, and its failure stops nothing.
 - ceetls, CeeSafe's TLS library, says it has had no outside review. ceeauth does not use it; an application that
   serves HTTPS with it has that risk as well.
+- Somebody who keeps trying an account from many addresses keeps password logins to it waiting (decision 0003 §4).
+- How long the answer to a login takes shows a little of the store's work, and of hashes that were made at another cost.
 - `MemoryStore` is for tests and development: worker processes do not share it, so neither sessions nor throttles hold
   across them.

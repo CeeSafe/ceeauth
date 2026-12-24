@@ -1,0 +1,48 @@
+// What an application may set.
+
+/// The limits of the login flows.
+public struct AuthSettings {
+    /// A session that is not used ends after this.
+    public sessionIdleMs: i64;
+    /// A session ends after this however much it is used.
+    public sessionMs: i64;
+    /// A session's use is written down no more often than this.
+    public touchMs: i64;
+    /// How long after proving who they are a user may do what asks for a recent login.
+    public recentMs: i64;
+    /// How long the link for a new account's password, or to verify an address, is good.
+    public verifyMs: i64;
+    /// How long a link to reset a password is good.
+    public resetMs: i64;
+    /// The least length of a new password, in characters.
+    public passwordLength: u32;
+    /// Logins from one network address.
+    public loginsByAddress: Pace;
+    /// Logins to one account, from anywhere.
+    public loginsByAccount: Pace;
+    /// Requests from one network address that send mail.
+    public mailsByAddress: Pace;
+    /// Mails to one address that anybody can ask for.
+    public mailsByAccount: Pace;
+    /// Requests that send mail are answered no sooner than after this, whether there was one to send or not.
+    public answerMs: u32;
+}
+
+impl AuthSettings {
+    /// Sessions of 30 days that end after 7 unused; 15 characters for a password, which is what NIST SP 800-63B-4 asks
+    /// for where it is the only factor; links of a day, and of an hour for a reset.
+    public fn defaults() -> AuthSettings => AuthSettings {
+        sessionIdleMs: 7 * 86400000,
+        sessionMs: 30 * 86400000,
+        touchMs: 60000,
+        recentMs: 15 * 60000,
+        verifyMs: 86400000,
+        resetMs: 3600000,
+        passwordLength: 15,
+        loginsByAddress: Pace { intervalMs: 10000, burst: 30 },
+        loginsByAccount: Pace { intervalMs: 30000, burst: 10 },
+        mailsByAddress: Pace { intervalMs: 60000, burst: 10 },
+        mailsByAccount: Pace { intervalMs: 600000, burst: 3 },
+        answerMs: 500,
+    };
+}

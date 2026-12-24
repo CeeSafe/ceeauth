@@ -1,0 +1,148 @@
+// The stored form of a hash, and the hasher that ceeauth uses.
+import ceeauth;
+
+fn oom(e: AllocError) -> TestFailure => TestFailure.create("out of memory");
+
+fn made(atOnce: u32, queue: u32, cost: Argon2Cost) -> Result<Argon2Passwords, TestFailure> =>
+    Argon2Passwords.create(cost, atOnce, queue).mapErr((e) => TestFailure.create("no hasher was made"));
+
+const SMALL: Argon2Cost = Argon2Cost { memoryKiB: 64, passes: 2, lanes: 1 };
+
+async fn found(h: borrow Argon2Passwords, password: StringView, stored: StringView) -> Result<Checked, TestFailure> =>
+    (await h.verify(password, stored)).mapErr((e) => TestFailure.create(match (e) {
+        HashError.Busy => "Busy",
+        HashError.BadHash => "BadHash",
+        HashError.NoRandom => "NoRandom",
+        HashError.OutOfMemory => "OutOfMemory",
+    }));
+
+/// Strings that `argon2-cffi` 25.1.0 wrote.
+@test
+async fn hashesOfTheReferenceImplementationAreRead() -> Result<void, TestFailure> {
+    let h = made(1, 4, SMALL)?;
+    let same = "$argon2id$v=19$m=64,t=2,p=1$MDEyMzQ1Njc4OWFiY2RlZg$gAwJW5vx5itn2V9KHlEUjyUCrpDYgKyQf0gMaHGx1h4";
+    let right = await found(borrow h, "correct horse battery staple", same)?;
+    Check.isTrue(right == Checked.Right, "the password is right")?;
+    let wrong = await found(borrow h, "correct horse battery stapl", same)?;
+    Check.isTrue(wrong == Checked.Wrong, "another password is wrong")?;
+    let other = "$argon2id$v=19$m=96,t=1,p=2$MTIzNDU2Nzg$OzfNKDWoR4D5H2NlHgZvKIU";
+    let old = await found(borrow h, "pässwörd", other)?;
+    Check.isTrue(old == Checked.RightButOld, "another cost is an old hash")?;
+    let empty = "$argon2id$v=19$m=64,t=1,p=1$MDEyMzQ1Njc4OWFiY2RlZmc$0JOh4h3CAmSR/AzfPiNbWQ";
+    return Check.isTrue(await found(borrow h, "", empty)? == Checked.RightButOld, "an empty password has a hash");
+}
+
+@test
+async fn whatIsHashedIsVerified() -> Result<void, TestFailure> {
+    let h = made(1, 4, SMALL)?;
+    let a = (await h.hash("a password")).mapErr((e) => TestFailure.create("no hash"))?;
+    let b = (await h.hash("a password")).mapErr((e) => TestFailure.create("no hash"))?;
+    Check.isTrue(a.view().startsWith("$argon2id$v=19$m=64,t=2,p=1$"), "the cost is written")?;
+    Check.equalU64(28 + 22 + 1 + 43, a.length as u64)?;
+    Check.isTrue(a.view() != b.view(), "each hash has its own salt")?;
+    Check.isTrue(await found(borrow h, "a password", a.view())? == Checked.Right, "it is verified")?;
+    let dearer = made(1, 4, Argon2Cost { memoryKiB: 128, passes: 2, lanes: 1 })?;
+    let old = await found(borrow dearer, "a password", a.view())?;
+    return Check.isTrue(old == Checked.RightButOld, "a hash at a lower cost is an old one");
+}
+
+@test
+async fn whatIsNoHashIsRefused() -> Result<void, TestFailure> {
+    let h = made(1, 4, SMALL)?;
+    for (
+        text in [
+            "",
+            "password",
+            "$argon2id$",
+            "$argon2i$v=19$m=64,t=2,p=1$MDEyMzQ1Njc4OWFiY2RlZg$gAwJW5vx5itn2V9KHlEUjyUCrpDYgKyQf0gMaHGx1h4",
+            "$argon2id$v=16$m=64,t=2,p=1$MDEyMzQ1Njc4OWFiY2RlZg$gAwJW5vx5itn2V9KHlEUjyUCrpDYgKyQf0gMaHGx1h4",
+            "x$argon2id$v=19$m=64,t=2,p=1$MDEyMzQ1Njc4OWFiY2RlZg$gAwJW5vx5itn2V9KHlEUjyUCrpDYgKyQf0gMaHGx1h4",
+            // 4 GiB, no memory, no passes, a sign.
+            "$argon2id$v=19$m=4194304,t=2,p=1$MDEyMzQ1Njc4OWFiY2RlZg$gAwJW5vx5itn2V9KHlEUjyUCrpDYgKyQf0gMaHGx1h4",
+            "$argon2id$v=19$m=0,t=2,p=1$MDEyMzQ1Njc4OWFiY2RlZg$gAwJW5vx5itn2V9KHlEUjyUCrpDYgKyQf0gMaHGx1h4",
+            "$argon2id$v=19$m=64,t=0,p=1$MDEyMzQ1Njc4OWFiY2RlZg$gAwJW5vx5itn2V9KHlEUjyUCrpDYgKyQf0gMaHGx1h4",
+            "$argon2id$v=19$m=+64,t=2,p=1$MDEyMzQ1Njc4OWFiY2RlZg$gAwJW5vx5itn2V9KHlEUjyUCrpDYgKyQf0gMaHGx1h4",
+            // A row that was cut, with nothing or little left of the hash, which any password would soon match.
+            "$argon2id$v=19$m=64,t=2,p=1$MDEyMzQ1Njc4OWFiY2RlZg$",
+            "$argon2id$v=19$m=64,t=2,p=1$MDEyMzQ1Njc4OWFiY2RlZg$gAw",
+            "$argon2id$v=19$m=64,t=2,p=1$MDEyMzQ1Njc4OWFiY2RlZg$gAwJW5vx5is",
+            // Not base64, padded, and with bits left over.
+            "$argon2id$v=19$m=64,t=2,p=1$MDEyMzQ1Njc4OWFiY2RlZg$gAwJW5vx5itn2V9KHlEUjyUCrpDYgKyQf0gMaHGx1h_",
+            "$argon2id$v=19$m=64,t=2,p=1$MDEyMzQ1Njc4OWFiY2RlZg==$gAwJW5vx5itn2V9KHlEUjyUCrpDYgKyQf0gMaHGx1h4",
+            "$argon2id$v=19$m=64,t=2,p=1$MDEyMzQ1Njc4OWFiY2RlZg$gAwJW5vx5itn2V9KHlEUjyUCrpDYgKyQf0gMaHGx1h5",
+        ]
+    ) {
+        match (await h.verify("password", text)) {
+            Ok(_) => { return Check.fail(text); }
+            Err(e) => { Check.isTrue(e == HashError.BadHash, text)?; }
+        }
+    }
+    return Ok();
+}
+
+/// How many of `n` hashes asked for at once are made, and how many are refused.
+async fn asked(h: borrow Argon2Passwords, n: u32) -> Result<u32, TestFailure> {
+    let done = AtomicU32.create(0);
+    let count = borrow done;
+    await Async.scope(TestFailure.create("out of memory"), (s) => {
+        for (i in 0..n) {
+            s.spawn(async move () => {
+                match (await h.pretend("password")) {
+                    Ok() => { let _ = count.fetchAdd(1); }
+                    Err(e) => { Check.isTrue(e == HashError.Busy, "the others are told to come back")?; }
+                }
+                return Ok();
+            });
+        }
+    })?;
+    return Ok(done.load());
+}
+
+@test
+async fn soManyAtOnceAndNoMore() -> Result<void, TestFailure> {
+    // Two at once and three waiting: of ten, five are made.
+    let h = made(2, 3, Argon2Cost { memoryKiB: 8192, passes: 2, lanes: 1 })?;
+    Check.equalU64(5, await asked(borrow h, 10)? as u64)?;
+    // Every turn was given back.
+    return Check.equalU64(5, await asked(borrow h, 10)? as u64);
+}
+
+struct NoMail {
+    tokens: Arc<Channel<String>>;
+}
+
+impl Mailer for NoMail {
+    async fn send(borrow this, mail: Mail) {
+        match (mail.token) {
+            Some(token) => { let _ = this.tokens.get().trySend(token); }
+            null => {}
+        }
+    }
+}
+
+@test
+async fn aWholeLogin() -> Result<void, TestFailure> {
+    let tokens = Arc<Channel<String>>.create(Channel<String>.create(4).mapErr(oom)?).mapErr(oom)?;
+    let store: Box<dyn AuthStore + Send + Share> = Box.create(MemoryStore.create().mapErr(oom)?).mapErr(oom)?;
+    let hasher: Box<dyn PasswordHasher + Send + Share> = Box.create(made(2, 8, SMALL)?).mapErr(oom)?;
+    let mailer: Box<dyn Mailer + Send + Share> = Box.create(NoMail { tokens: tokens.clone() }).mapErr(oom)?;
+    let auth = Auth.create(store, hasher, mailer, AuthSettings.defaults()).mapErr(oom)?;
+    let client = Client { address: String.create(), device: String.create() };
+    let sent = (await auth.signUp("ann@x.org", borrow client)).mapErr((e) => TestFailure.create("signUp"))?;
+    Check.isTrue(sent == MailResult.Sent, "signing up is answered")?;
+    let link = tokens.get().tryRecv() ?? { return Check.fail("there is a mail"); };
+    let chosen = (await auth.choosePassword(link.view(), "correct horse battery", borrow client))
+        .mapErr((e) => TestFailure.create("choosePassword"))?;
+    Check.isTrue(chosen is PasswordResult.Done(_), "the password is chosen")?;
+    let wrong = (await auth.login("ann@x.org", "correct horse", borrow client)).mapErr((e) => TestFailure.create("login"))?;
+    Check.isTrue(wrong is LoginResult.Refused, "a wrong password is refused")?;
+    let none = (await auth.login("bob@x.org", "correct horse", borrow client)).mapErr((e) => TestFailure.create("login"))?;
+    Check.isTrue(none is LoginResult.Refused, "an unknown address is refused")?;
+    match ((await auth.login("ann@x.org", "correct horse battery", borrow client)).mapErr((e) => TestFailure.create("login"))?) {
+        LoginResult.Done(login) => {
+            let s = (await auth.session(login.token.view())).mapErr((e) => TestFailure.create("session"))?;
+            return Check.isTrue(s.isSome(), "the token opens the session");
+        }
+        _ => { return Check.fail("the login was refused"); }
+    }
+}

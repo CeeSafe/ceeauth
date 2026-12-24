@@ -1,0 +1,29 @@
+// Addresses.
+
+fn becomes(typed: StringView, wanted: StringView) -> Result<void, TestFailure> {
+    let got = normalEmail(typed).mapErr((e) => TestFailure.create("out of memory"))? ?? { return Check.fail(typed); };
+    return Check.equalText(wanted, got.view());
+}
+
+fn isNone(typed: StringView) -> Result<void, TestFailure> {
+    let got = normalEmail(typed).mapErr((e) => TestFailure.create("out of memory"))?;
+    return Check.isTrue(got.isNull(), typed);
+}
+
+@test
+fn addressesAreNormalised() -> Result<void, TestFailure> {
+    becomes("  Ann.Lee+x@Example.ORG\n", "ann.lee+x@example.org")?;
+    becomes("a@b", "a@b")?;
+    // Only ASCII letters change: mapping others can turn one person's address into another's.
+    becomes("ZOË@X.org", "zoË@x.org")?;
+    becomes("0123456789012345678901234567890123456789012345678901234567890123@x", "0123456789012345678901234567890123456789012345678901234567890123@x")?;
+    return Ok();
+}
+
+@test
+fn whatIsNoAddressIsRefused() -> Result<void, TestFailure> {
+    for (t in ["", " ", "a", "@", "a@", "@b", "a@b@c", "a b@c", "a@b\r\nBcc: x@y", "a@.b", "a@b.", "<a@b>", "a@b,c", "\"a\"@b"]) {
+        isNone(t)?;
+    }
+    return isNone("01234567890123456789012345678901234567890123456789012345678901234@x");
+}

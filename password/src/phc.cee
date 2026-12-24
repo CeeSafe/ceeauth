@@ -1,0 +1,118 @@
+// Argon2id's hashes as text, in the PHC string format:
+// $argon2id$v=19$m=19456,t=2,p=1$<salt>$<hash>, the last two in base64 without padding.
+
+const DIGITS: StringView = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+/// The value of a base64 digit; null for what is none.
+fn sextet(c: u8) -> u32? {
+    if (c >= 'A' && c <= 'Z') {
+        return Some((c - 'A') as u32);
+    }
+    if (c >= 'a' && c <= 'z') {
+        return Some((c - 'a') as u32 + 26);
+    }
+    if (c >= '0' && c <= '9') {
+        return Some((c - '0') as u32 + 52);
+    }
+    return if (c == '+') Some(62) else if (c == '/') Some(63) else null;
+}
+
+fn appendBase64(out: borrow mut String, bytes: Slice<u8>) -> Result<void, AllocError> {
+    var held: u32 = 0;
+    var bits: u32 = 0;
+    for (b in bytes) {
+        held = ((held & 0xFF) << 8) | b as u32;
+        bits += 8;
+        while (bits >= 6) {
+            bits -= 6;
+            out.appendAscii(DIGITS.bytes()[((held >> bits) & 63) as usize])?;
+        }
+    }
+    if (bits > 0) {
+        out.appendAscii(DIGITS.bytes()[((held << (6 - bits)) & 63) as usize])?;
+    }
+    return Ok();
+}
+
+/// What `text` writes in base64 without padding; null if it is not that, or if bits are left that are not zero, so
+/// that each value has one text.
+fn base64(text: StringView) -> Result<Vector<u8>?, AllocError> {
+    var out = Vector<u8>.create();
+    var held: u32 = 0;
+    var bits: u32 = 0;
+    for (c in text.bytes()) {
+        let v = sextet(c) ?? { return Ok(null); };
+        held = ((held & 0xFF) << 6) | v;
+        bits += 6;
+        if (bits >= 8) {
+            bits -= 8;
+            out.push(truncate<u8>(held >> bits))?;
+        }
+    }
+    if (bits == 6 || held & ((1u32 << bits) - 1) != 0) {
+        return Ok(null);
+    }
+    return Ok(Some(out));
+}
+
+/// A hash that was read.
+struct Phc {
+    cost: Argon2Cost;
+    salt: Vector<u8>;
+    hash: Vector<u8>;
+}
+
+/// The most memory that a stored hash may ask for: 1 GiB. More is a mistake, or somebody's attempt to use it all up.
+const MEMORY_MOST: u32 = 1048576;
+
+/// Reads a hash; null if it is no hash of Argon2id's that this library would make.
+fn readPhc(text: StringView) -> Result<Phc?, AllocError> {
+    let costs = after(text, "$argon2id$v=19$m=") ?? { return Ok(null); };
+    let m = costs.splitOnce(",t=") ?? { return Ok(null); };
+    let t = m.right.splitOnce(",p=") ?? { return Ok(null); };
+    let p = t.right.splitOnce("$") ?? { return Ok(null); };
+    let ends = p.right.splitOnce("$") ?? { return Ok(null); };
+    let memory = number(m.left) ?? { return Ok(null); };
+    let passes = number(t.left) ?? { return Ok(null); };
+    let lanes = number(p.left) ?? { return Ok(null); };
+    if (memory > MEMORY_MOST || passes > 64 || lanes > 64) {
+        return Ok(null);
+    }
+    let salt = base64(ends.left)? ?? { return Ok(null); };
+    let hash = base64(ends.right)? ?? { return Ok(null); };
+    // Shorter ones would be easy to match by chance, which is what a cut row would do.
+    if (salt.length < 8 || salt.length > 64 || hash.length < 16 || hash.length > 64) {
+        return Ok(null);
+    }
+    return Ok(Some(Phc {
+        cost: Argon2Cost { memoryKiB: memory, passes: passes, lanes: lanes },
+        salt: salt,
+        hash: hash,
+    }));
+}
+
+fn after<region r>(text: StringView<r>, start: StringView) -> StringView<r>? {
+    let halves = text.splitOnce(start) ?? { return null; };
+    return if (halves.left.length == 0) Some(halves.right) else null;
+}
+
+/// A number in digits only.
+fn number(text: StringView) -> u32? {
+    for (c in text.bytes()) {
+        if (c < '0' || c > '9') {
+            return null;
+        }
+    }
+    return text.parseInt<u32>();
+}
+
+fn writePhc(cost: Argon2Cost, salt: Slice<u8>, hash: Slice<u8>) -> Result<String, AllocError> {
+    let m = cost.memoryKiB;
+    let t = cost.passes;
+    let p = cost.lanes;
+    var out = String.format($"$argon2id$v=19$m={m},t={t},p={p}$")?;
+    appendBase64(mut out, salt)?;
+    out.appendAscii('$')?;
+    appendBase64(mut out, hash)?;
+    return Ok(out);
+}
