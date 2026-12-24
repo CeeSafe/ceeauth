@@ -233,4 +233,4 @@ httpserver builds on Linux and macOS only, so `ceeauth_http` and the example wer
 Ubuntu and Windows, but `sqlite_race.py` and the failing allocations on Windows only. **Not tested:** macOS; browsers
 other than Chrome; a power cut.
 
-`ceeauth_http` depends on the commit of httpserver's pull request 7, which has `ClientAddress`.
+`ClientAddress` (§2.6) came into httpserver with its pull request 7.

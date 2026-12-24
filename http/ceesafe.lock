@@ -7,7 +7,7 @@ source = "path+.."
 [[package]]
 name = "httpserver"
 source = "git+https://github.com/CeeSafe/httpserver.git"
-commit = "c367af71702d25b7c03edb42e66fd6d29ddc4c79"
+commit = "8d2d09cdfae2a6f2cf67ae68c51148c100ca6f57"
 hash = "sha256:40fcd275bae9ee7e955e6c17bb6adea08a32ed081ce70e84919fe11c99eda88d"
 files = "sha256:c064508a3c9c14f295039dae655e0c6935b9ad3643a74d867f1cdeb00ffffaf6"
 

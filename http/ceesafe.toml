@@ -8,8 +8,7 @@ ceesafec = ">=0.95.121"
 
 [dependencies]
 ceeauth = { path = ".." }
-# The branch of https://github.com/CeeSafe/httpserver/pull/7, for ClientAddress.
-httpserver = { git = "https://github.com/CeeSafe/httpserver.git", rev = "c367af71702d25b7c03edb42e66fd6d29ddc4c79" }
+httpserver = { git = "https://github.com/CeeSafe/httpserver.git", rev = "8d2d09cdfae2a6f2cf67ae68c51148c100ca6f57" }
 web_core = { git = "https://github.com/CeeSafe/CeeSafe.Web.git", rev = "7cf72e0113f37737226ab3b99d5980c6bd178fa0", dir = "packages/web_core" }
 web_http = { git = "https://github.com/CeeSafe/CeeSafe.Web.git", rev = "7cf72e0113f37737226ab3b99d5980c6bd178fa0", dir = "packages/web_http" }
 json = { git = "https://github.com/CeeSafe/CeeSafeLibs.git", rev = "ca0a13fec248bbe192f0b61b930c8b8259175eed", dir = "json" }
