@@ -249,7 +249,7 @@ All of it is there: `ceeauth_sqlite`, `ceeauth_postgres`, `ceeauth_http`, the ex
 | What | How |
 |---|---|
 | Both rules of §2.7 that a database can get wrong | two rules more in `ceeauth_conformance`, 26 in all |
-| `SqliteStore` | the suite, one task and four threads; the tables' own checks; older, newer and half-made schemas; a writer that does not finish; one test with every allocation failing in turn (200 of them) and every wait cancelled |
+| `SqliteStore` | the suite, one task and four threads; the tables' own checks; older, newer and half-made schemas; a writer that does not finish; two stores on one file; a method that fails halfway; an application's table that refers to a user; one test with every allocation failing in turn (200 of them) and every wait cancelled |
 | `PostgresStore` | the suite, one task and four threads, also in a database with a collation that takes `a` for `A` and other settings turned round; the tables' own checks; older, newer and half-made schemas; a user who may only change rows; a row that is locked; connections that the server ends; 64 people at once; the same sweeps (200 and 121) |
 | Several processes | `tools/store_race.py`, for each store: six processes, 200 rounds, one winner of each address, session and token; 100 writers killed; the files then read by the original SQLite, the tables by `psql` |
 | `ceeauth_http` | every row of the tables in §2.3 to §2.5, over a mock connection |

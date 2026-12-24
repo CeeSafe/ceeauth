@@ -313,3 +313,84 @@ async fn aChangeIsWholeOrReportedIn(place: borrow Place) -> Result<void, TestFai
     ok(await store.endSessions(a, null))?;
     return Ok();
 }
+
+/// Two stores on one file are what two processes have. What reads before it writes has to have the lock before it reads,
+/// or both would find an address free, and SQLite would fail one of them.
+@test
+fn twoStoresOnOneFile() -> Result<void, TestFailure> {
+    let place = Place.create()?;
+    return Async.runWorkers(4, twoStoresOnOneFileIn(borrow place));
+}
+
+async fn twoStoresOnOneFileIn(place: borrow Place) -> Result<void, TestFailure> {
+    let path = await place.migrated()?;
+    var both = Vector<SqliteStore>.create();
+    for (n in 0..2u32) {
+        both.push(done(await SqliteStore.open(path.view(), 1))?).mapErr((e) => TestFailure.create("out of memory"))?;
+    }
+    let made = AtomicU32.create(0);
+    let stores = borrow both;
+    let count = borrow made;
+    for (round in 0..25u64) {
+        await Async.scope(TestFailure.create("no memory for a task"), (s) => {
+            for (n in 0..2usize) {
+                s.spawnSend(async move () => {
+                    let email = String.format($"u{round}@x").mapErr(memory)?;
+                    let user = person(round * 2 + n as u64 + 1, email.view())?;
+                    if (ok(await stores[n].createUser(user))? == Created.Done) {
+                        let _ = count.fetchAdd(1);
+                    }
+                    return Ok();
+                });
+            }
+        })?;
+    }
+    return Check.equalU64(25, made.load() as u64);
+}
+
+/// `putToken` takes the earlier token away and then cannot store the new one: the earlier one is still there.
+@test
+fn whatFailsHalfwayIsUndone() -> Result<void, TestFailure> {
+    let place = Place.create()?;
+    return Async.run(whatFailsHalfwayIsUndoneIn(borrow place));
+}
+
+fn mailed(user: u64, email: StringView, token: u8) -> Result<OneTimeToken, TestFailure> => Ok(OneTimeToken {
+    token: Digest { bytes: [token; 32] },
+    user: Id.fromU64(user),
+    purpose: Purpose.ResetPassword,
+    email: String.from(email).mapErr(memory)?,
+    expiresAt: 1000,
+});
+
+async fn whatFailsHalfwayIsUndoneIn(place: borrow Place) -> Result<void, TestFailure> {
+    let path = await place.migrated()?;
+    let store = done(await SqliteStore.open(path.view(), 1))?;
+    ok(await store.createUser(person(1, "a@x")?))?;
+    ok(await store.createUser(person(2, "b@x")?))?;
+    Check.isTrue(ok(await store.putToken(mailed(1, "a@x", 1)?))?, "a token")?;
+    Check.isTrue(ok(await store.putToken(mailed(2, "b@x", 2)?))?, "another user's")?;
+    Check.isTrue((await store.putToken(mailed(1, "a@x", 2)?)).isErr(), "a digest that is there already")?;
+    let owner = ok(await store.tokenOwner(Digest { bytes: [1u8; 32] }, Purpose.ResetPassword, 5))?;
+    return Check.isTrue(owner == Some(Id.fromU64(1)), "the earlier token is still good");
+}
+
+/// An application's own table can refer to the users, and then none is removed from under it.
+@test
+fn whatRefersToAUserKeepsThem() -> Result<void, TestFailure> {
+    let place = Place.create()?;
+    return Async.run(whatRefersToAUserKeepsThemIn(borrow place));
+}
+
+async fn whatRefersToAUserKeepsThemIn(place: borrow Place) -> Result<void, TestFailure> {
+    let path = await place.migrated()?;
+    let made = await meddle(path.view(), "CREATE TABLE notes (owner BLOB REFERENCES ceeauth_users (id))")?;
+    Check.isTrue(made, "a table of the application")?;
+    let store = done(await SqliteStore.open(path.view(), 1))?;
+    ok(await store.createUser(person(1, "a@x")?))?;
+    Check.isTrue(await meddle(path.view(), "INSERT INTO notes SELECT id FROM ceeauth_users")?, "a note")?;
+    Check.isTrue((await store.deleteUser(Id.fromU64(1))).isErr(), "a user with a note is not removed")?;
+    Check.isTrue(ok(await store.userById(Id.fromU64(1)))?.isSome(), "they are there")?;
+    Check.isTrue(await meddle(path.view(), "DELETE FROM notes")?, "no note")?;
+    return Check.isTrue(ok(await store.deleteUser(Id.fromU64(1)))? == Change.Done, "without one they are");
+}
