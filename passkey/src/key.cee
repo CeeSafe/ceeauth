@@ -1,0 +1,124 @@
+// Public keys, as authenticators write them (COSE, RFC 9052 §7 and RFC 9053), and their signatures.
+import ceetls.Ed25519;
+import ceetls.P256PublicKey;
+import ceetls.RsaHash;
+import ceetls.RsaPublicKey;
+
+/// A public key.
+enum Key<region r> {
+    /// ES256: ECDSA on P-256 with SHA-256. The two coordinates.
+    P256(Slice<r, u8>, Slice<r, u8>),
+    /// EdDSA on Ed25519.
+    Ed25519(Slice<r, u8>),
+    /// RS256: RSASSA-PKCS1-v1_5 with SHA-256. The modulus and the exponent.
+    Rsa(Slice<r, u8>, Slice<r, u8>),
+}
+
+impl<region r> Key<r> {
+    /// The key at `from`, which is behind it then. Null for one of another kind, one with parameters that a key of its
+    /// kind has not, and one that cannot be a key.
+    fn read(from: borrow mut Cbor<r>) -> Key<r>? {
+        let entries = from.map() ?? { return null; };
+        var kind: i64? = null;
+        var algorithm: i64? = null;
+        var curve: i64? = null;
+        var first: Slice<r, u8>? = null;
+        var second: Slice<r, u8>? = null;
+        var third: Slice<r, u8>? = null;
+        var i: u64 = 0;
+        while (i < entries) {
+            i += 1;
+            match (from.number() ?? { return null; }) {
+                1 => {
+                    if (kind.isSome()) {
+                        return null;
+                    }
+                    kind = Some(from.number() ?? { return null; });
+                }
+                3 => {
+                    if (algorithm.isSome()) {
+                        return null;
+                    }
+                    algorithm = Some(from.number() ?? { return null; });
+                }
+                -1 => {
+                    // A curve, or RSA's modulus: `kind` is written before it, in the canonical order.
+                    if (curve.isSome() || first.isSome()) {
+                        return null;
+                    }
+                    if (kind == Some(3)) {
+                        first = Some(from.string() ?? { return null; });
+                    } else {
+                        curve = Some(from.number() ?? { return null; });
+                    }
+                }
+                -2 => {
+                    if (second.isSome()) {
+                        return null;
+                    }
+                    second = Some(from.string() ?? { return null; });
+                }
+                -3 => {
+                    if (third.isSome()) {
+                        return null;
+                    }
+                    third = Some(from.string() ?? { return null; });
+                }
+                _ => { return null; }
+            }
+        }
+        let shape = kind ?? { return null; };
+        let x = second ?? { return null; };
+        match (algorithm ?? { return null; }) {
+            -7 => {
+                let y = third ?? { return null; };
+                if (shape != 2 || curve != Some(1) || pointOf(x, y).isNull()) {
+                    return null;
+                }
+                return Some(Key.P256(x, y));
+            }
+            -8 => {
+                if (shape != 1 || curve != Some(6) || third.isSome() || x.length != 32) {
+                    return null;
+                }
+                return Some(Key.Ed25519(x));
+            }
+            -257 => {
+                let modulus = first ?? { return null; };
+                if (shape != 3 || third.isSome() || RsaPublicKey.fromComponents(modulus, x).isNull()) {
+                    return null;
+                }
+                return Some(Key.Rsa(modulus, x));
+            }
+            _ => { return null; }
+        }
+    }
+
+    /// Whether `signature` is this key's on `message`.
+    fn verify(this, message: Slice<u8>, signature: Slice<u8>) -> bool {
+        match (this) {
+            Key.P256(x, y) => {
+                let key = pointOf(x, y) ?? { return false; };
+                return key.verifyDer(Sha256.of(message)[..], signature);
+            }
+            Key.Ed25519(x) => { return Ed25519.verify(x, message, signature); }
+            Key.Rsa(modulus, exponent) => {
+                let key = RsaPublicKey.fromComponents(modulus, exponent) ?? { return false; };
+                return key.verifyPkcs1(RsaHash.Sha256, Sha256.of(message)[..], signature);
+            }
+        }
+    }
+}
+
+fn pointOf(x: Slice<u8>, y: Slice<u8>) -> P256PublicKey? {
+    if (x.length != 32 || y.length != 32) {
+        return null;
+    }
+    var point = [0u8; 65];
+    point[0] = 4;
+    for (i in 0..32usize) {
+        point[1 + i] = x[i];
+        point[33 + i] = y[i];
+    }
+    return P256PublicKey.fromBytes(point[..]);
+}

@@ -1,0 +1,160 @@
+// CBOR (RFC 8949), as much of it as authenticators write: the CTAP2 canonical form. A length is written in one way only,
+// there is no indefinite one, and no map has a key twice. The order of the keys is not looked at, since some devices are
+// known to have it wrong.
+
+/// How deep a value may be nested. CTAP2 allows 4.
+const DEEPEST: u32 = 8;
+
+/// The most entries of a map. Keys are compared with one another, which takes the square of this.
+const ENTRIES: u64 = 64;
+
+/// The head of an item: its major type, and the number that goes with it.
+struct Head {
+    major: u8;
+    value: u64;
+}
+
+/// Reads items from `bytes`, one after another. Every method is null when the next item is not what is asked for or not
+/// whole; where the reader is after that means nothing.
+struct Cbor<region r> {
+    bytes: Slice<r, u8>;
+    at: usize;
+}
+
+impl<region r> Cbor<r> {
+    fn of(bytes: Slice<r, u8>) -> Cbor<r> => Cbor { bytes: bytes, at: 0 };
+
+    fn atEnd(borrow this) -> bool => this.at == this.bytes.length;
+
+    fn head(borrow mut this) -> Head? {
+        if (this.at >= this.bytes.length) {
+            return null;
+        }
+        let first = this.bytes[this.at];
+        this.at += 1;
+        let major = first / 32;
+        let small = first % 32;
+        if (small < 24) {
+            return Some(Head { major: major, value: small as u64 });
+        }
+        if (small > 27) {
+            return null;
+        }
+        let length: usize = match (small) {
+            24 => 1,
+            25 => 2,
+            26 => 4,
+            _ => 8,
+        };
+        if (length > this.bytes.length - this.at) {
+            return null;
+        }
+        var value: u64 = 0;
+        for (i in 0..length) {
+            value = value << 8 | this.bytes[this.at + i] as u64;
+        }
+        this.at += length;
+        // Floats have these lengths too, and none is shorter than another. For the rest a shorter form is the only one.
+        let least: u64 = match (small) {
+            24 => 24,
+            25 => 256,
+            26 => 65536,
+            _ => 4294967296,
+        };
+        if (major == 7) {
+            // One byte after the head is a simple value, of which none below 32 is written so.
+            return if (small == 24 && value < 32) null else Some(Head { major: major, value: value });
+        }
+        return if (value < least) null else Some(Head { major: major, value: value });
+    }
+
+    /// The next `length` bytes.
+    fn take(borrow mut this, length: u64) -> Slice<r, u8>? {
+        if (length > (this.bytes.length - this.at) as u64) {
+            return null;
+        }
+        let from = this.at;
+        this.at += length as usize;
+        return Some(this.bytes[from..this.at]);
+    }
+
+    fn string(borrow mut this) -> Slice<r, u8>? {
+        let h = this.head() ?? { return null; };
+        return if (h.major == 2) this.take(h.value) else null;
+    }
+
+    fn text(borrow mut this) -> Slice<r, u8>? {
+        let h = this.head() ?? { return null; };
+        return if (h.major == 3) this.take(h.value) else null;
+    }
+
+    /// A whole number that is not far from 0.
+    fn number(borrow mut this) -> i64? {
+        let h = this.head() ?? { return null; };
+        if (h.value > 1000000) {
+            return null;
+        }
+        return match (h.major) {
+            0 => Some(truncate<i64>(h.value)),
+            1 => Some(-1 - truncate<i64>(h.value)),
+            _ => null,
+        };
+    }
+
+    /// The number of entries of a map.
+    fn map(borrow mut this) -> u64? {
+        let h = this.head() ?? { return null; };
+        return if (h.major == 5 && h.value <= ENTRIES) Some(h.value) else null;
+    }
+
+    /// Whether there was a whole item, which is behind the reader now. `deeper` is how deep it may be nested.
+    fn skip(borrow mut this, deeper: u32) -> bool {
+        let h = this.head() ?? { return false; };
+        match (h.major) {
+            0 => { return true; }
+            1 => { return true; }
+            2 => { return this.take(h.value).isSome(); }
+            3 => {
+                let text = this.take(h.value) ?? { return false; };
+                return StringView.fromUtf8(text).isSome();
+            }
+            7 => { return true; }
+            _ => {}
+        }
+        // A tag is no part of the canonical form.
+        if (h.major == 6 || deeper == 0) {
+            return false;
+        }
+        if (h.major == 4) {
+            var i: u64 = 0;
+            while (i < h.value) {
+                if (!this.skip(deeper - 1)) {
+                    return false;
+                }
+                i += 1;
+            }
+            return true;
+        }
+        if (h.value > ENTRIES) {
+            return false;
+        }
+        var from = [0usize; 64];
+        var until = [0usize; 64];
+        for (i in 0..h.value as usize) {
+            from[i] = this.at;
+            if (!this.skip(deeper - 1)) {
+                return false;
+            }
+            until[i] = this.at;
+            for (k in 0..i) {
+                if (this.bytes[from[k]..until[k]].equals(this.bytes[from[i]..until[i]])) {
+                    return false;
+                }
+            }
+            if (!this.skip(deeper - 1)) {
+                return false;
+            }
+        }
+        return true;
+    }
+}

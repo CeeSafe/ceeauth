@@ -1,0 +1,242 @@
+// What browsers send about passkeys, read and checked as WebAuthn Level 3 asks for (§7.1 and §7.2).
+import ceeauth;
+import json;
+
+/// The most bytes of an answer.
+const LONGEST: usize = 65536;
+
+/// The most bytes of an authenticator's name for a passkey (§4, "Credential ID").
+const NAME_MOST: usize = 1023;
+
+/// Reads passkeys for `Auth.withPasskeys`: the JSON that `PublicKeyCredential.toJSON()` makes. It takes keys of the kinds
+/// ES256, EdDSA with Ed25519, and RS256, and a user whom the device has verified. It does not look at who made the device
+/// (attestation).
+public struct WebAuthn {
+    private _none: bool;
+}
+
+impl WebAuthn {
+    public fn create() -> WebAuthn => WebAuthn { _none: true };
+}
+
+impl PasskeyReader for WebAuthn {
+    @effects(alloc)
+    fn made(borrow this, site: borrow PasskeySite, answer: Slice<u8>) -> Result<NewPasskey?, AllocError> {
+        let doc = parsed(answer)? ?? { return Ok(null); };
+        let id = nameIn(borrow doc)? ?? { return Ok(null); };
+        let response = doc.get("response") ?? { return Ok(null); };
+        let client = bytesIn(response, "clientDataJSON")? ?? { return Ok(null); };
+        let challenge = challengeIn(client.view(), "webauthn.create", site.origin.view())? ?? { return Ok(null); };
+        let object = bytesIn(response, "attestationObject")? ?? { return Ok(null); };
+        let data = Device.read(deviceData(object.view()) ?? { return Ok(null); }, site.id.view()) ?? {
+            return Ok(null);
+        };
+        let fresh = data.fresh ?? { return Ok(null); };
+        if (!fresh.name.equals(id.view())) {
+            return Ok(null);
+        }
+        return Ok(Some(NewPasskey {
+            credential: id,
+            key: copied(fresh.key)?,
+            challenge: challenge,
+            counter: data.counter,
+            synced: data.synced,
+            backedUp: data.backedUp,
+        }));
+    }
+
+    @effects(alloc)
+    fn answered(borrow this, site: borrow PasskeySite, answer: Slice<u8>) -> Result<PasskeyAnswer?, AllocError> {
+        let doc = parsed(answer)? ?? { return Ok(null); };
+        let id = nameIn(borrow doc)? ?? { return Ok(null); };
+        let response = doc.get("response") ?? { return Ok(null); };
+        let client = bytesIn(response, "clientDataJSON")? ?? { return Ok(null); };
+        let challenge = challengeIn(client.view(), "webauthn.get", site.origin.view())? ?? { return Ok(null); };
+        var user: Id? = null;
+        if (response.get("userHandle") is Some(given) && !(given is JsonValue.Null)) {
+            let handle = fromBase64url(given.asStr() ?? { return Ok(null); })? ?? { return Ok(null); };
+            if (handle.length != 16) {
+                return Ok(null);
+            }
+            var bytes = [0u8; 16];
+            for (i in 0..16usize) {
+                bytes[i] = handle[i];
+            }
+            user = Some(Id { bytes: bytes });
+        }
+        let signature = bytesIn(response, "signature")? ?? { return Ok(null); };
+        var signed = bytesIn(response, "authenticatorData")? ?? { return Ok(null); };
+        var counter: u32 = 0;
+        var synced = false;
+        var backedUp = false;
+        {
+            let data = Device.read(signed.view(), site.id.view()) ?? { return Ok(null); };
+            // Only a new passkey comes with its key.
+            if (data.fresh.isSome()) {
+                return Ok(null);
+            }
+            counter = data.counter;
+            synced = data.synced;
+            backedUp = data.backedUp;
+        }
+        signed.extend(Sha256.of(client.view())[..])?;
+        return Ok(Some(PasskeyAnswer {
+            credential: id,
+            user: user,
+            challenge: challenge,
+            counter: counter,
+            synced: synced,
+            backedUp: backedUp,
+            signed: signed,
+            signature: signature,
+        }));
+    }
+
+    @effects(alloc)
+    fn signed(borrow this, key: Slice<u8>, answer: borrow PasskeyAnswer) -> bool {
+        var from = Cbor.of(key);
+        let known = Key.read(mut from) ?? { return false; };
+        return from.atEnd() && known.verify(answer.signed.view(), answer.signature.view());
+    }
+}
+
+fn copied(bytes: Slice<u8>) -> Result<Vector<u8>, AllocError> {
+    var out = Vector<u8>.withCapacity(bytes.length)?;
+    out.extend(bytes)?;
+    return Ok(out);
+}
+
+/// The document in `text`; null if it is none, or is too long.
+fn parsed(text: Slice<u8>) -> Result<JsonValue?, AllocError> {
+    if (text.length > LONGEST) {
+        return Ok(null);
+    }
+    var options = ParseOptions.defaults();
+    options.maxDepth = 8;
+    options.rejectDuplicateKeys = true;
+    match (Json.parseWith(text, options)) {
+        Ok(doc) => { return Ok(Some(doc)); }
+        Err(e) => { return if (e.kind == JsonErrorKind.OutOfMemory) Err(AllocError.OutOfMemory) else Ok(null); }
+    }
+}
+
+/// The bytes that the text `name` of `value` is.
+fn bytesIn(value: borrow JsonValue, name: StringView) -> Result<Vector<u8>?, AllocError> {
+    let given = value.get(name) ?? { return Ok(null); };
+    return fromBase64url(given.asStr() ?? { return Ok(null); });
+}
+
+/// The authenticator's name for the passkey that `doc` is about.
+fn nameIn(doc: borrow JsonValue) -> Result<Vector<u8>?, AllocError> {
+    if (!is(doc, "type", "public-key")) {
+        return Ok(null);
+    }
+    let id = bytesIn(doc, "id")? ?? { return Ok(null); };
+    let raw = bytesIn(doc, "rawId")? ?? { return Ok(null); };
+    if (id.length == 0 || id.length > NAME_MOST || !raw.view().equals(id.view())) {
+        return Ok(null);
+    }
+    return Ok(Some(id));
+}
+
+fn is(value: borrow JsonValue, name: StringView, wanted: StringView) -> bool {
+    let given = value.get(name) ?? { return false; };
+    let text = given.asStr() ?? { return false; };
+    return text == wanted;
+}
+
+/// The digest of the challenge that the browser says was answered, in `client`, its account of what it did; null unless it
+/// did `what`, on a page of `origin` that is in no frame of another site.
+fn challengeIn(client: Slice<u8>, what: StringView, origin: StringView) -> Result<Digest?, AllocError> {
+    let marked = client.length >= 3 && client[0] == 0xef && client[1] == 0xbb && client[2] == 0xbf;
+    let doc = parsed(if (marked) client[3..client.length] else client)? ?? { return Ok(null); };
+    if (!is(borrow doc, "type", what) || !is(borrow doc, "origin", origin) || doc.get("topOrigin").isSome()) {
+        return Ok(null);
+    }
+    if (doc.get("crossOrigin") is Some(crosses) && crosses.asBool() != Some(false)) {
+        return Ok(null);
+    }
+    let challenge = bytesIn(borrow doc, "challenge")? ?? { return Ok(null); };
+    return Ok(if (challenge.length == 32) Some(Digest.of(challenge.view())) else null);
+}
+
+/// What the device says (authenticator data) in the attestation object `bytes`; null if that is none.
+fn deviceData<region r>(bytes: Slice<r, u8>) -> Slice<r, u8>? {
+    // As a whole first, which finds a key that is there twice, and what is nested too deep.
+    var whole = Cbor.of(bytes);
+    if (!whole.skip(DEEPEST) || !whole.atEnd()) {
+        return null;
+    }
+    var from = Cbor.of(bytes);
+    let entries = from.map() ?? { return null; };
+    var found: Slice<r, u8>? = null;
+    var i: u64 = 0;
+    while (i < entries) {
+        i += 1;
+        let key = from.text() ?? { return null; };
+        if (key.equals("authData".bytes())) {
+            found = Some(from.string() ?? { return null; });
+        } else if (!from.skip(DEEPEST)) {
+            return null;
+        }
+    }
+    return found;
+}
+
+/// A passkey that was just made.
+struct Fresh<region r> {
+    name: Slice<r, u8>;
+    /// Its public key, as it is written.
+    key: Slice<r, u8>;
+}
+
+/// Whether the flag that is worth `worth` is set in `flags`.
+fn bit(flags: u8, worth: u8) -> bool => flags / worth % 2 == 1;
+
+/// What a device says (§6.1).
+struct Device<region r> {
+    counter: u32;
+    synced: bool;
+    backedUp: bool;
+    fresh: Fresh<r>?;
+}
+
+impl<region r> Device<r> {
+    /// What `bytes` say; null if they are not whole, not for the site with the RP ID `site`, or not with the user there and
+    /// verified.
+    fn read(bytes: Slice<r, u8>, site: StringView) -> Device<r>? {
+        if (bytes.length < 37 || !bytes[0..32].equals(Sha256.of(site.bytes())[..])) {
+            return null;
+        }
+        let flags = bytes[32];
+        // There, and verified. What is backed up can be.
+        if (!bit(flags, 1) || !bit(flags, 4) || (bit(flags, 16) && !bit(flags, 8))) {
+            return null;
+        }
+        var from = Cbor.of(bytes);
+        from.at = 37;
+        var fresh: Fresh<r>? = null;
+        if (bit(flags, 64)) {
+            // After 16 bytes that say which kind of device it is.
+            let _ = from.take(16) ?? { return null; };
+            let long = from.take(2) ?? { return null; };
+            let name = from.take(long[0] as u64 * 256 + long[1] as u64) ?? { return null; };
+            let start = from.at;
+            let _ = Key.read(mut from) ?? { return null; };
+            fresh = Some(Fresh { name: name, key: bytes[start..from.at] });
+        }
+        // Extensions, which nobody asked for.
+        if (bit(flags, 128) && !from.skip(DEEPEST)) {
+            return null;
+        }
+        if (!from.atEnd()) {
+            return null;
+        }
+        return Some(Device {
+            counter: (bytes[33] as u32) << 24 | (bytes[34] as u32) << 16 | (bytes[35] as u32) << 8 | bytes[36] as u32,
+            synced: bit(flags, 8),
+            backedUp: bit(flags, 16),
+            fresh: fresh,
+        });
+    }
+}

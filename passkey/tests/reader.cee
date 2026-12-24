@@ -1,0 +1,630 @@
+import ceeauth;
+
+fn memory(e: AllocError) -> TestFailure => TestFailure.create("out of memory");
+
+fn unhexed(text: StringView) -> Result<Vector<u8>, TestFailure> {
+    var out = Vector<u8>.create();
+    var i: usize = 0;
+    while (i + 1 < text.length) {
+        out.push(digit(text.byteAt(i)) * 16 + digit(text.byteAt(i + 1))).mapErr(memory)?;
+        i += 2;
+    }
+    return Ok(out);
+}
+
+fn digit(c: u8) -> u8 => if (c >= 'a') c - 'a' + 10 else c - '0';
+
+fn coded(bytes: borrow Vector<u8>) -> Result<String, TestFailure> => base64url(bytes.view()).mapErr(memory);
+
+fn copy(bytes: borrow Vector<u8>) -> Result<Vector<u8>, TestFailure> {
+    var out = Vector<u8>.create();
+    out.extend(bytes.view()).mapErr(memory)?;
+    return Ok(out);
+}
+
+fn joined(parts: Slice<Slice<u8>>) -> Result<Vector<u8>, TestFailure> {
+    var out = Vector<u8>.create();
+    for (part in parts) {
+        out.extend(part).mapErr(memory)?;
+    }
+    return Ok(out);
+}
+
+/// Where the site's digest begins in `bytes`, which is where what the device says does.
+fn deviceAt(bytes: borrow Vector<u8>, site: borrow PasskeySite) -> usize {
+    let digest = Sha256.of(site.id.view().bytes());
+    for (i in 0..bytes.length - 31) {
+        if (bytes.view()[i..i + 32].equals(digest[..])) {
+            return i;
+        }
+    }
+    return 0;
+}
+
+fn standards() -> Result<PasskeySite, TestFailure> => siteAt("https://example.org");
+
+fn siteAt(origin: StringView) -> Result<PasskeySite, TestFailure> {
+    let site = PasskeySite.create("X", origin, null).mapErr(memory)?;
+    return Ok(site ?? { return Err(TestFailure.create("this is a site")); });
+}
+
+/// What a browser sends of a new passkey.
+struct Made {
+    id: Vector<u8>;
+    client: Vector<u8>;
+    object: Vector<u8>;
+}
+
+/// What a browser sends of a passkey that has signed.
+struct Got {
+    id: Vector<u8>;
+    client: Vector<u8>;
+    device: Vector<u8>;
+    signature: Vector<u8>;
+    /// The rest of `response`: whose the passkey is.
+    more: String;
+}
+
+impl Made {
+    /// `k`, with the user verified.
+    fn of(k: borrow Known, site: borrow PasskeySite) -> Result<Made, TestFailure> {
+        var object = unhexed(k.attestation)?;
+        let flags = deviceAt(borrow object, site) + 32;
+        object[flags] = object[flags] | 4u8;
+        return Ok(Made { id: unhexed(k.credential)?, client: unhexed(k.created)?, object: object });
+    }
+
+    fn json(borrow this) -> Result<String, TestFailure> {
+        let (id, client, object) = (coded(borrow this.id)?, coded(borrow this.client)?, coded(borrow this.object)?);
+        return String.format($"\{\"id\":\"{id}\",\"rawId\":\"{id}\",\"type\":\"public-key\",\"authenticatorAttachment\":\"platform\",\"clientExtensionResults\":\{\},\"response\":\{\"clientDataJSON\":\"{client}\",\"attestationObject\":\"{object}\",\"transports\":[\"internal\"]\}\}").mapErr(memory);
+    }
+
+    fn read(borrow this, site: borrow PasskeySite) -> Result<NewPasskey?, TestFailure> =>
+        WebAuthn.create().made(site, this.json()?.view().bytes()).mapErr(memory);
+}
+
+impl Got {
+    fn of(k: borrow Known) -> Result<Got, TestFailure> {
+        var device = unhexed(k.device)?;
+        device[32] = device[32] | 4u8;
+        return Ok(Got {
+            id: unhexed(k.credential)?,
+            client: unhexed(k.client)?,
+            device: device,
+            signature: unhexed(k.signature)?,
+            more: String.create(),
+        });
+    }
+
+    fn json(borrow this) -> Result<String, TestFailure> {
+        let (id, client) = (coded(borrow this.id)?, coded(borrow this.client)?);
+        let (device, signature) = (coded(borrow this.device)?, coded(borrow this.signature)?);
+        let more = this.more.view();
+        return String.format($"\{\"id\":\"{id}\",\"rawId\":\"{id}\",\"type\":\"public-key\",\"response\":\{\"clientDataJSON\":\"{client}\",\"authenticatorData\":\"{device}\",\"signature\":\"{signature}\"{more}\}\}").mapErr(memory);
+    }
+
+    fn read(borrow this, site: borrow PasskeySite) -> Result<PasskeyAnswer?, TestFailure> =>
+        WebAuthn.create().answered(site, this.json()?.view().bytes()).mapErr(memory);
+}
+
+/// The challenge that `client` names, as its digest.
+fn challengeOf(client: borrow Vector<u8>) -> Result<Digest, TestFailure> {
+    let text = StringView.fromUtf8(client.view()) ?? { return Err(TestFailure.create("this is text")); };
+    let from = text.indexOf("\"challenge\":\"") ?? { return Err(TestFailure.create("this has a challenge")); };
+    let bytes = fromBase64url(text.slice(from + 13, from + 56)).mapErr(memory)? ?? {
+        return Err(TestFailure.create("this is one"));
+    };
+    return Ok(Digest.of(bytes.view()));
+}
+
+fn agree(k: borrow Known, site: borrow PasskeySite) -> Result<void, TestFailure> {
+    let sent = Made.of(k, site)?;
+    let read = sent.read(site)?;
+    var back = Got.of(k)?;
+    let answer = back.read(site)?;
+    // What the page says does not depend on the key, so that of the kinds which are not taken is read.
+    Check.isTrue(read.isSome() == (k.expected == Expected.Good), k.name)?;
+    Check.isTrue(answer.isSome() == (k.expected == Expected.Good || k.expected == Expected.Kind), k.name)?;
+    if (k.expected != Expected.Good) {
+        return Ok();
+    }
+    let p = read ?? { return Check.fail(k.name); };
+    let a = answer ?? { return Check.fail(k.name); };
+    Check.isTrue(p.credential.view().equals(sent.id.view()) && a.credential.view().equals(sent.id.view()), k.name)?;
+    Check.isTrue(p.challenge == challengeOf(borrow sent.client)?, "the challenge it was made with")?;
+    Check.isTrue(a.challenge == challengeOf(borrow back.client)?, "and that it answers")?;
+    let flags = sent.object[deviceAt(borrow sent.object, site) + 32];
+    Check.isTrue(p.synced == (flags & 8u8 != 0) && p.backedUp == (flags & 16u8 != 0), "what it says of itself")?;
+    Check.isTrue(a.synced == p.synced && a.backedUp == (back.device[32] & 16u8 != 0), "and later")?;
+
+    // The signature is on what the device said, where the user may not have been verified.
+    let device = unhexed(k.device)?;
+    let digest = Sha256.of(back.client.view());
+    let given = PasskeyAnswer {
+        credential: copy(borrow sent.id)?,
+        user: null,
+        challenge: a.challenge,
+        counter: 0,
+        synced: false,
+        backedUp: false,
+        signed: joined([device.view(), digest[..]][..])?,
+        signature: unhexed(k.signature)?,
+    };
+    let reader = WebAuthn.create();
+    Check.isTrue(reader.signed(p.key.view(), borrow given), k.name)?;
+    if (device[32] & 4u8 != 0) {
+        Check.isTrue(reader.signed(p.key.view(), borrow a), "what is read is what was signed")?;
+    }
+    var other = given;
+    for (at in [0usize, 36, 68]) {
+        other.signed[at] = other.signed[at] ^ 1u8;
+        Check.isFalse(reader.signed(p.key.view(), borrow other), "something else is not signed")?;
+        other.signed[at] = other.signed[at] ^ 1u8;
+    }
+    let last = other.signature.length - 1;
+    other.signature[last] = other.signature[last] ^ 1u8;
+    Check.isFalse(reader.signed(p.key.view(), borrow other), "another signature")?;
+    other.signature[last] = other.signature[last] ^ 1u8;
+    var key = copy(borrow p.key)?;
+    key.push(0).mapErr(memory)?;
+    Check.isFalse(reader.signed(key.view(), borrow other), "a key with something after it")?;
+    let _ = key.pop();
+    let _ = key.pop();
+    return Check.isFalse(reader.signed(key.view(), borrow other), "a part of a key");
+}
+
+@test
+fn theVectorsOfTheStandard() -> Result<void, TestFailure> {
+    let all = vectors();
+    let site = standards()?;
+    for (i in 0..all.length) {
+        agree(borrow all[i], borrow site)?;
+        // Most of them were made without the user being verified, which is not enough.
+        let bare = unhexed(all[i].device)?;
+        var got = Got.of(borrow all[i])?;
+        if (bare[32] & 4u8 == 0) {
+            got.device = bare;
+            Check.isTrue(got.read(borrow site)?.isNull(), "the user is verified")?;
+        }
+        var made = Made.of(borrow all[i], borrow site)?;
+        let object = unhexed(all[i].attestation)?;
+        if (object[deviceAt(borrow object, borrow site) + 32] & 4u8 == 0) {
+            made.object = object;
+            Check.isTrue(made.read(borrow site)?.isNull(), "the user is verified")?;
+        }
+    }
+    return Ok();
+}
+
+@test
+fn passkeysOfABrowser() -> Result<void, TestFailure> {
+    let all = fromChrome();
+    let site = siteAt("http://app.localhost:8455")?;
+    for (i in 0..all.length) {
+        agree(borrow all[i], borrow site)?;
+        let made = Made.of(borrow all[i], borrow site)?.read(borrow site)? ?? { return Check.fail(all[i].name); };
+        let got = Got.of(borrow all[i])?.read(borrow site)? ?? { return Check.fail(all[i].name); };
+        Check.isTrue(made.counter == 1 && got.counter == 2, "the counter")?;
+        for (k in 0..all.length) {
+            let key = Made.of(borrow all[k], borrow site)?.read(borrow site)? ?? { return Check.fail(all[k].name); };
+            Check.isTrue(WebAuthn.create().signed(key.key.view(), borrow got) == (i == k), "each has its own key")?;
+        }
+    }
+    return Ok();
+}
+
+/// Without memory a right answer is not a wrong one: `ceesafec test --sweep alloc --filter Reported`.
+@test
+fn aLackOfMemoryIsReported() -> Result<void, TestFailure> {
+    let all = vectors();
+    let site = standards()?;
+    let reader = WebAuthn.create();
+    let made = Made.of(borrow all[0], borrow site)?.json()?;
+    let got = Got.of(borrow all[0])?.json()?;
+    if (reader.made(borrow site, made.view().bytes()) is Ok(null)) {
+        panic("a new passkey is refused");
+    }
+    if (reader.answered(borrow site, got.view().bytes()) is Ok(null)) {
+        panic("an answer is refused");
+    }
+    return Ok();
+}
+
+/// `text` with `new` where `old` is, which must be there.
+fn swapped(text: StringView, old: StringView, new: StringView) -> Result<String, TestFailure> {
+    let halves = text.splitOnce(old) ?? { return Err(TestFailure.create(old)); };
+    let (left, right) = (halves.left, halves.right);
+    return String.format($"{left}{new}{right}").mapErr(memory);
+}
+
+/// What the page says, changed.
+fn retold(client: borrow Vector<u8>, old: StringView, new: StringView) -> Result<Vector<u8>, TestFailure> {
+    let text = StringView.fromUtf8(client.view()) ?? { return Err(TestFailure.create("this is text")); };
+    return joined([swapped(text, old, new)?.view().bytes()][..]);
+}
+
+struct Swap<region r> {
+    old: StringView<r>;
+    new: StringView<r>;
+}
+
+fn swap<region r>(old: StringView<r>, new: StringView<r>) -> Swap<r> => Swap { old: old, new: new };
+
+/// `{"type":"webauthn.create","challenge":"…","origin":"https://example.org","crossOrigin":false}`, each part wrong.
+@test
+fn whatThePageSays() -> Result<void, TestFailure> {
+    let all = vectors();
+    let site = standards()?;
+    let origin = "\"origin\":\"https://example.org\"";
+    let end = "\"crossOrigin\":false";
+    let wrong = [
+        swap(origin, "\"origin\":\"https://www.example.org\""),
+        swap(origin, "\"origin\":\"https://example.org.evil.org\""),
+        swap(origin, "\"origin\":\"http://example.org\""),
+        swap(origin, "\"origin\":\"https://example.org/\""),
+        swap(origin, "\"origin\":\"https://example.org:8443\""),
+        swap(origin, "\"origin\":[\"https://example.org\"]"),
+        swap(origin, "\"origin\":\"https://evil.org\",\"origin\":\"https://example.org\""),
+        swap(origin, "\"o\":0"),
+        swap(end, "\"crossOrigin\":true"),
+        swap(end, "\"crossOrigin\":null"),
+        swap(end, "\"crossOrigin\":\"false\""),
+        swap(end, "\"crossOrigin\":false,\"topOrigin\":\"https://example.org\""),
+        swap("\"challenge\":\"", "\"challenge\":\"AAAA"),
+        swap("\"challenge\":\"", "\"challenge\":\"="),
+        swap("\"challenge\":\"", "\"challenge\":\"\",\"c\":\""),
+        swap("\"challenge\"", "\"c\""),
+        swap("\"type\"", "\"t\""),
+        swap("\"type\":\"webauthn.", "\"type\":\"payment."),
+        swap("{", "[{"),
+        swap("{", "x{"),
+    ];
+    for (w in wrong) {
+        var made = Made.of(borrow all[0], borrow site)?;
+        made.client = retold(borrow made.client, w.old, w.new)?;
+        Check.isTrue(made.read(borrow site)?.isNull(), w.new)?;
+        var got = Got.of(borrow all[0])?;
+        got.client = retold(borrow got.client, w.old, w.new)?;
+        Check.isTrue(got.read(borrow site)?.isNull(), w.new)?;
+    }
+
+    // One is not taken for the other.
+    var made = Made.of(borrow all[0], borrow site)?;
+    var got = Got.of(borrow all[0])?;
+    let first = copy(borrow made.client)?;
+    made.client = copy(borrow got.client)?;
+    got.client = first;
+    Check.isTrue(made.read(borrow site)?.isNull() && got.read(borrow site)?.isNull(), "making and signing differ")?;
+
+    // What a browser may do: leave `crossOrigin` out, say more than anybody asked, and begin with a mark.
+    let mark = [0xefu8, 0xbb, 0xbf];
+    for (right in [swap(end, "\"more\":[1,\"\"]"), swap("{", "{\"tokenBinding\":{\"status\":\"supported\"},")]) {
+        var good = Got.of(borrow all[0])?;
+        good.client = retold(borrow good.client, right.old, right.new)?;
+        Check.isTrue(good.read(borrow site)?.isSome(), right.new)?;
+        good.client = joined([mark[..], good.client.view()][..])?;
+        let marked = good.read(borrow site)? ?? { return Check.fail("a mark is left out"); };
+        // It is left out of what is read, and not of what is signed.
+        let digest = Sha256.of(good.client.view());
+        Check.isTrue(marked.signed.view()[37..69].equals(digest[..]), "what is signed")?;
+    }
+    return Ok();
+}
+
+/// The flags and the site in what the device says, each wrong.
+@test
+fn whatTheDeviceSays() -> Result<void, TestFailure> {
+    let all = vectors();
+    let site = standards()?;
+    let elsewhere = siteAt("https://example.com")?;
+    Check.isTrue(Made.of(borrow all[0], borrow site)?.read(borrow elsewhere)?.isNull(), "another site")?;
+    Check.isTrue(Got.of(borrow all[0])?.read(borrow elsewhere)?.isNull(), "another site")?;
+    // The device's word alone, on a page of the right origin.
+    for (i in [0usize, 31]) {
+        var said = Got.of(borrow all[0])?;
+        said.device[i] = 255 - said.device[i];
+        Check.isTrue(said.read(borrow site)?.isNull(), "the device signs for another site")?;
+        var fresh = Made.of(borrow all[0], borrow site)?;
+        let k = deviceAt(borrow fresh.object, borrow site) + i;
+        fresh.object[k] = 255 - fresh.object[k];
+        Check.isTrue(fresh.read(borrow site)?.isNull(), "the device made it for another site")?;
+    }
+    var counted = Got.of(borrow all[0])?;
+    for (i in 0..4usize) {
+        counted.device[33 + i] = truncate<u8>(i + 1);
+    }
+    let count = counted.read(borrow site)? ?? { return Check.fail("any counter is read"); };
+    Check.equalU64(0x01020304, count.counter as u64)?;
+
+    // There 1, verified 4, may be synchronised 8, is 16.
+    for (flags in 0..32u8) {
+        let good = flags & 5u8 == 5 && flags & 24u8 != 16;
+        var got = Got.of(borrow all[0])?;
+        got.device[32] = flags;
+        Check.isTrue(got.read(borrow site)?.isSome() == good, "when signing")?;
+        var made = Made.of(borrow all[0], borrow site)?;
+        made.object[deviceAt(borrow made.object, borrow site) + 32] = flags + 64;
+        Check.isTrue(made.read(borrow site)?.isSome() == good, "when making")?;
+    }
+    var got = Got.of(borrow all[0])?;
+    // Extensions are said to be there, and are.
+    got.device[32] = 5 + 128;
+    Check.isTrue(got.read(borrow site)?.isNull(), "extensions are there or not")?;
+    let more = [0xa1u8, 0x61, 0x61, 0xf5];
+    let bare = copy(borrow got.device)?;
+    got.device = joined([bare.view(), more[..]][..])?;
+    Check.isTrue(got.read(borrow site)?.isSome(), "with extensions")?;
+    got.device[32] = 5;
+    Check.isTrue(got.read(borrow site)?.isNull(), "something after the end")?;
+    // A key comes with a new passkey only, and always.
+    let made = Made.of(borrow all[0], borrow site)?;
+    let at = deviceAt(borrow made.object, borrow site);
+    got.device = joined([made.object.view()[at..made.object.length]][..])?;
+    Check.isTrue(got.read(borrow site)?.isNull(), "a key when signing")?;
+    var none = Made.of(borrow all[0], borrow site)?;
+    let head = [0xa3u8, 0x63, 0x66, 0x6d, 0x74, 0x64, 0x6e, 0x6f, 0x6e, 0x65, 0x67, 0x61, 0x74, 0x74, 0x53, 0x74, 0x6d, 0x74, 0xa0, 0x68, 0x61, 0x75, 0x74, 0x68, 0x44, 0x61, 0x74, 0x61, 0x58, 37];
+    none.object = joined([head[..], bare.view()[0..32], ([5u8, 0, 0, 0, 0])[..]][..])?;
+    return Check.isTrue(none.read(borrow site)?.isNull(), "no key when making");
+}
+
+@test
+fn whatIsAroundIt() -> Result<void, TestFailure> {
+    let all = vectors();
+    let site = standards()?;
+    let reader = WebAuthn.create();
+    let made = Made.of(borrow all[0], borrow site)?.json()?;
+    let got = Got.of(borrow all[0])?.json()?;
+    for (w in [
+        swap("public-key", "password"),
+        swap("\"type\"", "\"t\""),
+        swap("\"id\":\"", "\"id\":\"AAAA"),
+        swap("\"id\":\"", "\"id\":\"\",\"x\":\""),
+        swap("\"id\"", "\"i\""),
+        swap("\"rawId\"", "\"raw\""),
+        swap("\"response\"", "\"r\""),
+        swap("\"clientDataJSON\"", "\"c\""),
+        swap("\"clientDataJSON\":\"", "\"clientDataJSON\":\"+"),
+        swap("{", "{\"id\":\"AAAA\","),
+    ]) {
+        let a = swapped(made.view(), w.old, w.new)?;
+        Check.isTrue(reader.made(borrow site, a.view().bytes()).mapErr(memory)?.isNull(), w.new)?;
+        let b = swapped(got.view(), w.old, w.new)?;
+        Check.isTrue(reader.answered(borrow site, b.view().bytes()).mapErr(memory)?.isNull(), w.new)?;
+    }
+    for (name in ["authenticatorData", "signature"]) {
+        let b = swapped(got.view(), name, "none")?;
+        Check.isTrue(reader.answered(borrow site, b.view().bytes()).mapErr(memory)?.isNull(), name)?;
+    }
+    let b = swapped(made.view(), "attestationObject", "none")?;
+    Check.isTrue(reader.made(borrow site, b.view().bytes()).mapErr(memory)?.isNull(), "attestationObject")?;
+
+    // Whose it is: 16 bytes, or nothing.
+    var whose = Got.of(borrow all[0])?;
+    for (right in ["", ",\"userHandle\":null", ",\"userHandle\":\"AAAAAAAAAAAAAAAAAAAACQ\""]) {
+        whose.more = String.from(right).mapErr(memory)?;
+        let a = whose.read(borrow site)? ?? { return Check.fail(right); };
+        Check.isTrue(a.user == (if (right.length > 20) Some(Id.fromU64(9)) else null), right)?;
+    }
+    for (wrong in ["\"\"", "\"AAAA\"", "\"AAAAAAAAAAAAAAAAAAAAAAk\"", "\"?\"", "7", "[]"]) {
+        whose.more = String.format($",\"userHandle\":{wrong}").mapErr(memory)?;
+        Check.isTrue(whose.read(borrow site)?.isNull(), wrong)?;
+    }
+
+    // The name: what the device says too, and of 1 to 1023 bytes.
+    var other = Made.of(borrow all[0], borrow site)?;
+    other.id[0] = 255 - other.id[0];
+    Check.isTrue(other.read(borrow site)?.isNull(), "the device calls it something else")?;
+    var called = Got.of(borrow all[0])?;
+    called.id.clear();
+    Check.isTrue(called.read(borrow site)?.isNull(), "no name")?;
+    for (n in 0..1023usize) {
+        called.id.push(7).mapErr(memory)?;
+    }
+    Check.isTrue(called.read(borrow site)?.isSome(), "a name of 1023 bytes")?;
+    called.id.push(7).mapErr(memory)?;
+    Check.isTrue(called.read(borrow site)?.isNull(), "a name of 1024 bytes")?;
+
+    // The attestation object is one map, and nothing is in it twice.
+    var after = Made.of(borrow all[0], borrow site)?;
+    after.object.push(0).mapErr(memory)?;
+    Check.isTrue(after.read(borrow site)?.isNull(), "something after it")?;
+    var double = Made.of(borrow all[0], borrow site)?;
+    Check.isTrue(double.object[0] == 0xa3, "a map of three")?;
+    double.object[0] = 0xa4;
+    double.object.extend(([0x63u8, 0x66, 0x6d, 0x74, 0x60])[..]).mapErr(memory)?;
+    Check.isTrue(double.read(borrow site)?.isNull(), "two of a kind")?;
+
+    // Too long, or nested too deep.
+    var long = String.from(got.view()).mapErr(memory)?;
+    while (long.length <= 65536) {
+        long.append("          ").mapErr(memory)?;
+    }
+    Check.isTrue(reader.answered(borrow site, long.view().bytes()).mapErr(memory)?.isNull(), "a long answer")?;
+    let deep = swapped(got.view(), "{", "{\"x\":[[[[[[[[[[]]]]]]]]]],")?;
+    return Check.isTrue(reader.answered(borrow site, deep.view().bytes()).mapErr(memory)?.isNull(), "a deep one");
+}
+
+/// No answer that is cut short is taken, wherever it is cut.
+@test
+fn answersThatAreCutShort() -> Result<void, TestFailure> {
+    let all = vectors();
+    let site = standards()?;
+    let reader = WebAuthn.create();
+    let made = Made.of(borrow all[0], borrow site)?.json()?;
+    for (n in 0..made.length) {
+        Check.isTrue(reader.made(borrow site, made.view().bytes()[0..n]).mapErr(memory)?.isNull(), "a new one")?;
+    }
+    let got = Got.of(borrow all[0])?.json()?;
+    for (n in 0..got.length) {
+        Check.isTrue(reader.answered(borrow site, got.view().bytes()[0..n]).mapErr(memory)?.isNull(), "an answer")?;
+    }
+    // One with an attestation, and RSA's.
+    for (which in [0usize, 5, 8]) {
+        var part = Made.of(borrow all[which], borrow site)?;
+        while (part.object.pop().isSome()) {
+            Check.isTrue(part.read(borrow site)?.isNull(), "what the device said of a new one")?;
+        }
+    }
+    var part = Got.of(borrow all[0])?;
+    while (part.device.pop().isSome()) {
+        Check.isTrue(part.read(borrow site)?.isNull(), "what the device said")?;
+    }
+    part = Got.of(borrow all[0])?;
+    while (part.client.pop().isSome()) {
+        Check.isTrue(part.read(borrow site)?.isNull(), "what the page said")?;
+    }
+    return Ok();
+}
+
+/// Whatever comes, the reader answers. What it takes with a byte changed is what the change does not touch.
+@test
+fn bytesOfAnyKind() -> Result<void, TestFailure> {
+    let all = vectors();
+    let site = standards()?;
+    let reader = WebAuthn.create();
+    var state: u64 = 88172645463325252;
+    let key = Made.of(borrow all[0], borrow site)?.read(borrow site)? ?? { return Check.fail("a key"); };
+    let made = Made.of(borrow all[0], borrow site)?;
+    let real = Got.of(borrow all[0])?;
+    let device = unhexed(all[0].device)?;
+    for (round in 0..3000) {
+        state = state ^ (state << 13);
+        state = state ^ (state >> 7);
+        state = state ^ (state << 17);
+        let at = truncate<usize>(state >> 16);
+        let to = truncate<u8>(state >> 8);
+        var changed = Made { id: copy(borrow made.id)?, client: copy(borrow made.client)?, object: copy(borrow made.object)? };
+        let k = at % changed.object.length;
+        changed.object[k] = to;
+        let _ = changed.read(borrow site)?;
+        var cbor = Cbor.of(changed.object.view()[k..changed.object.length]);
+        let _ = cbor.skip(DEEPEST);
+        var random = Cbor.of(key.key.view()[at % key.key.length..key.key.length]);
+        let _ = Key.read(mut random);
+        // A signature with any byte changed is none.
+        var signature = copy(borrow real.signature)?;
+        let j = at % signature.length;
+        if (round % 10 == 0 && signature[j] != to) {
+            signature[j] = to;
+            let digest = Sha256.of(real.client.view());
+            let answer = PasskeyAnswer {
+                credential: copy(borrow real.id)?,
+                user: null,
+                challenge: Digest.of("".bytes()),
+                counter: 0,
+                synced: false,
+                backedUp: false,
+                signed: joined([device.view(), digest[..]][..])?,
+                signature: signature,
+            };
+            Check.isFalse(reader.signed(key.key.view(), borrow answer), "a changed signature")?;
+        }
+    }
+    return Ok();
+}
+
+fn skips(hex: StringView) -> Result<bool, TestFailure> {
+    let bytes = unhexed(hex)?;
+    var from = Cbor.of(bytes.view());
+    return Ok(from.skip(DEEPEST) && from.atEnd());
+}
+
+@test
+fn cborHasOneForm() -> Result<void, TestFailure> {
+    for (good in [
+        "00", "17", "1818", "190100", "1a00010000", "1b0000000100000000", "20", "3903e7", "40", "4101", "60", "6161",
+        "80", "820102", "a0", "a10102", "a201020304", "a2616101616202", "f4", "f5", "f6", "f7", "f8ff", "f90000",
+        "fa00000000", "fb0000000000000000", "8181818181818180",
+    ]) {
+        Check.isTrue(skips(good)?, good)?;
+    }
+    for (bad in [
+        "", "1817", "18", "1900ff", "19ff", "1a0000ffff", "1b00000000ffffffff", "1c", "1f", "41", "5800", "5f4101ff",
+        "9f01ff", "bf0102ff", "ff", "61ff", "81", "a1", "a101", "a201020102", "a2616101616102", "a2a0f4a0f5", "c000", "c10000",
+        "f800", "f81f", "f9", "818181818181818180", "9bffffffffffffffff", "bbffffffffffffffff", "5bffffffffffffffff",
+        "7bffffffffffffffff", "0000",
+    ]) {
+        Check.isFalse(skips(bad)?, bad)?;
+    }
+    // 64 entries of a map, and 65.
+    var most = String.from("b840").mapErr(memory)?;
+    var over = String.from("b841").mapErr(memory)?;
+    for (i in 0..65u64) {
+        if (i < 64) {
+            entry(mut most, i)?;
+        }
+        entry(mut over, i)?;
+    }
+    return Check.isTrue(skips(most.view())? && !skips(over.view())?, "a map has 64 entries");
+}
+
+fn entry(out: borrow mut String, n: u64) -> Result<void, TestFailure> {
+    if (n >= 24) {
+        out.append("18").mapErr(memory)?;
+    }
+    out.appendHex(n, 2, false).mapErr(memory)?;
+    return out.append("f6").mapErr(memory);
+}
+
+/// Whether `hex` is a key, and nothing more.
+fn isKey(hex: StringView) -> Result<bool, TestFailure> {
+    let bytes = unhexed(hex)?;
+    var from = Cbor.of(bytes.view());
+    let read = Key.read(mut from).isSome();
+    return Ok(read && from.atEnd());
+}
+
+@test
+fn keysOfThreeKinds() -> Result<void, TestFailure> {
+    // The generator of P-256, and any 32 bytes for Ed25519.
+    let x = "2158206b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296";
+    let y = "2258204fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5";
+    let written = "2178206b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296";
+    let shorter = "21581f6b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c2";
+    let bent = "2258204fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f4";
+    var modulus = String.create();
+    for (i in 0..255) {
+        modulus.append("ff").mapErr(memory)?;
+    }
+    let n = modulus.view();
+    for (good in [
+        String.format($"a5010203262001{x}{y}").mapErr(memory)?,
+        String.format($"a5032601022001{x}{y}").mapErr(memory)?,
+        String.format($"a4010103272006{x}").mapErr(memory)?,
+        String.format($"a401030339010020590100ff{n}2143010001").mapErr(memory)?,
+    ]) {
+        Check.isTrue(isKey(good.view())?, good.view())?;
+    }
+    for (bad in [
+        String.format($"a5010203262001{x}{bent}").mapErr(memory)?,
+        String.format($"a4010203262001{x}").mapErr(memory)?,
+        String.format($"a5010203262002{x}{y}").mapErr(memory)?,
+        String.format($"a5010103262001{x}{y}").mapErr(memory)?,
+        String.format($"a5010203272001{x}{y}").mapErr(memory)?,
+        String.format($"a501020338222001{x}{y}").mapErr(memory)?,
+        String.format($"a6010203262001{x}{y}0401").mapErr(memory)?,
+        String.format($"a6010203262001{x}{y}0102").mapErr(memory)?,
+        String.format($"a6010203262001{x}{y}0326").mapErr(memory)?,
+        String.format($"a6010203262001{x}{y}2001").mapErr(memory)?,
+        String.format($"a6010203262001{x}{x}{y}").mapErr(memory)?,
+        String.format($"a6010203262001{x}{y}{y}").mapErr(memory)?,
+        String.format($"a40102032621{x}{y}").mapErr(memory)?,
+        String.format($"a401022001{x}{y}").mapErr(memory)?,
+        String.format($"a403262001{x}{y}").mapErr(memory)?,
+        String.format($"a5010103272006{x}{y}").mapErr(memory)?,
+        String.format($"a4010103272007{x}").mapErr(memory)?,
+        String.format($"a4010103272006{written}").mapErr(memory)?,
+        String.format($"a4010103272006{shorter}").mapErr(memory)?,
+        String.format($"a4010203272006{x}").mapErr(memory)?,
+        String.format($"a401010327200621581f{n}").mapErr(memory)?,
+        String.format($"a4010303390100205900ff{n}2143010001").mapErr(memory)?,
+        String.format($"a401030339010020590100ff{n}2143010000").mapErr(memory)?,
+        String.format($"a501030339010020590100ff{n}21430100012240").mapErr(memory)?,
+        String.format($"a401020339010020590100ff{n}2143010001").mapErr(memory)?,
+        String.from("a0").mapErr(memory)?,
+        String.from("f6").mapErr(memory)?,
+    ]) {
+        Check.isFalse(isKey(bad.view())?, bad.view())?;
+    }
+    return Ok();
+}
