@@ -58,7 +58,7 @@ impl AuthStore for Failing {
 
     async fn verifyEmail(borrow this, token: Digest, now: i64) -> Result<Verified, StoreError> => Err(StoreError.Unavailable);
 
-    async fn resetPassword(borrow this, token: Digest, passwordHash: StringView, now: i64) -> Result<Id?, StoreError> => Err(StoreError.Unavailable);
+    async fn resetPassword(borrow this, token: Digest, passwordHash: StringView, dropPasskeys: bool, now: i64) -> Result<Id?, StoreError> => Err(StoreError.Unavailable);
 
     async fn draftSecondFactor(borrow this, token: Digest, secret: SealedSecret, now: i64, until: i64) -> Result<Id?, StoreError> => Err(StoreError.Unavailable);
 
@@ -72,7 +72,21 @@ impl AuthStore for Failing {
 
     async fn replaceRecoveryCodes(borrow this, user: Id, codes: Slice<Digest>) -> Result<bool, StoreError> => Err(StoreError.Unavailable);
 
-    async fn dropSecondFactor(borrow this, user: Id) -> Result<bool, StoreError> => Err(StoreError.Unavailable);
+    async fn dropSecondFactor(borrow this, user: Id, part: FactorPart?) -> Result<bool, StoreError> => Err(StoreError.Unavailable);
+
+    async fn putChallenge(borrow this, challenge: Challenge) -> Result<void, StoreError> => Err(StoreError.Unavailable);
+
+    async fn addPasskey(borrow this, passkey: Passkey, challenge: Digest, link: Digest?, session: Digest, most: u32, now: i64) -> Result<PasskeyAdded, StoreError> => Err(StoreError.Unavailable);
+
+    async fn passkey(borrow this, credential: Slice<u8>) -> Result<Passkey?, StoreError> => Err(StoreError.Unavailable);
+
+    async fn passkeysOf(borrow this, user: Id) -> Result<Vector<Passkey>, StoreError> => Err(StoreError.Unavailable);
+
+    async fn renamePasskey(borrow this, user: Id, passkey: Id, name: StringView) -> Result<bool, StoreError> => Err(StoreError.Unavailable);
+
+    async fn removePasskey(borrow this, user: Id, passkey: Id, keep: Digest?) -> Result<PasskeyRemoved, StoreError> => Err(StoreError.Unavailable);
+
+    async fn requirePasskeys(borrow this, user: Id, codes: Slice<Digest>, keep: Renewal, proof: PasskeyProof) -> Result<Opened, StoreError> => Err(StoreError.Unavailable);
 
     async fn createOrganization(borrow this, organization: Organization, owner: Id) -> Result<bool, StoreError> => Err(StoreError.Unavailable);
 

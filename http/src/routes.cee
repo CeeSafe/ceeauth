@@ -11,7 +11,7 @@ import ceeauth;
 /// |---|---|---|
 /// | `POST /sign-up`, `/password-reset` | `email` | 202, whether there is an account or not |
 /// | `POST /password/check` | `token` | 200 `{"good": …}` |
-/// | `POST /password` | `token`, `password` | 200 and the cookie of a new session; 204 if the user has a second factor, and has to log in |
+/// | `POST /password` | `token`, `password`, and `removePasskeys` (`true`) for a user who does not know them all | 200 and the cookie of a new session; 204 if the user has a second factor, and has to log in |
 /// | `POST /login` | `email`, `password`, and `code` after `needs-code` | 200 and the cookie of a new session |
 /// | `POST /logout` | | 204, and the cookie is gone |
 /// | `GET /session` | | 200: who is logged in |
@@ -22,15 +22,28 @@ import ceeauth;
 /// | `POST /change-email/link` | | 202: the mail goes to the address they have |
 /// | `POST /change-email` | `email`, and `token` from that mail unless they have a second factor | 202, whether the address is somebody else's or not |
 /// | `POST /confirm-email` | `token` | 204 |
-/// | `GET /second-factor` | | 200 `{"on": …}`, and if it is on `since` and `codesLeft` |
+/// | `GET /second-factor` | | 200: `on`, whether an app shows codes, and then `since`; `onlyPasskeys`; `codesLeft`, the recovery codes |
 /// | `POST /second-factor/link` | | 202: the mail goes to the address they have |
 /// | `POST /second-factor` | `token` from that mail | 200: `picture` (SVG) for an app to scan, `uri`, `secret`, `expiresAt` |
 /// | `POST /second-factor/confirm` | `code` from the app | 200, the recovery `codes`, and a new cookie |
 /// | `POST /recovery-codes` | | 200: ten other `codes` |
 /// | `DELETE /second-factor` | | 204 |
+/// | `POST /login/passkey/options` | | 200: what `navigator.credentials.get` takes |
+/// | `POST /login/passkey` | `answer`, what it gave | 200 and the cookie of a new session |
+/// | `POST /confirm-login/passkey/options`, `/confirm-login/passkey` | the same, of the user's own passkeys | 200 and a new cookie |
+/// | `POST /change-password/passkey` | `answer` to `/confirm-login/passkey/options`, `password` | 200 and a new cookie |
+/// | `GET /passkeys` | | 200: `passkeys`, and `onlyPasskeys`, whether a password is not enough |
+/// | `POST /passkeys/link` | | 202: the mail goes to the address they have |
+/// | `POST /passkeys/options` | `token` from that mail, unless they have a second factor | 200: what `navigator.credentials.create` takes |
+/// | `POST /passkeys` | `answer`, what it gave, `name`, and `token` as before | 200: the passkey |
+/// | `POST /passkeys/{id}` | `name` | 204 |
+/// | `DELETE /passkeys/{id}` | | 204, and every other session has ended |
+/// | `PUT /passkeys/only` | `answer` to `/confirm-login/passkey/options` | 200, the recovery `codes`, and a new cookie: a password is not enough any more |
+/// | `DELETE /passkeys/only` | | 204: it is again |
+/// | `GET /passkeys.js` | | the script that does the browser's part, a module |
 ///
 /// What did not work is an `application/problem+json` whose `code` a program can compare: `log-in`, `login-again`,
-/// `refused`, `needs-code`, `code-refused`, `codes-stopped`, `not-set-up`, `bad-link`, `needs-link`, `bad-address`, `too-short`, `too-long`, `taken`, `too-many` (with `Retry-After`), `not-found`,
+/// `refused`, `needs-code`, `code-refused`, `codes-stopped`, `needs-passkey`, `passkey-refused`, `too-many-passkeys`, `last-passkey`, `bad-name`, `not-set-up`, `bad-link`, `needs-link`, `bad-address`, `too-short`, `too-long`, `taken`, `too-many` (with `Retry-After`), `not-found`,
 /// `cross-site`, `bad-request`, `busy`, `unavailable`, `failed`.
 public struct AuthRoutes {
     /// Adds the routes under `prefix` (`/auth`). A hash may have to wait for its turn, so `app.timeout` should leave them
@@ -57,6 +70,15 @@ public struct AuthRoutes {
             Which.BeginFactor,
             Which.ConfirmFactor,
             Which.RecoveryCodes,
+            Which.AskPasskey,
+            Which.PasskeyLogin,
+            Which.AskOwnPasskey,
+            Which.ConfirmPasskey,
+            Which.ChangeWithPasskey,
+            Which.PasskeyLink,
+            Which.BeginPasskey,
+            Which.AddPasskey,
+            Which.RenamePasskey,
         ];
         for (which in posts) {
             app.routeIn(group, Method.Post, pathOf(which), handler<S>(site.clone(), which)?)?;
@@ -66,12 +88,20 @@ public struct AuthRoutes {
         app.routeIn(group, Method.Delete, "/sessions", handler<S>(site.clone(), Which.EndOthers)?)?;
         app.routeIn(group, Method.Get, "/second-factor", handler<S>(site.clone(), Which.SecondFactor)?)?;
         app.routeIn(group, Method.Delete, "/second-factor", handler<S>(site.clone(), Which.EndFactor)?)?;
+        app.routeIn(group, Method.Get, "/passkeys", handler<S>(site.clone(), Which.Passkeys)?)?;
+        app.routeIn(group, Method.Delete, "/passkeys/{id}", handler<S>(site.clone(), Which.RemovePasskey)?)?;
+        app.routeIn(group, Method.Put, "/passkeys/only", handler<S>(site.clone(), Which.OnlyPasskeys)?)?;
+        app.routeIn(group, Method.Delete, "/passkeys/only", handler<S>(site.clone(), Which.AllowPassword)?)?;
+        app.routeIn(group, Method.Get, "/passkeys.js", handler<S>(site.clone(), Which.PasskeyScript)?)?;
         return app.routeIn(group, Method.Delete, "/sessions/{id}", handler<S>(site.clone(), Which.EndSession)?);
     }
 }
 
 /// The most bytes of a body. The longest password, with every byte escaped, fits.
 const BODY_MOST: usize = 8192;
+
+/// The same where a browser sends what a passkey said: its name alone may be 1023 bytes long, and is in there four times.
+const ANSWER_MOST: usize = 16384;
 
 @derive(Equal)
 enum Which {
@@ -96,6 +126,20 @@ enum Which {
     ConfirmFactor,
     RecoveryCodes,
     EndFactor,
+    AskPasskey,
+    PasskeyLogin,
+    AskOwnPasskey,
+    ConfirmPasskey,
+    ChangeWithPasskey,
+    PasskeyLink,
+    BeginPasskey,
+    AddPasskey,
+    RenamePasskey,
+    Passkeys,
+    RemovePasskey,
+    OnlyPasskeys,
+    AllowPassword,
+    PasskeyScript,
 }
 
 fn pathOf(which: Which) -> StringView => match (which) {
@@ -120,6 +164,20 @@ fn pathOf(which: Which) -> StringView => match (which) {
     Which.ConfirmFactor => "/second-factor/confirm",
     Which.RecoveryCodes => "/recovery-codes",
     Which.EndFactor => "/second-factor",
+    Which.AskPasskey => "/login/passkey/options",
+    Which.PasskeyLogin => "/login/passkey",
+    Which.AskOwnPasskey => "/confirm-login/passkey/options",
+    Which.ConfirmPasskey => "/confirm-login/passkey",
+    Which.ChangeWithPasskey => "/change-password/passkey",
+    Which.PasskeyLink => "/passkeys/link",
+    Which.BeginPasskey => "/passkeys/options",
+    Which.AddPasskey => "/passkeys",
+    Which.RenamePasskey => "/passkeys/{id}",
+    Which.Passkeys => "/passkeys",
+    Which.RemovePasskey => "/passkeys/{id}",
+    Which.OnlyPasskeys => "/passkeys/only",
+    Which.AllowPassword => "/passkeys/only",
+    Which.PasskeyScript => "/passkeys.js",
 };
 
 /// Whether a route needs a session, which is looked at before the body is.
@@ -130,6 +188,9 @@ fn needsUser(which: Which) -> bool => match (which) {
     Which.ChoosePassword => false,
     Which.Login => false,
     Which.Logout => false,
+    Which.AskPasskey => false,
+    Which.PasskeyLogin => false,
+    Which.PasskeyScript => false,
     _ => true,
 };
 
@@ -144,7 +205,23 @@ fn needsBody(which: Which) -> bool => match (which) {
     Which.FactorLink => false,
     Which.RecoveryCodes => false,
     Which.EndFactor => false,
+    Which.AskPasskey => false,
+    Which.AskOwnPasskey => false,
+    Which.PasskeyLink => false,
+    Which.Passkeys => false,
+    Which.RemovePasskey => false,
+    Which.AllowPassword => false,
+    Which.PasskeyScript => false,
     _ => true,
+};
+
+fn bodyMost(which: Which) -> usize => match (which) {
+    Which.PasskeyLogin => ANSWER_MOST,
+    Which.ConfirmPasskey => ANSWER_MOST,
+    Which.ChangeWithPasskey => ANSWER_MOST,
+    Which.AddPasskey => ANSWER_MOST,
+    Which.OnlyPasskeys => ANSWER_MOST,
+    _ => BODY_MOST,
 };
 
 struct FlowRoute {
@@ -186,7 +263,7 @@ impl<S: Send + Share> Handler<S> for FlowRoute {
             if (!isJson(request)) {
                 return await refuse(exchange, 415, "bad-request", "the body has to be application/json");
             }
-            match (await Body.load(ctx, exchange, BODY_MOST)) {
+            match (await Body.load(ctx, exchange, bodyMost(this.which))) {
                 Ok() => {}
                 Err(HandlerError.Status(_)) => {
                     return await refuse(exchange, 413, "bad-request", "the body is too long");
@@ -222,6 +299,20 @@ impl<S: Send + Share> Handler<S> for FlowRoute {
             Which.ConfirmFactor => await call.confirmFactor(exchange),
             Which.RecoveryCodes => await call.recoveryCodes(exchange),
             Which.EndFactor => await call.endFactor(exchange),
+            Which.AskPasskey => await call.askPasskey(exchange),
+            Which.PasskeyLogin => await call.passkeyLogin(exchange),
+            Which.AskOwnPasskey => await call.askOwnPasskey(exchange),
+            Which.ConfirmPasskey => await call.confirmPasskey(exchange),
+            Which.ChangeWithPasskey => await call.changeWithPasskey(exchange),
+            Which.PasskeyLink => await call.passkeyLink(exchange),
+            Which.BeginPasskey => await call.beginPasskey(exchange),
+            Which.AddPasskey => await call.addPasskey(exchange),
+            Which.RenamePasskey => await call.renamePasskey(Id.parse(ctx.param("id") ?? ""), exchange),
+            Which.Passkeys => await call.passkeys(exchange),
+            Which.RemovePasskey => await call.removePasskey(Id.parse(ctx.param("id") ?? ""), exchange),
+            Which.OnlyPasskeys => await call.onlyPasskeys(exchange),
+            Which.AllowPassword => await call.allowPassword(exchange),
+            Which.PasskeyScript => await call.passkeyScript(exchange),
         };
     }
 }
@@ -289,7 +380,14 @@ impl<region r> Call<r> {
     async fn choosePassword(borrow this, exchange: borrow mut Exchange) -> Result<void, HandlerError> {
         let link = this.text("token") ?? { return await lacks(exchange, "token"); };
         let password = this.text("password") ?? { return await lacks(exchange, "password"); };
-        match (await this.site.auth().choosePassword(link, password, this.client)) {
+        // Not ignored when it is no `true` or `false`: whoever sent it believes that their passkeys are gone.
+        let drops = match (this.body.get("removePasskeys")) {
+            Some(v) => v.asBool() ?? {
+                return await refuse(exchange, 400, "bad-request", "'removePasskeys' is true or false");
+            },
+            null => false,
+        };
+        match (await this.site.auth().choosePassword(link, password, drops, this.client)) {
             Ok(PasswordResult.Done(login)) => {
                 await this.leave();
                 return await admitted(this.site, exchange, borrow login);
@@ -378,7 +476,12 @@ impl<region r> Call<r> {
                 on(mut w, f).mapErr(unwritten)?;
                 return await Reply.json(exchange, Status.ok(), w.written());
             }
-            Ok(FactorResult.Off) => { return await Reply.json(exchange, Status.ok(), "{\"on\":false}".bytes()); }
+            Ok(FactorResult.Off) => {
+                let none = SecondFactor { app: null, onlyPasskeys: null, codesLeft: 0 };
+                var w = JsonWriter.compact();
+                on(mut w, none).mapErr(unwritten)?;
+                return await Reply.json(exchange, Status.ok(), w.written());
+            }
             Ok(r) => { return await withoutFactor(exchange, borrow r); }
             Err(e) => { return await refuseFailure(exchange, e); }
         }
@@ -435,6 +538,167 @@ impl<region r> Call<r> {
         }
     }
 
+    /// What the browser's passkey said, as JSON; null if the body has none.
+    fn answer(borrow this) -> Result<Vector<u8>?, HandlerError> {
+        let given = this.body.get("answer") ?? { return Ok(null); };
+        var w = JsonWriter.compact();
+        w.json(given).mapErr(unwritten)?;
+        return Ok(Some(w.intoBytes()));
+    }
+
+    async fn askPasskey(borrow this, exchange: borrow mut Exchange) -> Result<void, HandlerError> =>
+        await this.asked(exchange, await this.site.auth().askPasskey(this.client), false);
+
+    async fn askOwnPasskey(borrow this, exchange: borrow mut Exchange) -> Result<void, HandlerError> =>
+        await this.asked(exchange, await this.site.auth().askOwnPasskey(this.token, this.client), false);
+
+    async fn beginPasskey(borrow this, exchange: borrow mut Exchange) -> Result<void, HandlerError> =>
+        await this.asked(
+            exchange,
+            await this.site.auth().beginPasskey(this.token, this.text("token"), this.client),
+            true,
+        );
+
+    /// Answers with a question, in the form that `PublicKeyCredential.parseRequestOptionsFromJSON` reads, or, for a new
+    /// passkey, `parseCreationOptionsFromJSON`.
+    async fn asked(
+        borrow this,
+        exchange: borrow mut Exchange,
+        result: Result<PasskeyResult<PasskeyQuestion>, AuthError>,
+        makes: bool,
+    ) -> Result<void, HandlerError> {
+        match (result) {
+            Ok(PasskeyResult.Done(question)) => {
+                let on = this.site.auth().passkeySite() ?? { return Err(HandlerError.Internal); };
+                var w = JsonWriter.compact();
+                if (makes) {
+                    toMake(mut w, borrow question, on).mapErr(unwritten)?;
+                } else {
+                    toSign(mut w, borrow question, on).mapErr(unwritten)?;
+                }
+                return await Reply.json(exchange, Status.ok(), w.written());
+            }
+            Ok(r) => { return await withoutPasskey(exchange, borrow r); }
+            Err(e) => { return await refuseFailure(exchange, e); }
+        }
+    }
+
+    async fn passkeyLogin(borrow this, exchange: borrow mut Exchange) -> Result<void, HandlerError> {
+        let answer = this.answer()? ?? { return await lacks(exchange, "answer"); };
+        match (await this.site.auth().loginWithPasskey(answer.view(), this.client)) {
+            Ok(LoginResult.Done(login)) => {
+                await this.leave();
+                return await admitted(this.site, exchange, borrow login);
+            }
+            Ok(LoginResult.Refused) => { return await passkeyRefused(exchange, 401); }
+            Ok(r) => { return await stopped(exchange, 401, borrow r); }
+            Err(e) => { return await refuseFailure(exchange, e); }
+        }
+    }
+
+    async fn confirmPasskey(borrow this, exchange: borrow mut Exchange) -> Result<void, HandlerError> {
+        let answer = this.answer()? ?? { return await lacks(exchange, "answer"); };
+        match (await this.site.auth().confirmWithPasskey(this.token, answer.view(), this.client)) {
+            Ok(LoginResult.Done(login)) => { return await admitted(this.site, exchange, borrow login); }
+            Ok(LoginResult.Refused) => { return await passkeyRefused(exchange, 403); }
+            Ok(r) => { return await stopped(exchange, 403, borrow r); }
+            Err(e) => { return await refuseFailure(exchange, e); }
+        }
+    }
+
+    async fn changeWithPasskey(borrow this, exchange: borrow mut Exchange) -> Result<void, HandlerError> {
+        let answer = this.answer()? ?? { return await lacks(exchange, "answer"); };
+        let password = this.text("password") ?? { return await lacks(exchange, "password"); };
+        match (await this.site.auth().changePasswordWithPasskey(this.token, answer.view(), password, this.client)) {
+            Ok(PasswordResult.Done(login)) => { return await admitted(this.site, exchange, borrow login); }
+            Ok(PasswordResult.Refused) => { return await passkeyRefused(exchange, 403); }
+            Ok(r) => { return await unchanged(exchange, borrow r); }
+            Err(e) => { return await refuseFailure(exchange, e); }
+        }
+    }
+
+    async fn passkeys(borrow this, exchange: borrow mut Exchange) -> Result<void, HandlerError> {
+        let only = match (await this.site.auth().secondFactor(this.token)) {
+            Ok(FactorResult.Done(f)) => f.onlyPasskeys.isSome(),
+            Ok(_) => false,
+            Err(e) => { return await refuseFailure(exchange, e); }
+        };
+        match (await this.site.auth().passkeys(this.token)) {
+            Ok(PasskeyResult.Done(all)) => {
+                var w = JsonWriter.compact();
+                listPasskeys(mut w, all.view(), only).mapErr(unwritten)?;
+                return await Reply.json(exchange, Status.ok(), w.written());
+            }
+            Ok(r) => { return await withoutPasskey(exchange, borrow r); }
+            Err(e) => { return await refuseFailure(exchange, e); }
+        }
+    }
+
+    async fn passkeyLink(borrow this, exchange: borrow mut Exchange) -> Result<void, HandlerError> =>
+        await mailed(exchange, await this.site.auth().requestPasskey(this.token, this.client));
+
+    async fn addPasskey(borrow this, exchange: borrow mut Exchange) -> Result<void, HandlerError> {
+        let answer = this.answer()? ?? { return await lacks(exchange, "answer"); };
+        let name = this.text("name") ?? { return await lacks(exchange, "name"); };
+        let link = this.text("token");
+        match (await this.site.auth().addPasskey(this.token, link, name, answer.view(), this.client)) {
+            Ok(PasskeyResult.Done(p)) => {
+                var w = JsonWriter.compact();
+                writePasskey(mut w, borrow p).mapErr(unwritten)?;
+                return await Reply.json(exchange, Status.ok(), w.written());
+            }
+            Ok(r) => { return await withoutPasskey(exchange, borrow r); }
+            Err(e) => { return await refuseFailure(exchange, e); }
+        }
+    }
+
+    async fn renamePasskey(borrow this, id: Id?, exchange: borrow mut Exchange) -> Result<void, HandlerError> {
+        let name = this.text("name") ?? { return await lacks(exchange, "name"); };
+        let which = id ?? { return await noPasskey(exchange); };
+        match (await this.site.auth().renamePasskey(this.token, which, name)) {
+            Ok(PasskeyResult.Done(_)) => { return await Reply.empty(exchange, Status.noContent()); }
+            Ok(r) => { return await withoutPasskey(exchange, borrow r); }
+            Err(e) => { return await refuseFailure(exchange, e); }
+        }
+    }
+
+    async fn removePasskey(borrow this, id: Id?, exchange: borrow mut Exchange) -> Result<void, HandlerError> {
+        let which = id ?? { return await noPasskey(exchange); };
+        match (await this.site.auth().removePasskey(this.token, which, this.client)) {
+            Ok(PasskeyResult.Done(_)) => { return await Reply.empty(exchange, Status.noContent()); }
+            Ok(r) => { return await withoutPasskey(exchange, borrow r); }
+            Err(e) => { return await refuseFailure(exchange, e); }
+        }
+    }
+
+    async fn onlyPasskeys(borrow this, exchange: borrow mut Exchange) -> Result<void, HandlerError> {
+        let answer = this.answer()? ?? { return await lacks(exchange, "answer"); };
+        match (await this.site.auth().requirePasskeys(this.token, answer.view(), this.client)) {
+            Ok(PasskeyResult.Done(done)) => {
+                var w = JsonWriter.compact();
+                listCodes(mut w, done.codes.view()).mapErr(unwritten)?;
+                this.site.admit(exchange, borrow done.login)?;
+                return await Reply.json(exchange, Status.ok(), w.written());
+            }
+            Ok(r) => { return await withoutPasskey(exchange, borrow r); }
+            Err(e) => { return await refuseFailure(exchange, e); }
+        }
+    }
+
+    async fn allowPassword(borrow this, exchange: borrow mut Exchange) -> Result<void, HandlerError> {
+        match (await this.site.auth().allowPassword(this.token, this.client)) {
+            Ok(FactorResult.Done(_)) => { return await Reply.empty(exchange, Status.noContent()); }
+            Ok(FactorResult.Off) => {
+                return await refuse(exchange, 404, "not-found", "a password is enough already");
+            }
+            Ok(r) => { return await withoutFactor(exchange, borrow r); }
+            Err(e) => { return await refuseFailure(exchange, e); }
+        }
+    }
+
+    async fn passkeyScript(borrow this, exchange: borrow mut Exchange) -> Result<void, HandlerError> =>
+        await Reply.bytes(exchange, Status.ok(), "text/javascript; charset=utf-8", PASSKEY_SCRIPT.bytes());
+
     async fn session(borrow this, who: SignedIn?, exchange: borrow mut Exchange) -> Result<void, HandlerError> {
         let me = who ?? { return await refuseStranger(exchange); };
         match (await this.site.auth().store().userById(me.user)) {
@@ -489,6 +753,7 @@ async fn stopped(
     LoginResult.NeedsCode => await needsCode(exchange, status),
     LoginResult.WrongCode => await codeRefused(exchange, status),
     LoginResult.CodesStopped => await codesStopped(exchange, status),
+    LoginResult.NeedsPasskey => await needsPasskey(exchange, status),
     LoginResult.Refused => Err(HandlerError.Internal),
     LoginResult.Done(_) => Err(HandlerError.Internal),
 };
@@ -501,6 +766,9 @@ async fn codeRefused(exchange: borrow mut Exchange, status: u16) -> Result<void,
 
 async fn codesStopped(exchange: borrow mut Exchange, status: u16) -> Result<void, HandlerError> =>
     await refuse(exchange, status, "codes-stopped", "the app's codes are not taken any more; a recovery code is");
+
+async fn needsPasskey(exchange: borrow mut Exchange, status: u16) -> Result<void, HandlerError> =>
+    await refuse(exchange, status, "needs-passkey", "it takes a passkey, or the same again with a recovery code");
 
 /// The answer to what a user wanted with their second factor and did not get.
 async fn withoutFactor<T>(exchange: borrow mut Exchange, why: borrow FactorResult<T>) -> Result<void, HandlerError> =>
@@ -520,7 +788,44 @@ async fn withoutFactor<T>(exchange: borrow mut Exchange, why: borrow FactorResul
     };
 
 async fn notSetUp(exchange: borrow mut Exchange) -> Result<void, HandlerError> =>
-    await refuse(exchange, 501, "not-set-up", "this site has no second factor");
+    await refuse(exchange, 501, "not-set-up", "this site has not set that up");
+
+async fn passkeyRefused(exchange: borrow mut Exchange, status: u16) -> Result<void, HandlerError> =>
+    await refuse(
+        exchange,
+        status,
+        "passkey-refused",
+        "the passkey is not known here, or the answer is wrong, old or used",
+    );
+
+async fn noPasskey(exchange: borrow mut Exchange) -> Result<void, HandlerError> =>
+    await refuse(exchange, 404, "not-found", "there is no such passkey");
+
+/// The answer to what a user wanted with their passkeys and did not get.
+async fn withoutPasskey<T>(exchange: borrow mut Exchange, why: borrow PasskeyResult<T>) -> Result<void, HandlerError> =>
+    match (why) {
+        PasskeyResult.Done(_) => Err(HandlerError.Internal),
+        PasskeyResult.NoSession => await refuseStranger(exchange),
+        PasskeyResult.LoginAgain => await refuse(exchange, 403, "login-again", "confirm the login first"),
+        PasskeyResult.NeedsLink => await refuse(
+            exchange,
+            403,
+            "needs-link",
+            "it takes a link that was mailed to the user, and it is good once",
+        ),
+        PasskeyResult.Refused => await passkeyRefused(exchange, 403),
+        PasskeyResult.Full => await refuse(exchange, 409, "too-many-passkeys", "the user has as many as may be"),
+        PasskeyResult.LastOne => await refuse(
+            exchange,
+            409,
+            "last-passkey",
+            "only a passkey logs the user in, and this is the last",
+        ),
+        PasskeyResult.Missing => await noPasskey(exchange),
+        PasskeyResult.BadName => await refuse(exchange, 400, "bad-name", "this cannot be a name"),
+        PasskeyResult.Wait(ms) => await tooMany(exchange, ms),
+        PasskeyResult.NotSetUp => await notSetUp(exchange),
+    };
 
 async fn noSession(exchange: borrow mut Exchange) -> Result<void, HandlerError> =>
     await refuse(exchange, 404, "not-found", "there is no such session");
@@ -568,6 +873,7 @@ async fn unchanged(exchange: borrow mut Exchange, why: borrow PasswordResult) ->
         PasswordResult.NeedsCode => await needsCode(exchange, 403),
         PasswordResult.WrongCode => await codeRefused(exchange, 403),
         PasswordResult.CodesStopped => await codesStopped(exchange, 403),
+        PasswordResult.NeedsPasskey => await needsPasskey(exchange, 403),
         PasswordResult.LogIn => Err(HandlerError.Internal),
         PasswordResult.Done(_) => Err(HandlerError.Internal),
     };
@@ -614,11 +920,131 @@ fn describe(w: borrow mut JsonWriter, user: borrow User, me: SignedIn) -> Result
 fn on(w: borrow mut JsonWriter, f: SecondFactor) -> Result<void, JsonWriteError> {
     w.beginObject()?;
     w.key("on")?;
-    w.bool(true)?;
-    w.key("since")?;
-    w.i64(f.since)?;
+    w.bool(f.app.isSome())?;
+    if (f.app is Some(since)) {
+        w.key("since")?;
+        w.i64(since)?;
+    }
+    w.key("onlyPasskeys")?;
+    w.bool(f.onlyPasskeys.isSome())?;
     w.key("codesLeft")?;
     w.i64(f.codesLeft as i64)?;
+    return w.endObject();
+}
+
+/// How long a browser may take, in milliseconds: until the question is over.
+fn timeLeft(q: borrow PasskeyQuestion) -> i64 {
+    let left = q.expiresAt - Clock.unixMillis();
+    return if (left > 0) left else 0;
+}
+
+fn listKnown(w: borrow mut JsonWriter, known: Slice<String>) -> Result<void, JsonWriteError> {
+    w.beginArray()?;
+    for (i in 0..known.length) {
+        w.beginObject()?;
+        w.key("type")?;
+        w.string("public-key")?;
+        w.key("id")?;
+        w.string(known[i].view())?;
+        w.endObject()?;
+    }
+    return w.endArray();
+}
+
+/// What a browser is to sign with a passkey (`PublicKeyCredentialRequestOptionsJSON`).
+fn toSign(w: borrow mut JsonWriter, q: borrow PasskeyQuestion, on: borrow PasskeySite) -> Result<void, JsonWriteError> {
+    w.beginObject()?;
+    w.key("challenge")?;
+    w.string(q.challenge.view())?;
+    w.key("timeout")?;
+    w.i64(timeLeft(q))?;
+    w.key("rpId")?;
+    w.string(on.id.view())?;
+    w.key("allowCredentials")?;
+    listKnown(w, q.known.view())?;
+    w.key("userVerification")?;
+    w.string("required")?;
+    return w.endObject();
+}
+
+/// What a browser is to make a passkey of (`PublicKeyCredentialCreationOptionsJSON`): one that says whose it is, on a device
+/// that verifies its user, and that has none of theirs.
+fn toMake(w: borrow mut JsonWriter, q: borrow PasskeyQuestion, on: borrow PasskeySite) -> Result<void, JsonWriteError> {
+    w.beginObject()?;
+    w.key("rp")?;
+    w.beginObject()?;
+    w.key("id")?;
+    w.string(on.id.view())?;
+    w.key("name")?;
+    w.string(on.name.view())?;
+    w.endObject()?;
+    w.key("user")?;
+    w.beginObject()?;
+    w.key("id")?;
+    w.string(q.user.view())?;
+    w.key("name")?;
+    w.string(q.email.view())?;
+    w.key("displayName")?;
+    w.string(q.email.view())?;
+    w.endObject()?;
+    w.key("challenge")?;
+    w.string(q.challenge.view())?;
+    w.key("pubKeyCredParams")?;
+    w.beginArray()?;
+    // ES256, EdDSA and RS256, the best for the most devices first.
+    for (kind in [-7i64, -8, -257]) {
+        w.beginObject()?;
+        w.key("type")?;
+        w.string("public-key")?;
+        w.key("alg")?;
+        w.i64(kind)?;
+        w.endObject()?;
+    }
+    w.endArray()?;
+    w.key("timeout")?;
+    w.i64(timeLeft(q))?;
+    w.key("excludeCredentials")?;
+    listKnown(w, q.known.view())?;
+    w.key("authenticatorSelection")?;
+    w.beginObject()?;
+    w.key("residentKey")?;
+    w.string("required")?;
+    w.key("requireResidentKey")?;
+    w.bool(true)?;
+    w.key("userVerification")?;
+    w.string("required")?;
+    w.endObject()?;
+    w.key("attestation")?;
+    w.string("none")?;
+    return w.endObject();
+}
+
+fn listPasskeys(w: borrow mut JsonWriter, all: Slice<Passkey>, only: bool) -> Result<void, JsonWriteError> {
+    w.beginObject()?;
+    w.key("onlyPasskeys")?;
+    w.bool(only)?;
+    w.key("passkeys")?;
+    w.beginArray()?;
+    for (i in 0..all.length) {
+        writePasskey(w, borrow all[i])?;
+    }
+    w.endArray()?;
+    return w.endObject();
+}
+
+fn writePasskey(w: borrow mut JsonWriter, p: borrow Passkey) -> Result<void, JsonWriteError> {
+    w.beginObject()?;
+    writeId(w, "passkey", p.id)?;
+    w.key("name")?;
+    w.string(p.name.view())?;
+    w.key("createdAt")?;
+    w.i64(p.createdAt)?;
+    if (p.usedAt is Some(at)) {
+        w.key("usedAt")?;
+        w.i64(at)?;
+    }
+    w.key("synced")?;
+    w.bool(p.synced)?;
     return w.endObject();
 }
 

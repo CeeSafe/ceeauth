@@ -1,0 +1,427 @@
+// Passkeys over HTTP, with a reader of the tests' own. An answer is a text of words, in place of what a browser gives.
+import ceeauth;
+import json;
+
+/// Reads `"made NAME CHALLENGE"` and `"got NAME CHALLENGE USER"`, quotes and all.
+struct FakeReader {}
+
+fn wordsOf(answer: Slice<u8>) -> Result<Vector<String>, AllocError> {
+    var out = Vector<String>.create();
+    let text = StringView.fromUtf8(answer) ?? { return Ok(out); };
+    if (text.length < 2 || !text.startsWith("\"") || !text.endsWith("\"")) {
+        return Ok(out);
+    }
+    for (word in text.slice(1, text.length - 1).split(" ")) {
+        out.push(String.from(word)?)?;
+    }
+    return Ok(out);
+}
+
+fn bytesOf(text: StringView) -> Result<Vector<u8>, AllocError> {
+    var out = Vector<u8>.create();
+    out.extend(text.bytes())?;
+    return Ok(out);
+}
+
+impl PasskeyReader for FakeReader {
+    @effects(alloc)
+    fn made(borrow this, site: borrow PasskeySite, answer: Slice<u8>) -> Result<NewPasskey?, AllocError> {
+        let w = wordsOf(answer)?;
+        if (w.length != 3 || w[0] != "made") {
+            return Ok(null);
+        }
+        let bytes = fromBase64url(w[2].view())? ?? { return Ok(null); };
+        return Ok(Some(NewPasskey {
+            credential: bytesOf(w[1].view())?,
+            key: bytesOf(w[1].view())?,
+            challenge: Digest.of(bytes.view()),
+            counter: 0,
+            synced: true,
+            backedUp: true,
+        }));
+    }
+
+    @effects(alloc)
+    fn answered(borrow this, site: borrow PasskeySite, answer: Slice<u8>) -> Result<PasskeyAnswer?, AllocError> {
+        let w = wordsOf(answer)?;
+        if (w.length != 4 || w[0] != "got") {
+            return Ok(null);
+        }
+        let bytes = fromBase64url(w[2].view())? ?? { return Ok(null); };
+        var user: Id? = null;
+        if (fromBase64url(w[3].view())? is Some(handle) && handle.length == 16) {
+            var id = [0u8; 16];
+            for (i in 0..16usize) {
+                id[i] = handle[i];
+            }
+            user = Some(Id { bytes: id });
+        }
+        return Ok(Some(PasskeyAnswer {
+            credential: bytesOf(w[1].view())?,
+            user: user,
+            challenge: Digest.of(bytes.view()),
+            counter: 0,
+            synced: true,
+            backedUp: true,
+            signed: Vector<u8>.create(),
+            signature: Vector<u8>.create(),
+        }));
+    }
+
+    @effects(alloc)
+    fn signed(borrow this, key: Slice<u8>, answer: borrow PasskeyAnswer) -> bool =>
+        key.equals(answer.credential.view());
+}
+
+/// With passkeys for the pages of `origin`, if they can have any.
+fn keyedAuth(auth: Auth, origin: StringView) -> Result<Auth, TestFailure> {
+    let site = PasskeySite.create("Kim & Co", origin, null).mapErr(memory)? ?? { return Ok(auth); };
+    let reader: Box<dyn PasskeyReader + Send + Share> = Box.create(FakeReader {}).mapErr(memory)?;
+    return Ok(auth.withPasskeys(site, reader));
+}
+
+/// A user with one passkey, called "phone".
+struct Holder {
+    token: String;
+    handle: String;
+    passkey: String;
+}
+
+impl World {
+    /// Adds the passkey `name`; its id and the user's handle.
+    async fn adds(borrow this, token: String, name: StringView) -> Result<Holder, TestFailure> {
+        (await this.call("POST /auth/passkeys/link", token.view(), "")?).is(202)?;
+        let link = await this.mail(MailKind.AddPasskey)?;
+        let asked = await this.call("POST /auth/passkeys/options", token.view(), with("token", link.view())?.view())?;
+        asked.is(200)?;
+        let question = asked.json()?;
+        let challenge = textAt(borrow question, "challenge")?;
+        let user = question.get("user") ?? { return Err(TestFailure.create("no user")); };
+        let handle = textAt(user, "id")?;
+        let body = String.format(
+            $"\{\"token\":\"{link}\",\"name\":\"{name}\",\"answer\":\"made {name} {challenge}\"\}",
+        ).mapErr(memory)?;
+        let added = await this.call("POST /auth/passkeys", token.view(), body.view())?;
+        added.is(200)?;
+        let _ = await this.mail(MailKind.PasskeyAdded)?;
+        return Ok(Holder { token: token, handle: handle, passkey: added.text("passkey")? });
+    }
+
+    async fn holder(borrow this, email: StringView) -> Result<Holder, TestFailure> {
+        let token = await this.join(email)?;
+        return await this.adds(token, "phone");
+    }
+
+    /// A body with what "phone" answers to a new question of `route`, and with `more`.
+    async fn says(
+        borrow this,
+        route: StringView,
+        token: StringView,
+        user: StringView,
+        more: StringView,
+    ) -> Result<String, TestFailure> {
+        let asked = await this.call(route, token, "")?;
+        asked.is(200)?;
+        let challenge = asked.text("challenge")?;
+        return String.format($"\{\"answer\":\"got phone {challenge} {user}\"{more}\}").mapErr(memory);
+    }
+}
+
+fn textAt(value: borrow JsonValue, name: StringView) -> Result<String, TestFailure> {
+    let v = value.get(name) ?? { return Err(TestFailure.create(name)); };
+    return String.from(v.asStr() ?? { return Err(TestFailure.create(name)); }).mapErr(memory);
+}
+
+const LOGIN: StringView = "POST /auth/login/passkey/options";
+const AGAIN: StringView = "POST /auth/confirm-login/passkey/options";
+
+@test
+async fn addingAPasskeyAndLoggingIn() -> Result<void, TestFailure> {
+    let w = world()?;
+    let token = await w.join("kim@example.org")?;
+    let t = token.view();
+    let none = await w.call("GET /auth/passkeys", t, "")?;
+    none.is(200)?;
+    none.has("cache-control: no-store\r\n")?;
+    none.has("\r\n\r\n{\"onlyPasskeys\":false,\"passkeys\":[]}")?;
+    (await w.call(AGAIN, t, "")?).refused(404, "not-found")?;
+    (await w.call("POST /auth/passkeys/options", t, "{}")?).refused(403, "needs-link")?;
+    (await w.call("POST /auth/passkeys/options", t, "{\"token\":\"x\"}")?).refused(403, "needs-link")?;
+    let early = "{\"token\":\"x\",\"name\":\"phone\",\"answer\":\"made phone AAAA\"}";
+    (await w.call("POST /auth/passkeys", t, early)?).refused(403, "needs-link")?;
+    (await w.call("POST /auth/passkeys", t, "{\"name\":\"phone\"}")?).refused(400, "bad-request")?;
+    (await w.call("POST /auth/passkeys", t, "{\"answer\":\"made phone AAAA\"}")?).refused(400, "bad-request")?;
+
+    (await w.call("POST /auth/passkeys/link", t, "")?).is(202)?;
+    let link = await w.mail(MailKind.AddPasskey)?;
+    let asked = await w.call("POST /auth/passkeys/options", t, with("token", link.view())?.view())?;
+    asked.is(200)?;
+    asked.has("cache-control: no-store\r\n")?;
+    let challenge = asked.text("challenge")?;
+    Check.equalU64(43, challenge.length as u64)?;
+    let options = asked.json()?;
+    let user = options.get("user") ?? { return Check.fail("no user"); };
+    let handle = textAt(user, "id")?;
+    Check.equalU64(22, handle.length as u64)?;
+    // The whole of what `navigator.credentials.create` is told.
+    asked.has("{\"rp\":{\"id\":\"app.example.org\",\"name\":\"Kim & Co\"},\"user\":{\"id\":\"")?;
+    asked.has("\",\"name\":\"kim@example.org\",\"displayName\":\"kim@example.org\"},\"challenge\":\"")?;
+    asked.has("\"pubKeyCredParams\":[{\"type\":\"public-key\",\"alg\":-7},{\"type\":\"public-key\",\"alg\":-8},{\"type\":\"public-key\",\"alg\":-257}],\"timeout\":")?;
+    asked.has(",\"excludeCredentials\":[],\"authenticatorSelection\":{\"residentKey\":\"required\",\"requireResidentKey\":true,\"userVerification\":\"required\"},\"attestation\":\"none\"}")?;
+    let time = options.get("timeout") ?? { return Check.fail("no timeout"); };
+    let left = time.asI64() ?? { return Check.fail("no number"); };
+    Check.isTrue(left > 590000 && left <= 600000, "ten minutes")?;
+
+    let wrong = String.format(
+        $"\{\"token\":\"{link}\",\"name\":\"phone\",\"answer\":\"made phone AAAA\"\}",
+    ).mapErr(memory)?;
+    (await w.call("POST /auth/passkeys", t, wrong.view())?).refused(403, "passkey-refused")?;
+    let blank = String.format(
+        $"\{\"token\":\"{link}\",\"name\":\" \",\"answer\":\"made phone {challenge}\"\}",
+    ).mapErr(memory)?;
+    (await w.call("POST /auth/passkeys", t, blank.view())?).refused(400, "bad-name")?;
+    let right = String.format(
+        $"\{\"token\":\"{link}\",\"name\":\"My \\\"phone\\\"\",\"answer\":\"made phone {challenge}\"\}",
+    ).mapErr(memory)?;
+    let added = await w.call("POST /auth/passkeys", t, right.view())?;
+    added.is(200)?;
+    added.has("\"name\":\"My \\\"phone\\\"\",\"createdAt\":")?;
+    added.has(",\"synced\":true}")?;
+    added.lacks("usedAt")?;
+    let id = added.text("passkey")?;
+    let _ = await w.mail(MailKind.PasskeyAdded)?;
+
+    // Logging in names nobody before, and takes the cookie of whoever was there away.
+    let login = await w.call(LOGIN, "", "")?;
+    login.is(200)?;
+    login.has("cache-control: no-store\r\n")?;
+    login.has(",\"rpId\":\"app.example.org\",\"allowCredentials\":[],\"userVerification\":\"required\"}")?;
+    let question = login.text("challenge")?;
+    (await w.call("POST /auth/login/passkey", "", "{}")?).refused(400, "bad-request")?;
+    let bad = String.format($"\{\"answer\":\"got laptop {question} {handle}\"\}").mapErr(memory)?;
+    let refused = await w.call("POST /auth/login/passkey", "", bad.view())?;
+    refused.refused(401, "passkey-refused")?;
+    refused.lacks("set-cookie")?;
+    let good = String.format($"\{\"answer\":\"got phone {question} {handle}\"\}").mapErr(memory)?;
+    let entered = (await w.call("POST /auth/login/passkey", t, good.view())?).cookie()?;
+    (await w.call("GET /auth/session", entered.view(), "")?).is(200)?;
+    (await w.call("GET /auth/session", t, "")?).refused(401, "log-in")?;
+    (await w.call("POST /auth/login/passkey", "", good.view())?).refused(401, "passkey-refused")?;
+
+    // The list, another name, and none.
+    let list = await w.call("GET /auth/passkeys", entered.view(), "")?;
+    list.has("\"usedAt\":")?;
+    list.has(id.view())?;
+    let path = String.format($"POST /auth/passkeys/{id}").mapErr(memory)?;
+    (await w.call(path.view(), entered.view(), "{}")?).refused(400, "bad-request")?;
+    (await w.call(path.view(), entered.view(), "{\"name\":\"\"}")?).refused(400, "bad-name")?;
+    (await w.call(path.view(), entered.view(), "{\"name\":\"Old phone\"}")?).is(204)?;
+    (await w.call("GET /auth/passkeys", entered.view(), "")?).has("\"name\":\"Old phone\"")?;
+    for (what in ["POST /auth/passkeys/x", "POST /auth/passkeys/0000000000000000000000000000004d"]) {
+        (await w.call(what, entered.view(), "{\"name\":\"a\"}")?).refused(404, "not-found")?;
+    }
+    for (what in ["DELETE /auth/passkeys/x", "DELETE /auth/passkeys/0000000000000000000000000000004d"]) {
+        (await w.call(what, entered.view(), "")?).refused(404, "not-found")?;
+    }
+    let gone = String.format($"DELETE /auth/passkeys/{id}").mapErr(memory)?;
+    (await w.call(gone.view(), entered.view(), "")?).is(204)?;
+    let _ = await w.mail(MailKind.PasskeyRemoved)?;
+    return (await w.call("GET /auth/passkeys", entered.view(), "")?).has("\"passkeys\":[]}");
+}
+
+@test
+async fn aPasskeyInPlaceOfAPassword() -> Result<void, TestFailure> {
+    let w = world()?;
+    let h = await w.holder("kim@example.org")?;
+    let _ = w.ahead.get().fetchAdd(truncate<u64>(AuthSettings.defaults().recentMs));
+    (await w.call("POST /auth/passkeys/link", h.token.view(), "")?).refused(403, "login-again")?;
+
+    let own = await w.call(AGAIN, h.token.view(), "")?;
+    own.has("\"allowCredentials\":[{\"type\":\"public-key\",\"id\":\"cGhvbmU\"}]")?;
+    (await w.call("POST /auth/confirm-login/passkey", h.token.view(), "{}")?).refused(400, "bad-request")?;
+    let junk = "{\"answer\":{\"id\":[1,\"\\\"\"]}}";
+    (await w.call("POST /auth/confirm-login/passkey", h.token.view(), junk)?).refused(403, "passkey-refused")?;
+    let again = await w.says(AGAIN, h.token.view(), "-", "")?;
+    let next = (await w.call("POST /auth/confirm-login/passkey", h.token.view(), again.view())?).token()?;
+    (await w.call("GET /recent/x", next.view(), "")?).is(200)?;
+    (await w.call("GET /auth/session", h.token.view(), "")?).refused(401, "log-in")?;
+
+    let change = "POST /auth/change-password/passkey";
+    (await w.call(change, next.view(), "{\"password\":\"another long password\"}")?).refused(400, "bad-request")?;
+    (await w.call(change, next.view(), "{\"answer\":\"x\"}")?).refused(400, "bad-request")?;
+    let none = "{\"answer\":\"x\",\"password\":\"another long password\"}";
+    (await w.call(change, next.view(), none)?).refused(403, "passkey-refused")?;
+    let short = await w.says(AGAIN, next.view(), "-", ",\"password\":\"short\"")?;
+    (await w.call(change, next.view(), short.view())?).refused(400, "too-short")?;
+    let long = await w.says(AGAIN, next.view(), "-", ",\"password\":\"another long password\"")?;
+    let after = (await w.call(change, next.view(), long.view())?).token()?;
+    let _ = await w.mail(MailKind.PasswordChanged)?;
+    (await w.call("GET /auth/session", after.view(), "")?).is(200)?;
+    return (await w.login("kim@example.org", OTHER)?).is(200);
+}
+
+@test
+async fn theSwitch() -> Result<void, TestFailure> {
+    let w = world()?;
+    let h = await w.holder("kim@example.org")?;
+    let t = h.token.view();
+    (await w.call("DELETE /auth/passkeys/only", t, "")?).refused(404, "not-found")?;
+    (await w.call("PUT /auth/passkeys/only", t, "{}")?).refused(400, "bad-request")?;
+    (await w.call("PUT /auth/passkeys/only", t, "{\"answer\":\"x\"}")?).refused(403, "passkey-refused")?;
+    let yes = await w.says(AGAIN, t, "-", "")?;
+    let on = await w.call("PUT /auth/passkeys/only", t, yes.view())?;
+    on.is(200)?;
+    let spare = on.code()?;
+    let next = on.cookie()?;
+    let _ = await w.mail(MailKind.OnlyPasskeysOn)?;
+    (await w.call("GET /auth/passkeys", next.view(), "")?).has("{\"onlyPasskeys\":true,\"passkeys\":[{")?;
+    (await w.login("kim@example.org", LONG)?).refused(401, "needs-passkey")?;
+    let last = String.format($"DELETE /auth/passkeys/{h.passkey}").mapErr(memory)?;
+    (await w.call(last.view(), next.view(), "")?).refused(409, "last-passkey")?;
+
+    let by = await w.says(LOGIN, "", h.handle.view(), "")?;
+    let entered = (await w.call("POST /auth/login/passkey", "", by.view())?).token()?;
+    (await w.call("DELETE /auth/passkeys/only", entered.view(), "")?).is(204)?;
+    let _ = await w.mail(MailKind.OnlyPasskeysOff)?;
+    Check.isTrue(spare.length == 19, "a recovery code")?;
+    return (await w.login("kim@example.org", LONG)?).is(200);
+}
+
+@test
+async fn aUserHasTwentyPasskeys() -> Result<void, TestFailure> {
+    let w = world()?;
+    let h = await w.holder("kim@example.org")?;
+    // The switch, with which adding one takes no link, so no mail either but the one that tells of it.
+    let yes = await w.says(AGAIN, h.token.view(), "-", "")?;
+    let next = (await w.call("PUT /auth/passkeys/only", h.token.view(), yes.view())?).cookie()?;
+    for (i in 1..21u32) {
+        let asked = await w.call("POST /auth/passkeys/options", next.view(), "{}")?;
+        if (i == 20) {
+            asked.refused(409, "too-many-passkeys")?;
+            break;
+        }
+        asked.is(200)?;
+        asked.has("\"excludeCredentials\":[{\"type\":\"public-key\",\"id\":\"cGhvbmU\"}")?;
+        let challenge = asked.text("challenge")?;
+        let body = String.format($"\{\"name\":\"Key {i}\",\"answer\":\"made key{i} {challenge}\"\}").mapErr(memory)?;
+        (await w.call("POST /auth/passkeys", next.view(), body.view())?).is(200)?;
+    }
+    return Ok();
+}
+
+/// Each route without a session, with one that is not recent, on a site without passkeys, and with a store that fails.
+@test
+async fn whatThePasskeyRoutesTake() -> Result<void, TestFailure> {
+    let w = world()?;
+    let h = await w.holder("kim@example.org")?;
+    let _ = w.ahead.get().fetchAdd(truncate<u64>(AuthSettings.defaults().recentMs));
+    let body = "{\"token\":\"x\",\"answer\":\"x\",\"name\":\"a\",\"password\":\"another long password\"}";
+    let recent = [
+        "POST /auth/passkeys/link",
+        "POST /auth/passkeys/options",
+        "POST /auth/passkeys",
+        "DELETE /auth/passkeys/0000000000000000000000000000004d",
+        "DELETE /auth/passkeys/only",
+    ];
+    for (i in 0..recent.length) {
+        let sent = if (i == 1 || i == 2) body else "";
+        (await w.call(recent[i], "", sent)?).refused(401, "log-in")?;
+        (await w.call(recent[i], h.token.view(), sent)?).refused(403, "login-again")?;
+    }
+    let any = [
+        "POST /auth/confirm-login/passkey",
+        "POST /auth/change-password/passkey",
+        "POST /auth/passkeys/0000000000000000000000000000004d",
+        "PUT /auth/passkeys/only",
+    ];
+    for (what in any) {
+        (await w.call(what, "", body)?).refused(401, "log-in")?;
+    }
+    (await w.call("GET /auth/passkeys", "", "")?).refused(401, "log-in")?;
+    (await w.call(AGAIN, "", "")?).refused(401, "log-in")?;
+
+    // A page of another site.
+    for (what in ["POST /auth/login/passkey", "PUT /auth/passkeys/only", "POST /auth/passkeys"]) {
+        let from = "sec-fetch-site: cross-site\r\ncontent-type: application/json\r\n";
+        (await w.raw(what, from, body)?).is(403)?;
+    }
+
+    let store: Box<dyn AuthStore + Send + Share> = Box.create(MemoryStore.create().mapErr(memory)?).mapErr(memory)?;
+    let bare = worldWith(SITE, store, "192.0.2.1:4000", false, false)?;
+    let b = await bare.join("b@example.org")?;
+    (await bare.call(LOGIN, "", "")?).refused(501, "not-set-up")?;
+    (await bare.call("POST /auth/passkeys/link", b.view(), "")?).refused(501, "not-set-up")?;
+    (await bare.call("POST /auth/passkeys/options", b.view(), "{}")?).refused(501, "not-set-up")?;
+    (await bare.call("POST /auth/passkeys", b.view(), body)?).refused(501, "not-set-up")?;
+
+    let some = "0000000000000000000000000000000000000000000000000000000000000000";
+    let half: Box<dyn AuthStore + Send + Share> = Box.create(Failing { down: false }).mapErr(memory)?;
+    let v = worldOn(SITE, half)?;
+    for (what in ["POST /auth/login/passkey", "POST /auth/confirm-login/passkey", "PUT /auth/passkeys/only", "POST /auth/passkeys/0000000000000000000000000000004d", "POST /auth/change-password/passkey", "POST /auth/passkeys/options"]) {
+        (await v.call(what, some, body)?).refused(503, "unavailable")?;
+    }
+    for (what in ["GET /auth/passkeys", LOGIN, AGAIN, "POST /auth/passkeys/link", "DELETE /auth/passkeys/only", "DELETE /auth/passkeys/0000000000000000000000000000004d"]) {
+        (await v.call(what, some, "")?).refused(503, "unavailable")?;
+    }
+    return Ok();
+}
+
+/// Many questions are too many, and long answers are read where a passkey answers.
+@test
+async fn whatIsTooMuch() -> Result<void, TestFailure> {
+    let w = world()?;
+    let h = await w.holder("kim@example.org")?;
+    var long = String.from("{\"password\":\"another long password\",\"name\":\"a\",\"answer\":\"").mapErr(memory)?;
+    while (long.length < 12000) {
+        long.append("0123456789").mapErr(memory)?;
+    }
+    long.append("\"}").mapErr(memory)?;
+    (await w.call("POST /auth/login/passkey", "", long.view())?).refused(401, "passkey-refused")?;
+    for (what in ["POST /auth/confirm-login/passkey", "POST /auth/change-password/passkey", "PUT /auth/passkeys/only", "POST /auth/passkeys"]) {
+        (await w.call(what, h.token.view(), long.view())?).refused(403, "passkey-refused")?;
+    }
+    (await w.call("POST /auth/login", "", long.view())?).refused(413, "bad-request")?;
+    while (long.length < 17000) {
+        long.append("          ").mapErr(memory)?;
+    }
+    (await w.call("POST /auth/login/passkey", "", long.view())?).refused(413, "bad-request")?;
+
+    var n = 0u32;
+    while (n < 1000) {
+        let a = await w.call(LOGIN, "", "")?;
+        if (a.status == 429) {
+            a.refused(429, "too-many")?;
+            a.has("\r\nretry-after: ")?;
+            return Check.isTrue(n >= 10, "not at once");
+        }
+        n += 1;
+    }
+    return Check.fail("there is no end to it");
+}
+
+@test
+async fn theBrowsersPart() -> Result<void, TestFailure> {
+    let w = world()?;
+    let s = await w.call("GET /auth/passkeys.js", "", "")?;
+    s.is(200)?;
+    s.has("content-type: text/javascript; charset=utf-8\r\n")?;
+    for (name in ["supported", "logIn", "confirmLogin", "changePassword", "requirePasskeys"]) {
+        s.has(String.format($"\nexport const {name} = ").mapErr(memory)?.view())?;
+    }
+    s.has("\nexport async function add(name, token) {")?;
+    s.has("\nexport async function offer() {")?;
+    return s.has("\nexport async function onThisDevice() {");
+}
+
+@test
+fn passkeysAreForTheSameSite() -> Result<void, TestFailure> {
+    let store: Box<dyn AuthStore + Send + Share> = Box.create(MemoryStore.create().mapErr(memory)?).mapErr(memory)?;
+    let hasher: Box<dyn PasswordHasher + Send + Share> = Box.create(FakeHasher {}).mapErr(memory)?;
+    let none = Arc<AsyncMutex<Vector<Mail>>>.create(
+        AsyncMutex<Vector<Mail>>.create(Vector<Mail>.create()).mapErr(memory)?,
+    ).mapErr(memory)?;
+    let mailer: Box<dyn Mailer + Send + Share> = Box.create(Mailbox { mails: none }).mapErr(memory)?;
+    let auth = Auth.create(store, hasher, mailer, AuthSettings.defaults()).mapErr(memory)?;
+    let made = AuthSite.create(keyedAuth(auth, SITE)?, "https://www.example.org");
+    return Check.isTrue(made is Err(SiteError.OtherPasskeys), "they would all be refused");
+}

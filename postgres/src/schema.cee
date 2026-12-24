@@ -66,7 +66,7 @@ fn trusted(config: borrow PgConfig, trust: Trust) -> Result<void, OpenError> {
 /// The steps, each of which takes the tables from the version of its place to the next. One that has been released is
 /// never changed: databases have been through it. Text is compared by its bytes (`"C"`), whatever the database's own
 /// collation is: that one may take two addresses for one, and changes when the operating system is updated.
-const STEPS: [StringView; 2] = [
+const STEPS: [StringView; 3] = [
     """
     CREATE TABLE ceeauth_users (
         id uuid PRIMARY KEY,
@@ -155,6 +155,33 @@ const STEPS: [StringView; 2] = [
         code bytea NOT NULL CHECK (octet_length(code) = 32),
         PRIMARY KEY (user_id, code)
     );
+    """,
+    """
+    CREATE TABLE ceeauth_passkeys (
+        id uuid PRIMARY KEY,
+        user_id uuid NOT NULL REFERENCES ceeauth_users (id),
+        name text NOT NULL,
+        credential bytea NOT NULL UNIQUE CHECK (octet_length(credential) BETWEEN 1 AND 1023),
+        key bytea NOT NULL CHECK (octet_length(key) > 0),
+        counter bigint NOT NULL CHECK (counter BETWEEN 0 AND 4294967295),
+        synced boolean NOT NULL,
+        backed_up boolean NOT NULL,
+        created_at bigint NOT NULL,
+        used_at bigint
+    );
+    CREATE INDEX ceeauth_passkeys_user ON ceeauth_passkeys (user_id);
+    CREATE TABLE ceeauth_only_passkeys (
+        user_id uuid PRIMARY KEY REFERENCES ceeauth_users (id),
+        since bigint NOT NULL
+    );
+    CREATE TABLE ceeauth_challenges (
+        digest bytea PRIMARY KEY CHECK (octet_length(digest) = 32),
+        asked bigint NOT NULL,
+        user_id uuid REFERENCES ceeauth_users (id),
+        expires_at bigint NOT NULL
+    );
+    CREATE INDEX ceeauth_challenges_user ON ceeauth_challenges (user_id);
+    CREATE INDEX ceeauth_challenges_expires ON ceeauth_challenges (expires_at);
     """,
 ];
 

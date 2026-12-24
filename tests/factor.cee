@@ -295,7 +295,7 @@ async fn aMailboxIsNotEnough() -> Result<void, TestFailure> {
     let c = await turnOn(borrow w, ann.view(), "ann@x.org")?;
     let _ = ok(await w.auth.requestPasswordReset("ann@x.org", borrow w.client))?;
     let link = await w.mail(MailKind.ResetPassword, "ann@x.org")?;
-    let reset = ok(await w.auth.choosePassword(link.view(), OTHER, borrow w.client))?;
+    let reset = ok(await w.auth.choosePassword(link.view(), OTHER, false, borrow w.client))?;
     Check.isTrue(reset is PasswordResult.LogIn, "the password is new, and nobody is logged in")?;
     let _ = await w.mail(MailKind.PasswordChanged, "ann@x.org")?;
     Check.isFalse(await w.live(borrow c.token)?, "every session has ended")?;

@@ -53,6 +53,26 @@ fn visit(owner: Id, id: u64, token: Digest, device: String) -> Session => Sessio
     expiresAt: 1000000,
 };
 
+fn passkeyOf(owner: Id, n: u64) -> Passkey {
+    let name = digest(12, n);
+    var credential = Vector<u8>.create();
+    credential.extend(name.bytes[..])!;
+    var key = Vector<u8>.create();
+    key.extend(name.bytes[..])!;
+    return Passkey {
+        id: Id.fromU64(n),
+        user: owner,
+        name: text("Key"),
+        credential: credential,
+        key: key,
+        counter: 0,
+        synced: false,
+        backedUp: false,
+        createdAt: 1,
+        usedAt: null,
+    };
+}
+
 /// The configuration that `place` is, if it is not a file.
 fn server(place: StringView) -> PgConfig? =>
     if (place.startsWith("postgres://")) Some(PgConfig.parse(place)!) else null;
@@ -82,7 +102,7 @@ async fn opened(place: StringView) -> Box<dyn AuthStore + Send + Share> {
     Process.exit(2);
 }
 
-/// A user with a second factor and one recovery code, who is number `n`.
+/// A user with a second factor, one recovery code, and a passkey that is asked to log in, who is number `n`.
 async fn careful(store: borrow Box<dyn AuthStore + Send + Share>, n: u64) -> Result<void, StoreError> {
     let who = Id.fromU64(n);
     let _ = await store.createUser(person(n, String.format($"careful{n}@x")!))?;
@@ -101,10 +121,30 @@ async fn careful(store: borrow Box<dyn AuthStore + Send + Share>, n: u64) -> Res
     if (!await store.turnOnSecondFactor(who, secret, 100, codes[..], keep)?) {
         Process.exit(3);
     }
+    await store.putChallenge(Challenge { digest: digest(13, n), asked: Asked.Add(who), expiresAt: 1000 })?;
+    if (await store.addPasskey(passkeyOf(who, n), digest(13, n), null, digest(6, n), 20, 1)? != PasskeyAdded.Done) {
+        Process.exit(4);
+    }
+    return await store.putChallenge(Challenge { digest: digest(14, n), asked: Asked.LogIn, expiresAt: 1000 });
+}
+
+/// A user with a link to add a passkey, who is number `n`.
+async fn inviting(store: borrow Box<dyn AuthStore + Send + Share>, n: u64) -> Result<void, StoreError> {
+    let who = Id.fromU64(n);
+    let _ = await store.createUser(person(n, String.format($"inviting{n}@x")!))?;
+    let _ = await store.createSession(visit(who, n, digest(15, n), text("")), 0, Proof.Password)?;
+    let _ = await store.putToken(OneTimeToken {
+        token: digest(16, n),
+        user: who,
+        purpose: Purpose.AddPasskey,
+        email: String.format($"inviting{n}@x")!,
+        expiresAt: 1000,
+    }, null, 0)?;
     return Ok();
 }
 
-/// What the races are about: for each round a session, a token to reset a password, and a second factor.
+/// What the races are about: for each round a session, a token to reset a password, a second factor, a question for a
+/// passkey, and a link to add one.
 async fn prepare(place: StringView, rounds: u64) -> Result<void, StoreError> {
     let store = await opened(place);
     for (r in 0..rounds) {
@@ -119,6 +159,7 @@ async fn prepare(place: StringView, rounds: u64) -> Result<void, StoreError> {
             expiresAt: 1000,
         }, null, 0)?;
         await careful(borrow store, 1500000 + r)?;
+        await inviting(borrow store, 1700000 + r)?;
     }
     return await careful(borrow store, 1499999);
 }
@@ -138,7 +179,7 @@ async fn race(place: StringView, rounds: u64, me: u64) -> Result<void, StoreErro
             Renewal { token: digest(1, r), next: digest(3, mine), now: 2 },
             Proof.Password,
         )? == Opened.Done;
-        let reset = (await store.resetPassword(digest(2, r), "h", 2)?).isSome();
+        let reset = (await store.resetPassword(digest(2, r), "h", false, 2)?).isSome();
         // A burst of 10 that never comes back.
         let tried = await store.takeTry(digest(4, 0), Pace { burst: 10, intervalMs: 100000000 }, 2)? == 0;
         let who = Id.fromU64(1500000 + r);
@@ -147,8 +188,31 @@ async fn race(place: StringView, rounds: u64, me: u64) -> Result<void, StoreErro
         let second = visit(who, 40000000 + mine, digest(11, mine), text(""));
         let recovered = await store.createSession(second, 0, Proof.Recovery(digest(8, 1500000 + r)))? == Opened.Done;
         let guessed = await store.takeCodeTry(Id.fromU64(1499999), 10)? is CodeTry.Taken(_);
+        // All of them have the one answer to the one question.
+        let third = visit(who, 60000000 + mine, digest(17, mine), text(""));
+        let shown = PasskeyProof {
+            passkey: Id.fromU64(1500000 + r),
+            challenge: digest(14, 1500000 + r),
+            counter: 0,
+            backedUp: false,
+            now: 2,
+        };
+        let keyed = await store.createSession(third, 0, Proof.Passkey(shown))? == Opened.Done;
+        // Each has a passkey and a question of its own, and all the same link.
+        let host = Id.fromU64(1700000 + r);
+        let asked = digest(18, mine);
+        await store.putChallenge(Challenge { digest: asked, asked: Asked.Add(host), expiresAt: 1000 })?;
+        let link = Some(digest(16, 1700000 + r));
+        let more = await store.addPasskey(
+            passkeyOf(host, 80000000 + mine),
+            asked,
+            link,
+            digest(15, 1700000 + r),
+            20,
+            2,
+        )? == PasskeyAdded.Done;
         await AsyncConsole.writeLine(
-            String.format($"{created} {renewed} {reset} {tried} {coded} {recovered} {guessed}")!.view(),
+            String.format($"{created} {renewed} {reset} {tried} {coded} {recovered} {guessed} {keyed} {more}")!.view(),
         )!;
     }
     return Ok();

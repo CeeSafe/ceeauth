@@ -1,0 +1,156 @@
+// The browser's part of passkeys.
+
+/// A module for the pages of the site. It asks the routes beside it, wherever they are mounted.
+const PASSKEY_SCRIPT: StringView = """
+    // The browser's part of passkeys:
+    //
+    //   import * as passkeys from "/auth/passkeys.js";
+    //   const r = await passkeys.logIn();
+    //   if (r.ok) location.assign("/account"); else show(r.code);
+    //
+    // Each function answers { ok: true, value } with what the server said, or { ok: false, code }: a code of the server's,
+    // with `wait` in seconds after "too-many", or one of these:
+    //
+    //   unsupported     this browser has no passkeys
+    //   cancelled       the user did not go on, or took too long, or there is no passkey for this site here
+    //   already-there   this device has a passkey of the user already
+    //   wrong-site      the page is not on the site that the passkeys are for
+    //   unreachable     the server did not answer
+    const here = new URL(".", import.meta.url);
+
+    /** Whether this browser has passkeys. */
+    export const supported = typeof PublicKeyCredential === "function" && !!navigator.credentials;
+
+    /** Whether this device is one itself, with a fingerprint, a face or a PIN. Another one may be one without this. */
+    export async function onThisDevice() {
+      try {
+        return supported && await PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAvailable();
+      } catch {
+        return false;
+      }
+    }
+
+    /** Logs in: the browser shows the passkeys that it has for this site. */
+    export const logIn = () => sign("login/passkey/options", "POST", "login/passkey");
+
+    /**
+     * Offers the passkeys in the page's field with autocomplete="username webauthn", next to the addresses that the browser
+     * knows. It ends when the user has chosen one, or with "cancelled" when another function here is called.
+     */
+    export async function offer() {
+      if (!supported || !await PublicKeyCredential.isConditionalMediationAvailable?.()) return failed("unsupported");
+      for (;;) {
+        const r = await sign("login/passkey/options", "POST", "login/passkey", {}, true);
+        if (r.code !== "expired") return r;
+      }
+    }
+
+    /** Proves again who the user is, after the code "login-again". */
+    export const confirmLogin = () => sign("confirm-login/passkey/options", "POST", "confirm-login/passkey");
+
+    /** Changes the password, with a passkey in place of the present one. */
+    export const changePassword = (password) =>
+      sign("confirm-login/passkey/options", "POST", "change-password/passkey", { password });
+
+    /** From now on a password is not enough. `value.codes` are the recovery codes, which are shown this once. */
+    export const requirePasskeys = () => sign("confirm-login/passkey/options", "PUT", "passkeys/only");
+
+    /** Makes a passkey called `name`, and adds it. `token` is the one from the mail, or nothing for a user who needs none. */
+    export async function add(name, token) {
+      if (!supported) return failed("unsupported");
+      offered?.abort();
+      const asked = await call("POST", "passkeys/options", { token });
+      if (!asked.ok) return asked;
+      const publicKey = { ...asked.value, challenge: decoded(asked.value.challenge) };
+      publicKey.user = { ...publicKey.user, id: decoded(publicKey.user.id) };
+      publicKey.excludeCredentials = publicKey.excludeCredentials.map(named);
+      let made;
+      try {
+        made = await navigator.credentials.create({ publicKey });
+      } catch (e) {
+        return failed(reason(e));
+      }
+      const answer = described(made, { attestationObject: coded(made.response.attestationObject) });
+      return call("POST", "passkeys", { answer, name, token });
+    }
+
+    // What ends the offer: a browser has one request at a time.
+    let offered = null;
+
+    async function sign(question, method, path, more = {}, inField = false) {
+      if (!supported) return failed("unsupported");
+      offered?.abort();
+      const stop = new AbortController();
+      offered = inField ? stop : null;
+      const asked = await call("POST", question);
+      if (!asked.ok) return asked;
+      const publicKey = { ...asked.value, challenge: decoded(asked.value.challenge) };
+      publicKey.allowCredentials = publicKey.allowCredentials.map(named);
+      const how = { publicKey, signal: stop.signal };
+      let timer;
+      if (inField) {
+        how.mediation = "conditional";
+        // The page may be open for hours, and a question is good for minutes.
+        const wait = Math.max(60000, asked.value.timeout - 30000);
+        timer = setTimeout(() => stop.abort(new DOMException("a new question", "TimeoutError")), wait);
+      }
+      let given;
+      try {
+        given = await navigator.credentials.get(how);
+      } catch (e) {
+        return failed(reason(e));
+      } finally {
+        clearTimeout(timer);
+      }
+      const { authenticatorData, signature, userHandle } = given.response;
+      const answer = described(given, {
+        authenticatorData: coded(authenticatorData),
+        signature: coded(signature),
+        userHandle: userHandle?.byteLength ? coded(userHandle) : null,
+      });
+      return call(method, path, { ...more, answer });
+    }
+
+    async function call(method, path, body) {
+      const options = { method, headers: {} };
+      if (body) {
+        options.headers["content-type"] = "application/json";
+        options.body = JSON.stringify(body);
+      }
+      let answer, value = null;
+      try {
+        answer = await fetch(new URL(path, here), options);
+        const text = await answer.text();
+        value = text ? JSON.parse(text) : null;
+      } catch {
+        return failed("unreachable");
+      }
+      if (answer.ok) return { ok: true, value };
+      return { ...failed(value?.code ?? "failed"), wait: Number(answer.headers.get("retry-after")) };
+    }
+
+    const failed = (code) => ({ ok: false, code });
+
+    const reason = (e) => ({
+      InvalidStateError: "already-there",
+      NotSupportedError: "unsupported",
+      SecurityError: "wrong-site",
+      TimeoutError: "expired",
+    })[e?.name] ?? "cancelled";
+
+    // `toJSON` does the same, where there is one: some browsers and password managers have none.
+    const described = (credential, response) => ({
+      id: coded(credential.rawId),
+      rawId: coded(credential.rawId),
+      type: credential.type,
+      response: { clientDataJSON: coded(credential.response.clientDataJSON), ...response },
+    });
+
+    const named = (c) => ({ ...c, id: decoded(c.id) });
+
+    const coded = (buffer) => btoa(Array.from(new Uint8Array(buffer), (b) => String.fromCharCode(b)).join(""))
+      .replaceAll("+", "-").replaceAll("/", "_").replaceAll("=", "");
+
+    const decoded = (text) =>
+      Uint8Array.from(atob(text.replaceAll("-", "+").replaceAll("_", "/")), (c) => c.charCodeAt(0));
+    """;

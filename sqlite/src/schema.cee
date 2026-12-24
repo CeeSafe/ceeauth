@@ -25,7 +25,7 @@ fn unopened(e: SqliteError) -> OpenError => match (e.messageText()) {
 /// The steps, each of which takes the tables from the version of its place to the next. One that has been released is
 /// never changed: databases have been through it. The `typeof` checks say what STRICT does: the original SQLite keeps to
 /// STRICT, and the engine this is built on reads the word and does not.
-const STEPS: [StringView; 2] = [
+const STEPS: [StringView; 3] = [
     """
     CREATE TABLE ceeauth_users (
         id BLOB NOT NULL PRIMARY KEY CHECK (typeof(id) = 'blob' AND length(id) = 16),
@@ -114,6 +114,33 @@ const STEPS: [StringView; 2] = [
         code BLOB NOT NULL CHECK (typeof(code) = 'blob' AND length(code) = 32),
         PRIMARY KEY (user_id, code)
     ) STRICT;
+    """,
+    """
+    CREATE TABLE ceeauth_passkeys (
+        id BLOB NOT NULL PRIMARY KEY CHECK (typeof(id) = 'blob' AND length(id) = 16),
+        user_id BLOB NOT NULL REFERENCES ceeauth_users (id) CHECK (typeof(user_id) = 'blob'),
+        name TEXT NOT NULL CHECK (typeof(name) = 'text'),
+        credential BLOB NOT NULL UNIQUE CHECK (typeof(credential) = 'blob' AND length(credential) BETWEEN 1 AND 1023),
+        key BLOB NOT NULL CHECK (typeof(key) = 'blob' AND length(key) > 0),
+        counter INTEGER NOT NULL CHECK (typeof(counter) = 'integer' AND counter BETWEEN 0 AND 4294967295),
+        synced INTEGER NOT NULL CHECK (typeof(synced) = 'integer' AND synced IN (0, 1)),
+        backed_up INTEGER NOT NULL CHECK (typeof(backed_up) = 'integer' AND backed_up IN (0, 1)),
+        created_at INTEGER NOT NULL CHECK (typeof(created_at) = 'integer'),
+        used_at INTEGER CHECK (typeof(used_at) IN ('integer', 'null'))
+    ) STRICT;
+    CREATE INDEX ceeauth_passkeys_user ON ceeauth_passkeys (user_id);
+    CREATE TABLE ceeauth_only_passkeys (
+        user_id BLOB NOT NULL PRIMARY KEY REFERENCES ceeauth_users (id) CHECK (typeof(user_id) = 'blob'),
+        since INTEGER NOT NULL CHECK (typeof(since) = 'integer')
+    ) STRICT;
+    CREATE TABLE ceeauth_challenges (
+        digest BLOB NOT NULL PRIMARY KEY CHECK (typeof(digest) = 'blob' AND length(digest) = 32),
+        asked INTEGER NOT NULL CHECK (typeof(asked) = 'integer'),
+        user_id BLOB REFERENCES ceeauth_users (id) CHECK (typeof(user_id) IN ('blob', 'null')),
+        expires_at INTEGER NOT NULL CHECK (typeof(expires_at) = 'integer')
+    ) STRICT;
+    CREATE INDEX ceeauth_challenges_user ON ceeauth_challenges (user_id);
+    CREATE INDEX ceeauth_challenges_expires ON ceeauth_challenges (expires_at);
     """,
 ];
 

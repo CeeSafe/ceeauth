@@ -1,0 +1,132 @@
+// What the login flows need of passkeys (WebAuthn Level 3). `ceeauth_passkey` reads what browsers send.
+
+/// The site that passkeys are for.
+public struct PasskeySite {
+    /// The host name that the passkeys are bound to (the RP ID).
+    public id: String;
+    /// What the site is called, for the browser to show.
+    public name: String;
+    /// Where its pages are: `https://` and the host, with the port if it is not the usual one. No other page's passkeys
+    /// are taken.
+    public origin: String;
+}
+
+impl PasskeySite {
+    /// The site called `name` whose pages are at `origin`. `id` is null for the host of `origin`, or the name of a domain
+    /// that the host is in: `example.com` for `https://app.example.com`. **It can never be changed:** every passkey of the
+    /// site would stop working. Null if passkeys do not work there: they need `https://` and a name, or
+    /// `http://localhost`.
+    public fn create(name: StringView, origin: StringView, id: StringView?) -> Result<PasskeySite?, AllocError> {
+        let secure = origin.startsWith("https://");
+        if (!secure && !origin.startsWith("http://")) {
+            return Ok(null);
+        }
+        let place = origin.sliceFrom(if (secure) 8 else 7);
+        let host = match (place.indexOf(":")) {
+            Some(at) => place.slice(0, at),
+            null => place,
+        };
+        // Browsers leave the usual port out, so a site that names it would match no page.
+        if (host.length < place.length && !isOtherPort(place.sliceFrom(host.length + 1), if (secure) "443" else "80")) {
+            return Ok(null);
+        }
+        if (!isHostName(host) || (!secure && host != "localhost" && !host.endsWith(".localhost"))) {
+            return Ok(null);
+        }
+        let bound = id ?? host;
+        if (bound != host) {
+            // `ample.com` is no domain that `example.com` is in, and `com` is nobody's.
+            if (bound.length + 2 > host.length || !host.endsWith(bound)) {
+                return Ok(null);
+            }
+            if (host.bytes()[host.length - bound.length - 1] != '.') {
+                return Ok(null);
+            }
+            if (!isHostName(bound) || (bound.indexOf(".").isNull() && bound != "localhost")) {
+                return Ok(null);
+            }
+        }
+        return Ok(
+            Some(
+                PasskeySite { id: String.from(bound)?, name: String.from(name)?, origin: String.from(origin)? },
+            ),
+        );
+    }
+}
+
+/// Whether `port` is one, as browsers write it, and not `usual`.
+fn isOtherPort(port: StringView, usual: StringView) -> bool {
+    if (port.length == 0 || port.length > 5 || port == usual || port.startsWith("0")) {
+        return false;
+    }
+    var n: u32 = 0;
+    for (c in port.bytes()) {
+        if (c < '0' || c > '9') {
+            return false;
+        }
+        n = n * 10 + (c - '0') as u32;
+    }
+    return n <= 65535;
+}
+
+/// Whether `host` is a name in small letters, and not an address in numbers.
+fn isHostName(host: StringView) -> bool {
+    var letters = false;
+    var last: u8 = '.';
+    for (c in host.bytes()) {
+        if (c >= 'a' && c <= 'z') {
+            letters = true;
+        } else if (!(c >= '0' && c <= '9') && c != '-' && (c != '.' || last == '.')) {
+            return false;
+        }
+        last = c;
+    }
+    return letters && last != '.';
+}
+
+/// A passkey that a browser has made.
+public struct NewPasskey {
+    /// The authenticator's name for it.
+    public credential: Vector<u8>;
+    /// The public key, in the form that `PasskeyReader.signed` reads.
+    public key: Vector<u8>;
+    /// The digest of the challenge that it was made with.
+    public challenge: Digest;
+    public counter: u32;
+    public synced: bool;
+    public backedUp: bool;
+}
+
+/// What a browser says that a passkey has signed. **It proves nothing before `PasskeyReader.signed`.**
+public struct PasskeyAnswer {
+    /// The authenticator's name for the passkey.
+    public credential: Vector<u8>;
+    /// Whose it is, by what the authenticator keeps.
+    public user: Id?;
+    /// The digest of the challenge.
+    public challenge: Digest;
+    public counter: u32;
+    public synced: bool;
+    public backedUp: bool;
+    /// What was signed.
+    public signed: Vector<u8>;
+    public signature: Vector<u8>;
+}
+
+/// Reads what browsers send about passkeys, and checks signatures. Its methods answer null for what is not right, whatever
+/// it is that is not. It does not know the challenges, the users or the passkeys: the flows compare those.
+public interface PasskeyReader {
+    /// The passkey in `answer`, the JSON of `navigator.credentials.create`, if it was made on a page of `site`, for it,
+    /// and with the user verified.
+    @effects(alloc)
+    fn made(borrow this, site: borrow PasskeySite, answer: Slice<u8>) -> Result<NewPasskey?, AllocError>;
+
+    /// What is in `answer`, the JSON of `navigator.credentials.get`, if it was given on a page of `site`, for it, and with
+    /// the user verified.
+    @effects(alloc)
+    fn answered(borrow this, site: borrow PasskeySite, answer: Slice<u8>) -> Result<PasskeyAnswer?, AllocError>;
+
+    /// Whether the signature of `answer` is one of the key `key`.
+    @effects(alloc)
+    fn signed(borrow this, key: Slice<u8>, answer: borrow PasskeyAnswer) -> bool;
+}

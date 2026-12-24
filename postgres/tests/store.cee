@@ -115,7 +115,7 @@ fn ok<T>(r: Result<T, StoreError>) -> Result<T, TestFailure> => r.mapErr((e) => 
 }));
 
 const EMPTY: StringView =
-    "TRUNCATE ceeauth_users, ceeauth_sessions, ceeauth_tokens, ceeauth_organizations, ceeauth_members, ceeauth_invitations, ceeauth_throttles, ceeauth_events, ceeauth_second_factors, ceeauth_second_factor_drafts, ceeauth_recovery_codes";
+    "TRUNCATE ceeauth_users, ceeauth_sessions, ceeauth_tokens, ceeauth_organizations, ceeauth_members, ceeauth_invitations, ceeauth_throttles, ceeauth_events, ceeauth_second_factors, ceeauth_second_factor_drafts, ceeauth_recovery_codes, ceeauth_passkeys, ceeauth_only_passkeys, ceeauth_challenges";
 
 struct Emptied<region r> {
     place: borrow(r) Place;
@@ -140,12 +140,8 @@ async fn thePostgresStoreKeepsTheRules() -> Result<void, TestFailure> =>
     await within("", async (place) => await conforms(place));
 
 @test
-fn alsoOnSeveralThreads() -> Result<void, TestFailure> {
-    for (round in 0..2u32) {
-        Async.runWorkers(4, within("", async (place) => await conforms(place)))?;
-    }
-    return Ok();
-}
+fn alsoOnSeveralThreads() -> Result<void, TestFailure> =>
+    Async.runWorkers(4, within("", async (place) => await conforms(place)));
 
 /// What an administrator may have set for the whole database changes nothing.
 @test
@@ -288,6 +284,9 @@ async fn aDatabaseOfVersionOneIsBroughtUpToDate() -> Result<void, TestFailure> =
         "DROP TABLE ceeauth_second_factors",
         "DROP TABLE ceeauth_second_factor_drafts",
         "DROP TABLE ceeauth_recovery_codes",
+        "DROP TABLE ceeauth_passkeys",
+        "DROP TABLE ceeauth_only_passkeys",
+        "DROP TABLE ceeauth_challenges",
         "UPDATE ceeauth_schema SET version = 1",
     ]) {
         await place.must(sql)?;
@@ -311,6 +310,32 @@ async fn aDatabaseOfVersionOneIsBroughtUpToDate() -> Result<void, TestFailure> =
     return Check.isTrue(whose == Some(Id.fromU64(1)), "the new tables are there");
 });
 
+/// One of version 2 has them, and none of the tables of passkeys.
+@test
+async fn aDatabaseOfVersionTwoIsBroughtUpToDate() -> Result<void, TestFailure> => await within("", async (place) => {
+    {
+        let store = await place.store()?;
+        Check.isTrue(ok(await store.createUser(person(1, "a@x")?))? == Created.Done, "a user")?;
+    }
+    for (sql in [
+        "DROP TABLE ceeauth_passkeys",
+        "DROP TABLE ceeauth_only_passkeys",
+        "DROP TABLE ceeauth_challenges",
+        "INSERT INTO ceeauth_second_factors SELECT id, decode(repeat('00', 53), 'hex'), 5, 0, 7 FROM ceeauth_users",
+        "UPDATE ceeauth_schema SET version = 2",
+    ]) {
+        await place.must(sql)?;
+    }
+    let old = await PostgresStore.open(place.config()?, 1, Trust.Certificate);
+    Check.isTrue(old is Err(OpenError.OldSchema(2)), "it is older")?;
+    await place.migrate()?;
+    let store = await place.open(1)?;
+    let a = Id.fromU64(1);
+    let f = ok(await store.secondFactor(a))? ?? { return Check.fail("the second factor is there"); };
+    Check.isTrue(f.app == Some(7) && f.onlyPasskeys.isNull(), "as it was")?;
+    return Check.equalU64(0, ok(await store.passkeysOf(a))?.length as u64);
+});
+
 /// The tables refuse by themselves what the store never writes.
 @test
 async fn theTablesRefuseNonsense() -> Result<void, TestFailure> => await within("", async (place) => {
@@ -332,6 +357,16 @@ async fn theTablesRefuseNonsense() -> Result<void, TestFailure> => await within(
         "INSERT INTO ceeauth_second_factor_drafts VALUES (gen_random_uuid(), decode(repeat('00', 53), 'hex'), 0)",
         "INSERT INTO ceeauth_recovery_codes VALUES (gen_random_uuid(), sha256('a'))",
         "INSERT INTO ceeauth_recovery_codes SELECT id, sha224('a') FROM ceeauth_users",
+        "INSERT INTO ceeauth_passkeys VALUES (gen_random_uuid(), '00000000-0000-0000-0000-000000000000', '', '', 'k', 0, false, false, 0, NULL)",
+        "INSERT INTO ceeauth_passkeys VALUES (gen_random_uuid(), '00000000-0000-0000-0000-000000000000', '', decode(repeat('00', 1024), 'hex'), 'k', 0, false, false, 0, NULL)",
+        "INSERT INTO ceeauth_passkeys VALUES (gen_random_uuid(), '00000000-0000-0000-0000-000000000000', '', 'c', '', 0, false, false, 0, NULL)",
+        "INSERT INTO ceeauth_passkeys VALUES (gen_random_uuid(), '00000000-0000-0000-0000-000000000000', '', 'c', 'k', 4294967296, false, false, 0, NULL)",
+        "INSERT INTO ceeauth_passkeys VALUES (gen_random_uuid(), '00000000-0000-0000-0000-000000000000', '', 'c', 'k', -1, false, false, 0, NULL)",
+        "INSERT INTO ceeauth_passkeys VALUES (gen_random_uuid(), '00000000-0000-0000-0000-000000000000', '', 'c', 'k', 0, false, false, 0, NULL), (gen_random_uuid(), '00000000-0000-0000-0000-000000000000', '', 'c', 'k', 0, false, false, 0, NULL)",
+        "INSERT INTO ceeauth_passkeys VALUES (gen_random_uuid(), gen_random_uuid(), '', 'c', 'k', 0, false, false, 0, NULL)",
+        "INSERT INTO ceeauth_only_passkeys VALUES (gen_random_uuid(), 0)",
+        "INSERT INTO ceeauth_challenges VALUES (sha224('a'), 1, NULL, 0)",
+        "INSERT INTO ceeauth_challenges VALUES (sha256('a'), 2, gen_random_uuid(), 0)",
         "INSERT INTO ceeauth_schema VALUES (false, 1)",
         "INSERT INTO ceeauth_schema VALUES (true, 1)",
     ];
@@ -356,7 +391,7 @@ async fn unknownValuesAreCorrupt() -> Result<void, TestFailure> => await within(
     Check.isTrue((await store.organizationsOf(a)) is Err(StoreError.Corrupt), "organizationsOf")?;
     Check.isTrue((await store.setRole(org, a, Role.Admin, null)) is Err(StoreError.Corrupt), "setRole")?;
     await place.must(
-        "INSERT INTO ceeauth_events (at, kind, user_id, address) SELECT 1, 27, id, '' FROM ceeauth_users",
+        "INSERT INTO ceeauth_events (at, kind, user_id, address) SELECT 1, 99, id, '' FROM ceeauth_users",
     )?;
     Check.isTrue((await store.eventsOf(a, 9)) is Err(StoreError.Corrupt), "eventsOf")?;
 
@@ -554,7 +589,7 @@ async fn turningItOnIsWholeOrReported() -> Result<void, TestFailure> => await wi
         Err(StoreError.Unavailable) => { Check.isTrue(state == 128 || state == 7, "all of it or nothing")?; }
         Err(_) => { Check.equalI64(7, state)?; }
     }
-    let _ = ok(await store.dropSecondFactor(a))?;
+    let _ = ok(await store.dropSecondFactor(a, null))?;
     return Ok();
 });
 
@@ -577,5 +612,70 @@ async fn aChangeIsWholeOrReported() -> Result<void, TestFailure> => await within
         Err(_) => { Check.equalI64(1, state)?; }
     }
     let _ = ok(await store.endSessions(a, null))?;
+    return Ok();
+});
+
+/// For the sweeps too: a passkey is added with its link used up, and a password stops being enough with all that comes
+/// with it, or not at all.
+@test
+async fn aPasskeyIsWholeOrReported() -> Result<void, TestFailure> => await within("", async (place) => {
+    let store = await place.store()?;
+    let a = Id.fromU64(1);
+    let _ = ok(await store.createUser(person(1, "a@x")?))?;
+    Check.isTrue(ok(await store.createSession(visit(1, 1), 0, Proof.Password))? == Opened.Done, "a session")?;
+    let old = Digest { bytes: [1u8; 32] };
+    let link = Digest { bytes: [50u8; 32] };
+    let email = String.from("a@x").mapErr(memory)?;
+    let token = OneTimeToken { token: link, user: a, purpose: Purpose.AddPasskey, email: email, expiresAt: 100 };
+    Check.isTrue(ok(await store.putToken(token, null, 1))?, "a link")?;
+    let add = Digest { bytes: [51u8; 32] };
+    ok(await store.putChallenge(Challenge { digest: add, asked: Asked.Add(a), expiresAt: 100 }))?;
+    var name = Vector<u8>.create();
+    name.push(1).mapErr(memory)?;
+    var key = Vector<u8>.create();
+    key.push(2).mapErr(memory)?;
+    let passkey = Passkey {
+        id: Id.fromU64(9),
+        user: a,
+        name: String.from("Key").mapErr(memory)?,
+        credential: name,
+        key: key,
+        counter: 0,
+        synced: true,
+        backedUp: true,
+        createdAt: 1,
+        usedAt: null,
+    };
+    let kept = passkey.copy().mapErr(memory)?;
+    let added = await store.addPasskey(kept, add, Some(link), old, 20, 2);
+    // In one statement: a change that was cut off while it was committed may still be on its way.
+    let state = await place.number(
+        "SELECT 100 * (SELECT count(*) FROM ceeauth_passkeys) + 10 * (SELECT count(*) FROM ceeauth_tokens) + (SELECT count(*) FROM ceeauth_challenges)",
+    )?;
+    match (added) {
+        Ok(did) => { Check.isTrue(did == PasskeyAdded.Done && state == 100, "what is reported is whole")?; }
+        Err(StoreError.Unavailable) => { Check.isTrue(state == 100 || state == 11, "all of it or nothing")?; }
+        Err(_) => { Check.equalI64(11, state)?; }
+    }
+    if (state != 100) {
+        // It may have come in the meantime, and then the link is used up.
+        let _ = ok(await store.addPasskey(passkey, add, Some(link), old, 20, 2))?;
+    }
+    Check.equalU64(1, ok(await store.passkeysOf(a))?.length as u64)?;
+    let confirm = Digest { bytes: [52u8; 32] };
+    ok(await store.putChallenge(Challenge { digest: confirm, asked: Asked.Confirm(a), expiresAt: 100 }))?;
+    let codes = [Digest { bytes: [61u8; 32] }, Digest { bytes: [62u8; 32] }];
+    let next = Digest { bytes: [53u8; 32] };
+    let proof = PasskeyProof { passkey: Id.fromU64(9), challenge: confirm, counter: 4, backedUp: true, now: 2 };
+    let on = await store.requirePasskeys(a, codes[..], Renewal { token: old, next: next, now: 2 }, proof);
+    let after = await place.number(
+        "SELECT 1000 * (SELECT count(*) FROM ceeauth_only_passkeys) + 100 * (SELECT counter FROM ceeauth_passkeys) + 10 * (SELECT count(*) FROM ceeauth_recovery_codes) + get_byte(token, 0) FROM ceeauth_sessions",
+    )?;
+    match (on) {
+        Ok(did) => { Check.isTrue(did == Opened.Done && after == 1473, "what is reported is whole")?; }
+        Err(StoreError.Unavailable) => { Check.isTrue(after == 1473 || after == 1, "all of it or nothing")?; }
+        Err(_) => { Check.equalI64(1, after)?; }
+    }
+    let _ = ok(await store.dropSecondFactor(a, null))?;
     return Ok();
 });

@@ -24,6 +24,20 @@ public enum MailKind {
     SecondFactorOff,
     /// Somebody has the right password, and types codes that are wrong. Whoever it was not should change their password.
     CodesRefused,
+    /// To the address that the user has: a link with the token, to add a passkey. The text should say what somebody has to
+    /// do who did not ask for it: change their password, since somebody else is logged in.
+    AddPasskey,
+    /// The passkey `Mail.passkey` was added. Whoever did not do it should remove it and change their password.
+    PasskeyAdded,
+    /// The passkey `Mail.passkey` was removed.
+    PasskeyRemoved,
+    /// The passkey `Mail.passkey` was not let in, since its counter went back: somebody may have a copy of it. The user
+    /// should remove it, unless they know why.
+    PasskeyCopied,
+    /// Only a passkey logs the user in from now on.
+    OnlyPasskeysOn,
+    /// A password logs the user in again. Whoever did not do it should change their password.
+    OnlyPasskeysOff,
     /// Somebody logged in with a recovery code; `Mail.codesLeft` are left.
     RecoveryCodeUsed,
     /// The password was changed. Whoever did not do it should reset it.
@@ -42,6 +56,8 @@ public struct Mail {
     public expiresAt: i64?;
     /// For `RecoveryCodeUsed`: how many are not used up.
     public codesLeft: u32?;
+    /// For the mails about one passkey: what the user calls it.
+    public passkey: String?;
 }
 
 /// Sends mail.

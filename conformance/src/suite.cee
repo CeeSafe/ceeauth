@@ -11,7 +11,7 @@ public interface StoreMaker {
 /// The checks.
 public struct Conformance {
     /// How many rules there are.
-    public fn count() -> u32 => 31;
+    public fn count() -> u32 => 36;
 
     /// Checks every rule, each on a store of its own; fails at the first one broken, with its name.
     public async fn run(maker: borrow dyn StoreMaker) -> Result<void, TestFailure> {
@@ -59,6 +59,11 @@ public struct Conformance {
             28 => { return await codeTries(store); }
             29 => { return await recoveryCodes(store); }
             30 => { return await factorRaces(store); }
+            31 => { return await addedPasskeys(store); }
+            32 => { return await passkeyProofs(store); }
+            33 => { return await passkeySessions(store); }
+            34 => { return await onlyPasskeys(store); }
+            35 => { return await passkeyRaces(store); }
             _ => { return Check.fail("no such rule"); }
         }
     }
@@ -96,6 +101,11 @@ fn ruleName(n: u32) -> StringView => match (n) {
     28 => "codeTries",
     29 => "recoveryCodes",
     30 => "factorRaces",
+    31 => "addedPasskeys",
+    32 => "passkeyProofs",
+    33 => "passkeySessions",
+    34 => "onlyPasskeys",
+    35 => "passkeyRaces",
     _ => "?",
 };
 
@@ -512,7 +522,7 @@ async fn tokens(store: borrow dyn AuthStore) -> Result<void, TestFailure> {
     // The wrong method leaves a token alone.
     let wrong = ok(await store.verifyEmail(digest(1), 1000))?;
     Check.isTrue(wrong == Verified.BadToken, "a reset token verifies nothing")?;
-    let none = ok(await store.resetPassword(digest(3), "new", 1000))?;
+    let none = ok(await store.resetPassword(digest(3), "new", false, 1000))?;
     Check.isTrue(none.isNull(), "a verification token resets nothing")?;
     Check.isTrue(await good(store, 1, Purpose.ResetPassword, 1000)?, "the token is still good")?;
     Check.isTrue(await good(store, 3, Purpose.VerifyEmail, 1000)?, "the token is still good")?;
@@ -596,13 +606,19 @@ async fn resetPasswords(store: borrow dyn AuthStore) -> Result<void, TestFailure
     await open(store, a, 1, 0)?;
     await open(store, b, 2, 0)?;
     Check.isTrue(await give(store, a, 3, Purpose.ResetPassword, "a@x")?, "a token is kept")?;
-    Check.isTrue(ok(await store.resetPassword(digest(3), "new", 5000))?.isNull(), "a token that is over is refused")?;
-    Check.isTrue(ok(await store.resetPassword(digest(4), "new", 1000))?.isNull(), "an unknown token is refused")?;
+    Check.isTrue(
+        ok(await store.resetPassword(digest(3), "new", false, 5000))?.isNull(),
+        "a token that is over is refused",
+    )?;
+    Check.isTrue(
+        ok(await store.resetPassword(digest(4), "new", false, 1000))?.isNull(),
+        "an unknown token is refused",
+    )?;
     hasHash(borrow await user(store, a)?, "old")?;
     Check.isTrue(await live(store, 1, 1000)?, "a refused reset ends no session")?;
 
     Check.isTrue(await give(store, a, 6, Purpose.ChangeEmail, "a@x")?, "a token is kept")?;
-    let whose = ok(await store.resetPassword(digest(3), "new", 1500))?;
+    let whose = ok(await store.resetPassword(digest(3), "new", false, 1500))?;
     Check.isFalse(await good(store, 6, Purpose.ChangeEmail, 1500)?, "the token to change the address ends")?;
     Check.isTrue(whose == Some(a), "the password is reset")?;
     let after = await user(store, a)?;
@@ -612,11 +628,11 @@ async fn resetPasswords(store: borrow dyn AuthStore) -> Result<void, TestFailure
     Check.isFalse(await live(store, 1, 1500)?, "every session ends")?;
     Check.isTrue(await live(store, 2, 1500)?, "another user's session stays")?;
     hasHash(borrow await user(store, b)?, "old")?;
-    Check.isTrue(ok(await store.resetPassword(digest(3), "newer", 1500))?.isNull(), "a token is good once")?;
+    Check.isTrue(ok(await store.resetPassword(digest(3), "newer", false, 1500))?.isNull(), "a token is good once")?;
     hasHash(borrow await user(store, a)?, "new")?;
 
     Check.isTrue(await give(store, a, 5, Purpose.ResetPassword, "a@x")?, "a token is kept")?;
-    Check.isTrue(ok(await store.resetPassword(digest(5), "newer", 1800))? == Some(a), "it is reset again")?;
+    Check.isTrue(ok(await store.resetPassword(digest(5), "newer", false, 1800))? == Some(a), "it is reset again")?;
     return Check.isTrue((await user(store, a)?).emailVerifiedAt == Some(1500), "the first proof's time stays");
 }
 
@@ -772,6 +788,12 @@ async fn exactValues(store: borrow dyn AuthStore) -> Result<void, TestFailure> {
         EventKind.CodeRefused,
         EventKind.RecoveryCodeUsed,
         EventKind.RecoveryCodesReplaced,
+        EventKind.PasskeyAdded,
+        EventKind.PasskeyRemoved,
+        EventKind.PasskeyRefused,
+        EventKind.PasskeyCopied,
+        EventKind.OnlyPasskeysOn,
+        EventKind.OnlyPasskeysOff,
     ];
     let a = Id.fromU64(1);
     for (i in 0..kinds.length) {
@@ -820,7 +842,7 @@ async fn attempt(store: borrow dyn AuthStore, what: Move, n: u8) -> Result<bool,
         Move.Renew => {
             return Ok(ok(await store.renewSession(renewal(1, 100 + n, 1000), Proof.Password))? == Opened.Done);
         }
-        Move.Reset => { return Ok(ok(await store.resetPassword(digest(2), "newer", 1000))?.isSome()); }
+        Move.Reset => { return Ok(ok(await store.resetPassword(digest(2), "newer", false, 1000))?.isSome()); }
         Move.Verify => { return Ok(ok(await store.verifyEmail(digest(3), 1000))? != Verified.BadToken); }
         Move.Try => {
             return Ok(ok(await store.takeTry(digest(4), Pace { intervalMs: 1000, burst: 3 }, 1000))? == 0);

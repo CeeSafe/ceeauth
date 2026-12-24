@@ -84,7 +84,7 @@ async fn settingUp(store: borrow dyn AuthStore) -> Result<void, TestFailure> {
 
     Check.isTrue(ok(await store.turnOnSecondFactor(a, sealed(1), 100, codes[..], renewal(1, 5, 1500)))?, "it is on")?;
     let f = ok(await store.secondFactor(a))? ?? { return Check.fail("it is there"); };
-    Check.isTrue(f.since == 1500 && f.codesLeft == 2, "with what was given")?;
+    Check.isTrue(f.app == Some(1500) && f.onlyPasskeys.isNull() && f.codesLeft == 2, "with what was given")?;
     let kept = ok(await store.session(digest(5), 1500))? ?? { return Check.fail("the session has its new token"); };
     Check.isTrue(kept.id == Id.fromU64(1) && kept.authenticatedAt == 1500, "it is the one that was named")?;
     for (n in [1u8, 2, 4]) {
@@ -137,7 +137,7 @@ async fn settingUp(store: borrow dyn AuthStore) -> Result<void, TestFailure> {
     Check.isFalse(await good(store, 40, purpose, 1000)?, "a new password ends the link")?;
     Check.isTrue(await give(store, b, 41, purpose, "b@x")?, "a token is kept")?;
     Check.isTrue(await give(store, b, 42, Purpose.ResetPassword, "b@x")?, "a token is kept")?;
-    Check.isTrue(ok(await store.resetPassword(digest(42), "new", 1000))? == Some(b), "the password is reset")?;
+    Check.isTrue(ok(await store.resetPassword(digest(42), "new", false, 1000))? == Some(b), "the password is reset")?;
     Check.isFalse(await good(store, 41, purpose, 1000)?, "and so does a reset")?;
     Check.isTrue(await give(store, b, 43, purpose, "b@x")?, "a token is kept")?;
     Check.isTrue(await give(store, b, 44, Purpose.ChangeEmail, "b@x")?, "a token is kept")?;
@@ -219,8 +219,8 @@ async fn proofs(store: borrow dyn AuthStore) -> Result<void, TestFailure> {
     Check.isFalse(await giveWith(store, a, 51, Purpose.ResetPassword, "new@x", null)?, "a reset goes nowhere else")?;
 
     // Off again.
-    Check.isTrue(ok(await store.dropSecondFactor(a))?, "it is turned off")?;
-    Check.isFalse(ok(await store.dropSecondFactor(a))?, "once")?;
+    Check.isTrue(ok(await store.dropSecondFactor(a, null))?, "it is turned off")?;
+    Check.isFalse(ok(await store.dropSecondFactor(a, null))?, "once")?;
     Check.isTrue(ok(await store.secondFactor(a))?.isNull(), "it is gone")?;
     let after = ok(await store.createSession(visit(a, 8)?, 1, Proof.Password))?;
     Check.isTrue(after == Opened.Done, "the password is enough")?;
@@ -234,7 +234,7 @@ async fn proofs(store: borrow dyn AuthStore) -> Result<void, TestFailure> {
 
     // A reset does not turn it off, and disabling and enabling neither.
     Check.isTrue(await give(store, b, 53, Purpose.ResetPassword, "b@x")?, "a token is kept")?;
-    Check.isTrue(ok(await store.resetPassword(digest(53), "new", 1000))? == Some(b), "the password is reset")?;
+    Check.isTrue(ok(await store.resetPassword(digest(53), "new", false, 1000))? == Some(b), "the password is reset")?;
     Check.isTrue(ok(await store.setDisabled(b, true))? && ok(await store.setDisabled(b, false))?, "off and on")?;
     let still = ok(await store.createSession(visit(b, 10)?, 2, Proof.Password))?;
     Check.isTrue(still == Opened.NeedsCode, "the second factor stays")?;

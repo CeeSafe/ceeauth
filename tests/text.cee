@@ -53,3 +53,39 @@ fn anIdHasOneSpelling() -> Result<void, TestFailure> {
     }
     return Ok();
 }
+
+/// The bytes `n`, `n + 1` and so on.
+fn some(n: u8, length: usize) -> Result<Vector<u8>, TestFailure> {
+    var out = Vector<u8>.create();
+    for (i in 0..length) {
+        out.push(truncate<u8>(n as usize + i)).mapErr((e) => TestFailure.create("out of memory"))?;
+    }
+    return Ok(out);
+}
+
+@test
+fn base64urlIsThatOfTheStandard() -> Result<void, TestFailure> {
+    // RFC 4648 §10, without the padding.
+    let plain = ["", "f", "fo", "foo", "foob", "fooba", "foobar"];
+    let coded = ["", "Zg", "Zm8", "Zm9v", "Zm9vYg", "Zm9vYmE", "Zm9vYmFy"];
+    for (i in 0..plain.length) {
+        Check.equalText(coded[i], base64url(plain[i].bytes()).mapErr((e) => TestFailure.create("out of memory"))?.view())?;
+    }
+    let edge = [0xfbu8, 0xff, 0xbf];
+    Check.equalText("-_-_", base64url(edge[..]).mapErr((e) => TestFailure.create("out of memory"))?.view())?;
+    for (n in 0..256usize) {
+        for (length in 0..5usize) {
+            let bytes = some(truncate<u8>(n), length)?;
+            let text = base64url(bytes.view()).mapErr((e) => TestFailure.create("out of memory"))?;
+            let back = fromBase64url(text.view()).mapErr((e) => TestFailure.create("out of memory"))? ?? {
+                return Check.fail(text.view());
+            };
+            Check.isTrue(back.view().equals(bytes.view()), text.view())?;
+        }
+    }
+    // One text for any bytes: no padding, no other alphabet, no bits that say nothing.
+    for (t in ["A", "AAAAA", "Zg==", "Zh", "Zm9", "+/+/", "Zm 9v", "Zm9v\n", "é"]) {
+        Check.isTrue(fromBase64url(t).mapErr((e) => TestFailure.create("out of memory"))?.isNull(), t)?;
+    }
+    return Ok();
+}

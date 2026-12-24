@@ -136,7 +136,8 @@ fn worldWith(
     keys.push(SecretKey.parse(digits) ?? { return Err(TestFailure.create("this is a key")); }).mapErr(memory)?;
     let auth = Auth.withClock(store, hasher, mailer, settings, time)
         .withSecondFactor(String.from("Kim & Co").mapErr(memory)?, if (keyed) keys else Vector<SecretKey>.create());
-    let made = AuthSite.create(auth, origin).mapErr((e) => TestFailure.create("the site"))?;
+    let whole = if (keyed) keyedAuth(auth, origin)? else auth;
+    let made = AuthSite.create(whole, origin).mapErr((e) => TestFailure.create("the site"))?;
     let site = Arc<AuthSite>.create(if (proxied) made.behindProxy() else made).mapErr(memory)?;
     var limits = Limits.defaults();
     limits.sendDate = false;

@@ -63,11 +63,17 @@ fn dropToken(c: borrow mut Connection, user: Id, purpose: Purpose) -> Result<voi
     return Ok();
 }
 
-fn dropTokens(c: borrow mut Connection, user: Id) -> Result<void, StoreError> {
-    dropToken(c, user, Purpose.VerifyEmail)?;
+/// Ends the links that were mailed to the address of `user` for them to use, all but one that verifies an address.
+fn dropLinks(c: borrow mut Connection, user: Id) -> Result<void, StoreError> {
+    dropToken(c, user, Purpose.ResetPassword)?;
     dropToken(c, user, Purpose.ChangeEmail)?;
     dropToken(c, user, Purpose.SecondFactor)?;
-    return dropToken(c, user, Purpose.ResetPassword);
+    return dropToken(c, user, Purpose.AddPasskey);
+}
+
+fn dropTokens(c: borrow mut Connection, user: Id) -> Result<void, StoreError> {
+    dropToken(c, user, Purpose.VerifyEmail)?;
+    return dropLinks(c, user);
 }
 
 fn setPassword(
@@ -91,7 +97,7 @@ fn setPassword(
         stays = Some(k.next);
     }
     if (proof is Some(p)) {
-        let enough = prove(c, user, p)?;
+        let enough = prove(c, user, p, Asked.Confirm(user))?;
         if (enough != Opened.Done) {
             return Ok(enough);
         }
@@ -105,9 +111,7 @@ fn setPassword(
         Args.none().id(user)?.text(hash)?,
     )?;
     let _ = dropSessions(c, user, stays)?;
-    dropToken(c, user, Purpose.ResetPassword)?;
-    dropToken(c, user, Purpose.ChangeEmail)?;
-    dropToken(c, user, Purpose.SecondFactor)?;
+    dropLinks(c, user)?;
     return Ok(Opened.Done);
 }
 
@@ -121,6 +125,7 @@ fn setDisabled(c: borrow mut Connection, user: Id, disabled: bool) -> Result<boo
     let _ = dropSessions(c, user, null)?;
     dropTokens(c, user)?;
     dropDraft(c, user)?;
+    dropChallenges(c, user)?;
     dropInvitationsBy(c, user, null, Role.Member)?;
     return Ok(true);
 }
@@ -138,7 +143,9 @@ fn deleteUser(c: borrow mut Connection, user: Id) -> Result<Change, StoreError> 
     }
     let _ = dropSessions(c, user, null)?;
     dropTokens(c, user)?;
-    let _ = dropSecondFactor(c, user)?;
+    let _ = dropSecondFactor(c, user, null)?;
+    dropPasskeys(c, user)?;
+    dropChallenges(c, user)?;
     dropInvitationsBy(c, user, null, Role.Member)?;
     let _ = run(c, "DELETE FROM ceeauth_members WHERE user_id = ?1", Args.none().id(user)?)?;
     let _ = run(c, "DELETE FROM ceeauth_users WHERE id = ?1", Args.none().id(user)?)?;
@@ -152,7 +159,7 @@ fn createSession(c: borrow mut Connection, s: borrow Session, epoch: u64, proof:
     if (user.disabled || user.epoch != epoch) {
         return Ok(Opened.Refused);
     }
-    let enough = prove(c, s.user, proof)?;
+    let enough = prove(c, s.user, proof, Asked.LogIn)?;
     if (enough != Opened.Done) {
         return Ok(enough);
     }
@@ -242,9 +249,7 @@ fn verifyEmail(c: borrow mut Connection, token: Digest, now: i64) -> Result<Veri
                 "UPDATE ceeauth_users SET email = ?2 WHERE id = ?1",
                 Args.none().id(user)?.text(email.view())?,
             )?;
-            dropToken(c, user, Purpose.ResetPassword)?;
-            dropToken(c, user, Purpose.ChangeEmail)?;
-            dropToken(c, user, Purpose.SecondFactor)?;
+            dropLinks(c, user)?;
         }
     }
     let _ = run(
@@ -255,7 +260,13 @@ fn verifyEmail(c: borrow mut Connection, token: Digest, now: i64) -> Result<Veri
     return Ok(Verified.Done(user));
 }
 
-fn resetPassword(c: borrow mut Connection, token: Digest, hash: StringView, now: i64) -> Result<Id?, StoreError> {
+fn resetPassword(
+    c: borrow mut Connection,
+    token: Digest,
+    hash: StringView,
+    dropsPasskeys: bool,
+    now: i64,
+) -> Result<Id?, StoreError> {
     let user = tokenOwner(c, token, Purpose.ResetPassword, now)? ?? { return Ok(null); };
     let _ = run(
         c,
@@ -263,9 +274,10 @@ fn resetPassword(c: borrow mut Connection, token: Digest, hash: StringView, now:
         Args.none().id(user)?.text(hash)?.integer(now)?,
     )?;
     let _ = dropSessions(c, user, null)?;
-    dropToken(c, user, Purpose.ResetPassword)?;
-    dropToken(c, user, Purpose.ChangeEmail)?;
-    dropToken(c, user, Purpose.SecondFactor)?;
+    dropLinks(c, user)?;
+    if (dropsPasskeys && secondFactor(c, user)?.isNull()) {
+        dropPasskeys(c, user)?;
+    }
     return Ok(Some(user));
 }
 
@@ -306,6 +318,7 @@ fn purge(c: borrow mut Connection, now: i64) -> Result<u64, StoreError> {
         Args.none().integer(now)?,
     )?;
     gone += run(c, "DELETE FROM ceeauth_tokens WHERE expires_at <= ?1", Args.none().integer(now)?)?;
+    gone += run(c, "DELETE FROM ceeauth_challenges WHERE expires_at <= ?1", Args.none().integer(now)?)?;
     gone += run(c, "DELETE FROM ceeauth_second_factor_drafts WHERE until <= ?1", Args.none().integer(now)?)?;
     gone += run(c, "DELETE FROM ceeauth_invitations WHERE expires_at <= ?1", Args.none().integer(now)?)?;
     gone += run(c, "DELETE FROM ceeauth_throttles WHERE until <= ?1", Args.none().integer(now)?)?;

@@ -1,0 +1,188 @@
+// What the methods about passkeys do inside their transaction.
+import ceeauth;
+import postgres.PgConnection;
+
+/// Whether `p` is enough for `user`, for a challenge that was made for `asked`, which is used up with it.
+async fn provePasskey(c: borrow mut PgConnection, user: Id, p: PasskeyProof, asked: Asked) -> Result<Opened, Failure> {
+    let r = await row(
+        c,
+        "SELECT counter FROM ceeauth_passkeys WHERE id = $1 AND user_id = $2",
+        Args.none().id(p.passkey)?.id(user)?,
+    )? ?? { return Ok(Opened.BadPasskey); };
+    if (!await challengeIs(c, p.challenge, asked, p.now)?) {
+        return Ok(Opened.BadPasskey);
+    }
+    let before = integerAt(borrow r, 0, 0)?;
+    let counter = p.counter as i64;
+    if ((before != 0 || counter != 0) && counter <= before) {
+        return Ok(Opened.CopiedPasskey);
+    }
+    await dropChallenge(c, p.challenge)?;
+    let _ = await run(
+        c,
+        "UPDATE ceeauth_passkeys SET counter = $2, backed_up = $3, used_at = $4 WHERE id = $1",
+        Args.none().id(p.passkey)?.integer(counter)?.bool(p.backedUp)?.integer(p.now)?,
+    )?;
+    return Ok(Opened.Done);
+}
+
+/// Whether the challenge `digest` was made for `asked`, and is good at `now`.
+async fn challengeIs(c: borrow mut PgConnection, digest: Digest, asked: Asked, now: i64) -> Result<bool, Failure> {
+    let r = await row(
+        c,
+        "SELECT asked, user_id FROM ceeauth_challenges WHERE digest = $1 AND $2 < expires_at",
+        Args.none().digest(digest)?.integer(now)?,
+    )? ?? { return Ok(false); };
+    return Ok(integerAt(borrow r, 0, 0)? == askedNumber(asked) && maybeIdAt(borrow r, 0, 1)? == askedUser(asked));
+}
+
+async fn dropChallenge(c: borrow mut PgConnection, digest: Digest) -> Result<void, Failure> {
+    let _ = await run(c, "DELETE FROM ceeauth_challenges WHERE digest = $1", Args.none().digest(digest)?)?;
+    return Ok();
+}
+
+/// Ends the challenges that were made for `user`.
+async fn dropChallenges(c: borrow mut PgConnection, user: Id) -> Result<void, Failure> {
+    let _ = await run(c, "DELETE FROM ceeauth_challenges WHERE user_id = $1", Args.none().id(user)?)?;
+    return Ok();
+}
+
+async fn putChallenge(c: borrow mut PgConnection, challenge: Challenge) -> Result<void, Failure> {
+    let _ = await run(
+        c,
+        "INSERT INTO ceeauth_challenges (digest, asked, user_id, expires_at) VALUES ($1, $2, $3, $4)",
+        Args.none().digest(challenge.digest)?.integer(
+            askedNumber(challenge.asked),
+        )?.maybeId(askedUser(challenge.asked))?.integer(challenge.expiresAt)?,
+    )?;
+    return Ok();
+}
+
+async fn dropPasskeys(c: borrow mut PgConnection, user: Id) -> Result<void, Failure> {
+    let _ = await run(c, "DELETE FROM ceeauth_passkeys WHERE user_id = $1", Args.none().id(user)?)?;
+    return Ok();
+}
+
+/// Whether only a passkey logged `user` in. A password does now.
+async fn dropOnly(c: borrow mut PgConnection, user: Id) -> Result<bool, Failure> =>
+    Ok(await run(c, "DELETE FROM ceeauth_only_passkeys WHERE user_id = $1", Args.none().id(user)?)? > 0);
+
+/// How many passkeys `user` has.
+async fn passkeysHad(c: borrow mut PgConnection, user: Id) -> Result<i64, Failure> {
+    let r = await row(c, "SELECT count(*) FROM ceeauth_passkeys WHERE user_id = $1", Args.none().id(user)?)? ?? {
+        return Ok(0);
+    };
+    return integerAt(borrow r, 0, 0);
+}
+
+async fn addPasskey(
+    c: borrow mut PgConnection,
+    passkey: borrow Passkey,
+    challenge: Digest,
+    link: Digest?,
+    session: Digest,
+    most: u32,
+    now: i64,
+) -> Result<PasskeyAdded, Failure> {
+    let user = passkey.user;
+    let s = await liveSession(c, session, now)? ?? { return Ok(PasskeyAdded.Refused); };
+    if (s.user != user) {
+        return Ok(PasskeyAdded.Refused);
+    }
+    if (await secondFactor(c, user)?.isNull()) {
+        let shown = link ?? { return Ok(PasskeyAdded.NeedsLink); };
+        if (await tokenOwner(c, shown, Purpose.AddPasskey, now)? != Some(user)) {
+            return Ok(PasskeyAdded.NeedsLink);
+        }
+    }
+    let taken = await row(
+        c,
+        "SELECT 1 FROM ceeauth_passkeys WHERE credential = $1 OR id = $2",
+        Args.none().bytes(passkey.credential.view())?.id(passkey.id)?,
+    )?;
+    if (taken.isSome()) {
+        return Ok(PasskeyAdded.Taken);
+    }
+    if (await passkeysHad(c, user)? >= most as i64) {
+        return Ok(PasskeyAdded.Full);
+    }
+    if (!await challengeIs(c, challenge, Asked.Add(user), now)?) {
+        return Ok(PasskeyAdded.Refused);
+    }
+    await dropChallenge(c, challenge)?;
+    await dropToken(c, user, Purpose.AddPasskey)?;
+    let named = Args.none().id(passkey.id)?.id(user)?.text(passkey.name.view())?;
+    let keyed = named.bytes(passkey.credential.view())?.bytes(passkey.key.view())?.integer(passkey.counter as i64)?;
+    let _ = await run(
+        c,
+        "INSERT INTO ceeauth_passkeys (id, user_id, name, credential, key, counter, synced, backed_up, created_at, used_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
+        keyed.bool(passkey.synced)?.bool(passkey.backedUp)?.integer(passkey.createdAt)?.maybeInteger(passkey.usedAt)?,
+    )?;
+    return Ok(PasskeyAdded.Done);
+}
+
+async fn passkey(c: borrow mut PgConnection, credential: Slice<u8>) -> Result<Passkey?, Failure> {
+    let r = await row(
+        c,
+        "SELECT id, user_id, name, encode(credential, 'hex'), encode(key, 'hex'), counter, synced, backed_up, created_at, used_at FROM ceeauth_passkeys WHERE credential = $1",
+        Args.none().bytes(credential)?,
+    )? ?? { return Ok(null); };
+    return Ok(Some(passkeyOf(borrow r, 0)?));
+}
+
+async fn passkeysOf(c: borrow mut PgConnection, user: Id) -> Result<Vector<Passkey>, Failure> =>
+    listed<Passkey>(borrow await rows(
+        c,
+        "SELECT id, user_id, name, encode(credential, 'hex'), encode(key, 'hex'), counter, synced, backed_up, created_at, used_at FROM ceeauth_passkeys WHERE user_id = $1 ORDER BY created_at, id",
+        Args.none().id(user)?,
+    )?, passkeyOf);
+
+async fn removePasskey(
+    c: borrow mut PgConnection,
+    user: Id,
+    passkey: Id,
+    keep: Digest?,
+) -> Result<PasskeyRemoved, Failure> {
+    let there = await row(
+        c,
+        "SELECT 1 FROM ceeauth_passkeys WHERE id = $1 AND user_id = $2",
+        Args.none().id(passkey)?.id(user)?,
+    )?;
+    if (there.isNull()) {
+        return Ok(PasskeyRemoved.Missing);
+    }
+    if (await secondFactor(c, user)? is Some(f) && f.onlyPasskeys.isSome() && await passkeysHad(c, user)? == 1) {
+        return Ok(PasskeyRemoved.LastOne);
+    }
+    let _ = await run(c, "DELETE FROM ceeauth_passkeys WHERE id = $1", Args.none().id(passkey)?)?;
+    let _ = await dropSessions(c, user, keep)?;
+    return Ok(PasskeyRemoved.Done);
+}
+
+async fn requirePasskeys(
+    c: borrow mut PgConnection,
+    user: Id,
+    codes: Slice<Digest>,
+    keep: Renewal,
+    proof: PasskeyProof,
+) -> Result<Opened, Failure> {
+    let s = await liveSession(c, keep.token, keep.now)? ?? { return Ok(Opened.Refused); };
+    if (s.user != user) {
+        return Ok(Opened.Refused);
+    }
+    let enough = await provePasskey(c, user, proof, Asked.Confirm(user))?;
+    if (enough != Opened.Done) {
+        return Ok(enough);
+    }
+    let _ = await dropOnly(c, user)?;
+    let _ = await run(
+        c,
+        "INSERT INTO ceeauth_only_passkeys (user_id, since) VALUES ($1, $2)",
+        Args.none().id(user)?.integer(keep.now)?,
+    )?;
+    await dropCodes(c, user)?;
+    await putCodes(c, user, codes)?;
+    let _ = await renew(c, user, keep)?;
+    let _ = await dropSessions(c, user, Some(keep.next))?;
+    return Ok(Opened.Done);
+}

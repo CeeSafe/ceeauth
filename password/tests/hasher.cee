@@ -131,7 +131,7 @@ async fn aWholeLogin() -> Result<void, TestFailure> {
     let sent = (await auth.signUp("ann@x.org", borrow client)).mapErr((e) => TestFailure.create("signUp"))?;
     Check.isTrue(sent == MailResult.Sent, "signing up is answered")?;
     let link = tokens.get().tryRecv() ?? { return Check.fail("there is a mail"); };
-    let chosen = (await auth.choosePassword(link.view(), "correct horse battery", borrow client))
+    let chosen = (await auth.choosePassword(link.view(), "correct horse battery", false, borrow client))
         .mapErr((e) => TestFailure.create("choosePassword"))?;
     Check.isTrue(chosen is PasswordResult.Done(_), "the password is chosen")?;
     let wrong = (await auth.login("ann@x.org", "correct horse", null, borrow client)).mapErr((e) => TestFailure.create("login"))?;

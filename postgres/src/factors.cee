@@ -3,13 +3,20 @@ import ceeauth;
 import postgres.PgConnection;
 
 /// Whether `proof` is enough for `user`; what is good once is used up with it. It is asked last, when nothing else can
-/// refuse the change any more.
-async fn prove(c: borrow mut PgConnection, user: Id, proof: Proof) -> Result<Opened, Failure> {
+/// refuse the change any more. `asked` is what a passkey's challenge must have been made for.
+async fn prove(c: borrow mut PgConnection, user: Id, proof: Proof, asked: Asked) -> Result<Opened, Failure> {
     match (proof) {
+        Proof.Passkey(p) => { return await provePasskey(c, user, p, asked); }
         Proof.Password => {
-            return Ok(if (await secondFactor(c, user)?.isNull()) Opened.Done else Opened.NeedsCode);
+            match (await secondFactor(c, user)?) {
+                Some(f) => { return Ok(if (f.onlyPasskeys.isSome()) Opened.NeedsPasskey else Opened.NeedsCode); }
+                null => { return Ok(Opened.Done); }
+            }
         }
         Proof.Code(step) => {
+            if (await secondFactor(c, user)? is Some(f) && f.onlyPasskeys.isSome()) {
+                return Ok(Opened.NeedsPasskey);
+            }
             let taken = await run(
                 c,
                 "UPDATE ceeauth_second_factors SET step = $2, tries = 0 WHERE user_id = $1 AND step < $2",
@@ -37,7 +44,7 @@ async fn renew(c: borrow mut PgConnection, user: Id, r: Renewal) -> Result<bool,
 
 async fn renewSession(c: borrow mut PgConnection, r: Renewal, proof: Proof) -> Result<Opened, Failure> {
     let s = await liveSession(c, r.token, r.now)? ?? { return Ok(Opened.Refused); };
-    let enough = await prove(c, s.user, proof)?;
+    let enough = await prove(c, s.user, proof, Asked.Confirm(s.user))?;
     if (enough == Opened.Done) {
         let _ = await renew(c, s.user, r)?;
     }
@@ -65,11 +72,25 @@ async fn putCodes(c: borrow mut PgConnection, user: Id, codes: Slice<Digest>) ->
     return Ok();
 }
 
-/// Whether `user` had a second factor. They have none now.
-async fn dropSecondFactor(c: borrow mut PgConnection, user: Id) -> Result<bool, Failure> {
-    await dropCodes(c, user)?;
+/// Whether `user` had an app. They have none now.
+async fn dropApp(c: borrow mut PgConnection, user: Id) -> Result<bool, Failure> {
     await dropDraft(c, user)?;
     return Ok(await run(c, "DELETE FROM ceeauth_second_factors WHERE user_id = $1", Args.none().id(user)?)? > 0);
+}
+
+/// Whether `user` had `part` of a second factor, or any when it is null. They have not now.
+async fn dropSecondFactor(c: borrow mut PgConnection, user: Id, part: FactorPart?) -> Result<bool, Failure> {
+    var had = false;
+    if (part != Some(FactorPart.OnlyPasskeys)) {
+        had = await dropApp(c, user)?;
+    }
+    if (part != Some(FactorPart.App) && await dropOnly(c, user)?) {
+        had = true;
+    }
+    if (await secondFactor(c, user)?.isNull()) {
+        await dropCodes(c, user)?;
+    }
+    return Ok(had);
 }
 
 async fn draftSecondFactor(
@@ -113,7 +134,8 @@ async fn turnOnSecondFactor(
     if (!await renew(c, user, keep)?) {
         return Ok(false);
     }
-    let _ = await dropSecondFactor(c, user)?;
+    let _ = await dropApp(c, user)?;
+    await dropCodes(c, user)?;
     let _ = await run(
         c,
         "INSERT INTO ceeauth_second_factors (user_id, secret, step, tries, since) VALUES ($1, $2, $3, 0, $4)",
@@ -127,11 +149,16 @@ async fn turnOnSecondFactor(
 async fn secondFactor(c: borrow mut PgConnection, user: Id) -> Result<SecondFactor?, Failure> {
     let r = await row(
         c,
-        "SELECT since, (SELECT count(*) FROM ceeauth_recovery_codes WHERE user_id = $1) FROM ceeauth_second_factors WHERE user_id = $1",
+        "SELECT (SELECT since FROM ceeauth_second_factors WHERE user_id = $1), (SELECT since FROM ceeauth_only_passkeys WHERE user_id = $1), (SELECT count(*) FROM ceeauth_recovery_codes WHERE user_id = $1)",
         Args.none().id(user)?,
     )? ?? { return Ok(null); };
+    let app = maybeIntegerAt(borrow r, 0, 0)?;
+    let only = maybeIntegerAt(borrow r, 0, 1)?;
+    if (app.isNull() && only.isNull()) {
+        return Ok(null);
+    }
     return Ok(
-        Some(SecondFactor { since: integerAt(borrow r, 0, 0)?, codesLeft: truncate<u32>(integerAt(borrow r, 0, 1)?) }),
+        Some(SecondFactor { app: app, onlyPasskeys: only, codesLeft: truncate<u32>(integerAt(borrow r, 0, 2)?) }),
     );
 }
 

@@ -1,0 +1,573 @@
+// The rules about passkeys.
+import ceeauth;
+
+fn bytes(n: u8, length: usize) -> Result<Vector<u8>, TestFailure> {
+    var out = Vector<u8>.create();
+    for (i in 0..length) {
+        out.push(n).mapErr((e) => TestFailure.create("out of memory"))?;
+    }
+    return Ok(out);
+}
+
+/// The passkey `n` of `owner`: its id, its credential of 20 bytes and its key are named by the number.
+fn passkeyOf(owner: Id, n: u8, counter: u32) -> Result<Passkey, TestFailure> => Ok(Passkey {
+    id: Id.fromU64(500 + n as u64),
+    user: owner,
+    name: text("My phone")?,
+    credential: bytes(n, 20)?,
+    key: bytes(n, 77)?,
+    counter: counter,
+    synced: true,
+    backedUp: false,
+    createdAt: 1000,
+    usedAt: null,
+});
+
+/// Keeps the challenge `n`, good until 1600.
+async fn ask(store: borrow dyn AuthStore, n: u8, asked: Asked) -> Result<void, TestFailure> =>
+    ok(await store.putChallenge(Challenge { digest: digest(n), asked: asked, expiresAt: 1600 }));
+
+/// Adds `passkeyOf(owner, n, counter)` from the live session `session`, with a link and a challenge of its own.
+async fn addKey(
+    store: borrow dyn AuthStore,
+    owner: Id,
+    email: StringView,
+    session: u8,
+    n: u8,
+    counter: u32,
+) -> Result<void, TestFailure> {
+    Check.isTrue(await give(store, owner, 201, Purpose.AddPasskey, email)?, "a token is kept")?;
+    await ask(store, 202, Asked.Add(owner))?;
+    let added = ok(await store.addPasskey(
+        passkeyOf(owner, n, counter)?,
+        digest(202),
+        Some(digest(201)),
+        digest(session),
+        20,
+        1000,
+    ))?;
+    return Check.isTrue(added == PasskeyAdded.Done, "a passkey is added");
+}
+
+/// What the passkey `n` proves with the challenge `challenge` and the counter `counter`, at 1000.
+fn signed(n: u8, challenge: u8, counter: u32) -> PasskeyProof => PasskeyProof {
+    passkey: Id.fromU64(500 + n as u64),
+    challenge: digest(challenge),
+    counter: counter,
+    backedUp: true,
+    now: 1000,
+};
+
+async fn count(store: borrow dyn AuthStore, owner: Id) -> Result<u64, TestFailure> =>
+    Ok(ok(await store.passkeysOf(owner))?.length as u64);
+
+async fn addedPasskeys(store: borrow dyn AuthStore) -> Result<void, TestFailure> {
+    let a = await add(store, 1, "a@x")?;
+    let b = await add(store, 2, "b@x")?;
+    await open(store, a, 1, 0)?;
+    await open(store, b, 2, 0)?;
+    Check.isFalse(await give(store, a, 10, Purpose.AddPasskey, "other@x")?, "a link goes to the user's address only")?;
+    Check.isTrue(await give(store, a, 10, Purpose.AddPasskey, "a@x")?, "a token is kept")?;
+    Check.isTrue(await give(store, a, 11, Purpose.SecondFactor, "a@x")?, "a token is kept")?;
+    Check.isTrue(await give(store, b, 12, Purpose.AddPasskey, "b@x")?, "a token is kept")?;
+    await ask(store, 20, Asked.Add(a))?;
+    await ask(store, 21, Asked.Confirm(a))?;
+    await ask(store, 22, Asked.LogIn)?;
+    await ask(store, 23, Asked.Add(b))?;
+
+    // Every part of it has to be right.
+    let right = Some(digest(10));
+    let links: [Digest?; 4] = [null, Some(digest(11)), Some(digest(12)), Some(digest(99))];
+    for (link in links) {
+        let r = ok(await store.addPasskey(passkeyOf(a, 1, 0)?, digest(20), link, digest(1), 20, 1000))?;
+        Check.isTrue(r == PasskeyAdded.NeedsLink, "it takes a link for this, of this user")?;
+    }
+    let late = ok(await store.addPasskey(passkeyOf(a, 1, 0)?, digest(20), right, digest(1), 20, 1999))?;
+    Check.isTrue(late == PasskeyAdded.Refused, "a challenge that is over is refused")?;
+    for (challenge in [21u8, 22, 23, 99]) {
+        let r = ok(await store.addPasskey(passkeyOf(a, 1, 0)?, digest(challenge), right, digest(1), 20, 1000))?;
+        Check.isTrue(r == PasskeyAdded.Refused, "it takes a challenge for this, of this user")?;
+    }
+    for (session in [2u8, 99]) {
+        let r = ok(await store.addPasskey(passkeyOf(a, 1, 0)?, digest(20), right, digest(session), 20, 1000))?;
+        Check.isTrue(r == PasskeyAdded.Refused, "and a session of the user")?;
+    }
+    let over = ok(await store.addPasskey(passkeyOf(a, 1, 0)?, digest(20), right, digest(1), 20, 2000))?;
+    Check.isTrue(over == PasskeyAdded.Refused, "that is not over")?;
+    let none = ok(await store.addPasskey(passkeyOf(a, 1, 0)?, digest(20), right, digest(1), 0, 1000))?;
+    Check.isTrue(none == PasskeyAdded.Full, "and room for it")?;
+    Check.equalU64(0, await count(store, a)?)?;
+    Check.isTrue(await good(store, 10, Purpose.AddPasskey, 1000)?, "what is refused uses nothing up")?;
+
+    // One with every value at its edge.
+    var first = passkeyOf(a, 1, 4294967295)?;
+    first.name = text("Zoë's \"key\"; --")?;
+    first.credential = bytes(255, 1023)?;
+    first.key = bytes(0, 600)?;
+    first.synced = false;
+    first.backedUp = true;
+    first.createdAt = 1600000000456;
+    let done = ok(await store.addPasskey(first, digest(20), right, digest(1), 20, 1599))?;
+    Check.isTrue(done == PasskeyAdded.Done, "a passkey is added")?;
+    Check.isFalse(await good(store, 10, Purpose.AddPasskey, 1000)?, "the link is used up")?;
+    Check.isTrue(await good(store, 11, Purpose.SecondFactor, 1000)?, "and no other")?;
+    let kept = ok(await store.passkey(bytes(255, 1023)?.view()))? ?? { return Check.fail("it is found"); };
+    Check.isTrue(kept.id == Id.fromU64(501) && kept.user == a, "it is the user's")?;
+    Check.equalText("Zoë's \"key\"; --", kept.name.view())?;
+    Check.isTrue(kept.credential.view().equals(bytes(255, 1023)?.view()), "its credential is kept")?;
+    Check.isTrue(kept.key.view().equals(bytes(0, 600)?.view()), "and its key")?;
+    Check.isTrue(kept.counter == 4294967295 && !kept.synced && kept.backedUp, "and what it said")?;
+    Check.isTrue(kept.createdAt == 1600000000456 && kept.usedAt.isNull(), "and when")?;
+    Check.isTrue(ok(await store.passkey(bytes(255, 1022)?.view()))?.isNull(), "a part of its name is not its name")?;
+
+    // The challenge and the link are good once.
+    Check.isTrue(await give(store, a, 13, Purpose.AddPasskey, "a@x")?, "a token is kept")?;
+    let again = ok(await store.addPasskey(passkeyOf(a, 2, 0)?, digest(20), Some(digest(13)), digest(1), 20, 1000))?;
+    Check.isTrue(again == PasskeyAdded.Refused, "a challenge is good once")?;
+    await ask(store, 24, Asked.Add(a))?;
+    let used = ok(await store.addPasskey(passkeyOf(a, 2, 0)?, digest(24), right, digest(1), 20, 1000))?;
+    Check.isTrue(used == PasskeyAdded.NeedsLink, "and so is a link")?;
+
+    // An authenticator's name belongs to one user.
+    var same = passkeyOf(b, 3, 0)?;
+    same.credential = bytes(255, 1023)?;
+    let taken = ok(await store.addPasskey(same, digest(23), Some(digest(12)), digest(2), 20, 1000))?;
+    Check.isTrue(taken == PasskeyAdded.Taken, "a passkey of somebody else is not added")?;
+    Check.equalU64(0, await count(store, b)?)?;
+
+    // In the order of their age, and no more than may be.
+    await addKey(store, a, "a@x", 1, 9, 0)?;
+    await addKey(store, a, "a@x", 1, 8, 0)?;
+    let own = ok(await store.passkeysOf(a))?;
+    Check.isTrue(own.length == 3 && own[2].id == Id.fromU64(501), "the oldest is first")?;
+    Check.isTrue(own[0].id == Id.fromU64(508) && own[1].id == Id.fromU64(509), "and then by name")?;
+    await ask(store, 25, Asked.Add(a))?;
+    Check.isTrue(await give(store, a, 14, Purpose.AddPasskey, "a@x")?, "a token is kept")?;
+    let full = ok(await store.addPasskey(passkeyOf(a, 4, 0)?, digest(25), Some(digest(14)), digest(1), 3, 1000))?;
+    Check.isTrue(full == PasskeyAdded.Full, "three are as many as may be")?;
+
+    // Names, and whose they are.
+    Check.isTrue(ok(await store.renamePasskey(a, Id.fromU64(508), "Laptop"))?, "it gets another name")?;
+    Check.isFalse(ok(await store.renamePasskey(b, Id.fromU64(508), "Mine"))?, "but not from another user")?;
+    Check.isFalse(ok(await store.renamePasskey(a, Id.fromU64(1), "None"))?, "nor does one that is not there")?;
+    let renamed = ok(await store.passkeysOf(a))?;
+    Check.equalText("Laptop", renamed[0].name.view())?;
+    Check.equalText("My phone", renamed[1].name.view())?;
+
+    // What ends a link.
+    Check.isTrue(ok(await store.setPassword(a, 0, "new", null, null))? == Opened.Done, "the password changes")?;
+    Check.isFalse(await good(store, 14, Purpose.AddPasskey, 1000)?, "a new password ends the link")?;
+    Check.isTrue(await good(store, 12, Purpose.AddPasskey, 1000)?, "of this user")?;
+    Check.isTrue(await give(store, b, 40, Purpose.ResetPassword, "b@x")?, "a token is kept")?;
+    Check.isTrue(ok(await store.resetPassword(digest(40), "new", false, 1000))? == Some(b), "the password is reset")?;
+    Check.isFalse(await good(store, 12, Purpose.AddPasskey, 1000)?, "and so does a reset")?;
+    Check.isTrue(await give(store, b, 41, Purpose.AddPasskey, "b@x")?, "a token is kept")?;
+    Check.isTrue(await give(store, b, 42, Purpose.ChangeEmail, "b@x")?, "a token is kept")?;
+    Check.isTrue(await giveWith(store, b, 43, Purpose.VerifyEmail, "b@y", Some(42))?, "a token is kept")?;
+    Check.isTrue(ok(await store.verifyEmail(digest(43), 1000))? == Verified.Done(b), "the address changes")?;
+    Check.isFalse(await good(store, 41, Purpose.AddPasskey, 1000)?, "and so does a new address")?;
+    Check.isTrue(await give(store, b, 44, Purpose.AddPasskey, "b@y")?, "a token is kept")?;
+    Check.isTrue(ok(await store.setDisabled(b, true))?, "the user is disabled")?;
+    return Check.isFalse(await good(store, 44, Purpose.AddPasskey, 1000)?, "and so does disabling");
+}
+
+async fn enterWith(store: borrow dyn AuthStore, owner: Id, n: u8, p: PasskeyProof) -> Result<Opened, TestFailure> =>
+    await enter(store, owner, n, Proof.Passkey(p));
+
+async fn passkeyProofs(store: borrow dyn AuthStore) -> Result<void, TestFailure> {
+    let a = await add(store, 1, "a@x")?;
+    let b = await add(store, 2, "b@x")?;
+    await open(store, a, 1, 0)?;
+    await open(store, b, 2, 0)?;
+    await addKey(store, a, "a@x", 1, 1, 0)?;
+    await addKey(store, a, "a@x", 1, 2, 7)?;
+    await addKey(store, b, "b@x", 2, 3, 0)?;
+    await ask(store, 20, Asked.LogIn)?;
+    await ask(store, 21, Asked.Confirm(a))?;
+    await ask(store, 22, Asked.Add(a))?;
+
+    // A login takes a challenge for a login.
+    for (challenge in [21u8, 22, 99]) {
+        let r = await enterWith(store, a, 3, signed(1, challenge, 0))?;
+        Check.isTrue(r == Opened.BadPasskey, "a login takes a challenge for a login")?;
+    }
+    var late = signed(1, 20, 0);
+    late.now = 1600;
+    Check.isTrue(await enterWith(store, a, 3, late)? == Opened.BadPasskey, "that is not over")?;
+    Check.isTrue(await enterWith(store, a, 3, signed(3, 20, 0))? == Opened.BadPasskey, "and the user's own passkey")?;
+    Check.isTrue(await enterWith(store, a, 3, signed(9, 20, 0))? == Opened.BadPasskey, "that is there")?;
+    let epoch = ok(await store.createSession(visit(a, 3)?, 1, Proof.Passkey(signed(1, 20, 0))))?;
+    Check.isTrue(epoch == Opened.Refused, "another epoch opens nothing")?;
+    Check.isFalse(await live(store, 3, 1000)?, "nothing is opened")?;
+    var last = signed(1, 20, 0);
+    last.now = 1599;
+    Check.isTrue(await enterWith(store, a, 3, last)? == Opened.Done, "a passkey logs in")?;
+    Check.isTrue(await live(store, 3, 1000)?, "the session is open")?;
+    Check.isTrue(await enterWith(store, a, 4, signed(1, 20, 0))? == Opened.BadPasskey, "a challenge is good once")?;
+    let used = ok(await store.passkeysOf(a))?;
+    Check.isTrue(used[0].usedAt == Some(1599) && used[0].backedUp, "its use is noted")?;
+    Check.isTrue(used[1].usedAt.isNull() && !used[1].backedUp, "and no other's")?;
+
+    // The counter. Without one, 0 is good for ever.
+    await ask(store, 23, Asked.LogIn)?;
+    Check.isTrue(await enterWith(store, a, 5, signed(1, 23, 0))? == Opened.Done, "0 after 0 is no counter")?;
+    await ask(store, 24, Asked.LogIn)?;
+    for (counter in [7u32, 6, 0]) {
+        let r = await enterWith(store, a, 6, signed(2, 24, counter))?;
+        Check.isTrue(r == Opened.CopiedPasskey, "a counter goes up")?;
+    }
+    Check.isTrue(await enterWith(store, a, 6, signed(2, 24, 8))? == Opened.Done, "8 after 7 is right")?;
+    await ask(store, 25, Asked.LogIn)?;
+    Check.isTrue(await enterWith(store, a, 7, signed(2, 25, 8))? == Opened.CopiedPasskey, "8 is what it is now")?;
+    Check.isTrue(
+        await enterWith(store, a, 7, signed(2, 25, 4294967295))? == Opened.Done,
+        "it goes as far as it goes",
+    )?;
+    await ask(store, 26, Asked.LogIn)?;
+    Check.isTrue(await enterWith(store, a, 8, signed(1, 26, 5))? == Opened.Done, "one may begin to count")?;
+
+    // It is enough for a user with a second factor, and uses no code up.
+    await turnedOn(store, b, "b@x", 2, 30)?;
+    await ask(store, 27, Asked.LogIn)?;
+    Check.isTrue(await enterWith(store, b, 9, signed(3, 27, 0))? == Opened.Done, "no code is asked for")?;
+    Check.equalU64(3, await left(store, b)? as u64)?;
+    Check.isTrue(await enter(store, b, 10, Proof.Password)? == Opened.NeedsCode, "a password still needs one")?;
+    // Nor does that user need a link for another passkey.
+    await ask(store, 28, Asked.Add(b))?;
+    let more = ok(await store.addPasskey(passkeyOf(b, 4, 0)?, digest(28), null, digest(9), 20, 1000))?;
+    Check.isTrue(more == PasskeyAdded.Done, "a second factor is as good as a link")?;
+
+    // Challenges that are over go, and disabling a user ends theirs.
+    await ask(store, 29, Asked.Confirm(a))?;
+    await ask(store, 34, Asked.Confirm(b))?;
+    Check.isTrue(ok(await store.setDisabled(a, true))? && ok(await store.setDisabled(a, false))?, "off and on")?;
+    let again = ok(await store.createSession(visit(a, 40)?, 1, Proof.Password))?;
+    Check.isTrue(again == Opened.Done, "a session opens")?;
+    let ended = ok(await store.renewSession(renewal(40, 41, 1000), Proof.Passkey(signed(1, 29, 6))))?;
+    Check.isTrue(ended == Opened.BadPasskey, "disabling ends a challenge")?;
+    let theirs = ok(await store.renewSession(renewal(9, 45, 1000), Proof.Passkey(signed(3, 34, 0))))?;
+    Check.isTrue(theirs == Opened.Done, "of that user")?;
+    await ask(store, 30, Asked.LogIn)?;
+    let _ = ok(await store.purge(1599))?;
+    let kept = ok(await store.createSession(visit(a, 42)?, 1, Proof.Passkey(signed(1, 30, 6))))?;
+    Check.isTrue(kept == Opened.Done, "a challenge stays until its time is over")?;
+    await ask(store, 31, Asked.LogIn)?;
+    let _ = ok(await store.purge(1600))?;
+    let gone = ok(await store.createSession(visit(a, 43)?, 1, Proof.Passkey(signed(1, 31, 7))))?;
+    Check.isTrue(gone == Opened.BadPasskey, "and then goes")?;
+
+    // A disabled user's passkey opens nothing, and a user who is deleted takes theirs along.
+    await ask(store, 32, Asked.LogIn)?;
+    Check.isTrue(ok(await store.setDisabled(a, true))?, "the user is disabled")?;
+    let off = ok(await store.createSession(visit(a, 44)?, 2, Proof.Passkey(signed(1, 32, 9))))?;
+    Check.isTrue(off == Opened.Refused, "a disabled user is not logged in")?;
+    Check.equalU64(2, await count(store, a)?)?;
+    await ask(store, 33, Asked.Add(b))?;
+    Check.isTrue(ok(await store.deleteUser(b))? == Change.Done, "a user with passkeys is deleted")?;
+    Check.isTrue(ok(await store.passkey(bytes(3, 20)?.view()))?.isNull(), "and they with them")?;
+    return Check.equalU64(2, await count(store, a)?);
+}
+
+async fn passkeySessions(store: borrow dyn AuthStore) -> Result<void, TestFailure> {
+    let a = await add(store, 1, "a@x")?;
+    let b = await add(store, 2, "b@x")?;
+    await open(store, a, 1, 0)?;
+    await open(store, b, 2, 0)?;
+    await addKey(store, a, "a@x", 1, 1, 0)?;
+    await addKey(store, b, "b@x", 2, 2, 0)?;
+    await ask(store, 20, Asked.LogIn)?;
+    await ask(store, 21, Asked.Confirm(a))?;
+    await ask(store, 22, Asked.Confirm(b))?;
+
+    // Renewing a session, and changing a password, take a challenge for this user.
+    for (challenge in [20u8, 22, 99]) {
+        let proof = Proof.Passkey(signed(1, challenge, 0));
+        let r = ok(await store.renewSession(renewal(1, 3, 1100), proof))?;
+        Check.isTrue(r == Opened.BadPasskey, "a session is renewed with a challenge for its user")?;
+        let c = ok(await store.setPassword(a, 0, "new", Some(renewal(1, 3, 1100)), Some(proof)))?;
+        Check.isTrue(c == Opened.BadPasskey, "and so is a password changed")?;
+    }
+    let hers = ok(await store.renewSession(renewal(1, 3, 1100), Proof.Passkey(signed(2, 21, 0))))?;
+    Check.isTrue(hers == Opened.BadPasskey, "another user's passkey is not right")?;
+    Check.isTrue(await live(store, 1, 1100)?, "nothing has changed")?;
+    let gone = ok(await store.renewSession(renewal(9, 3, 1100), Proof.Passkey(signed(1, 21, 0))))?;
+    Check.isTrue(gone == Opened.Refused, "nor is a session renewed that is not there")?;
+    let done = ok(await store.renewSession(renewal(1, 3, 1100), Proof.Passkey(signed(1, 21, 0))))?;
+    Check.isTrue(done == Opened.Done, "a passkey renews a session")?;
+    let s = ok(await store.session(digest(3), 1100))? ?? { return Check.fail("the session has its new token"); };
+    Check.equalI64(1100, s.authenticatedAt)?;
+    let twice = ok(await store.setPassword(
+        a,
+        0,
+        "new",
+        Some(renewal(3, 4, 1200)),
+        Some(Proof.Passkey(signed(1, 21, 0))),
+    ))?;
+    Check.isTrue(twice == Opened.BadPasskey, "a challenge is good once")?;
+    await ask(store, 23, Asked.Confirm(a))?;
+    let changed = ok(await store.setPassword(
+        a,
+        0,
+        "new",
+        Some(renewal(3, 4, 1200)),
+        Some(Proof.Passkey(signed(1, 23, 0))),
+    ))?;
+    Check.isTrue(changed == Opened.Done && await live(store, 4, 1200)?, "a passkey changes the password")?;
+    hasHash(borrow await user(store, a)?, "new")?;
+
+    // Removing one.
+    Check.isTrue(ok(await store.createSession(visit(a, 5)?, 1, Proof.Password))? == Opened.Done, "a session opens")?;
+    let mine = Id.fromU64(501);
+    Check.isTrue(ok(await store.removePasskey(b, mine, null))? == PasskeyRemoved.Missing, "not from another user")?;
+    Check.isTrue(await live(store, 2, 1000)?, "what is refused ends no session")?;
+    await ask(store, 24, Asked.LogIn)?;
+    let removed = ok(await store.removePasskey(a, mine, Some(digest(4))))?;
+    Check.isTrue(removed == PasskeyRemoved.Done, "a passkey is removed")?;
+    Check.isTrue(ok(await store.removePasskey(a, mine, null))? == PasskeyRemoved.Missing, "once")?;
+    Check.isTrue(await live(store, 4, 1200)? && !await live(store, 5, 1200)?, "every other session ends")?;
+    Check.isTrue(await live(store, 2, 1000)?, "of this user")?;
+    let after = ok(await store.createSession(visit(a, 6)?, 1, Proof.Passkey(signed(1, 24, 0))))?;
+    Check.isTrue(after == Opened.BadPasskey, "it opens nothing any more")?;
+    Check.isTrue(await count(store, a)? == 0 && await count(store, b)? == 1, "the other user's is there")?;
+
+    // A reset keeps them, unless it is told not to.
+    await addKey(store, a, "a@x", 4, 5, 0)?;
+    Check.isTrue(await give(store, b, 50, Purpose.ResetPassword, "b@x")?, "a token is kept")?;
+    let wrong = ok(await store.resetPassword(digest(99), "new", true, 1000))?;
+    Check.isTrue(wrong.isNull() && await count(store, b)? == 1, "a wrong token removes nothing")?;
+    Check.isTrue(ok(await store.resetPassword(digest(50), "new", false, 1000))? == Some(b), "the password is reset")?;
+    Check.equalU64(1, await count(store, b)?)?;
+    Check.isTrue(await give(store, b, 51, Purpose.ResetPassword, "b@x")?, "a token is kept")?;
+    Check.isTrue(ok(await store.resetPassword(digest(51), "new", true, 1000))? == Some(b), "the password is reset")?;
+    return Check.isTrue(await count(store, b)? == 0 && await count(store, a)? == 1, "they go, and no others do");
+}
+
+async fn onlyPasskeys(store: borrow dyn AuthStore) -> Result<void, TestFailure> {
+    let a = await add(store, 1, "a@x")?;
+    let b = await add(store, 2, "b@x")?;
+    await open(store, a, 1, 0)?;
+    await open(store, a, 2, 0)?;
+    await open(store, b, 3, 0)?;
+    await addKey(store, a, "a@x", 1, 1, 0)?;
+    await addKey(store, b, "b@x", 3, 2, 0)?;
+    let codes = [digest(30), digest(31)];
+    await ask(store, 20, Asked.LogIn)?;
+    await ask(store, 21, Asked.Confirm(a))?;
+    await ask(store, 22, Asked.Confirm(b))?;
+
+    // It takes a passkey, so that nobody turns it on who cannot use one.
+    for (challenge in [20u8, 22, 99]) {
+        let r = ok(await store.requirePasskeys(a, codes[..], renewal(1, 4, 1100), signed(1, challenge, 0)))?;
+        Check.isTrue(r == Opened.BadPasskey, "it takes a challenge for this user")?;
+    }
+    let hers = ok(await store.requirePasskeys(a, codes[..], renewal(1, 4, 1100), signed(2, 21, 0)))?;
+    Check.isTrue(hers == Opened.BadPasskey, "and a passkey of theirs")?;
+    for (session in [3u8, 99]) {
+        let r = ok(await store.requirePasskeys(a, codes[..], renewal(session, 4, 1100), signed(1, 21, 0)))?;
+        Check.isTrue(r == Opened.Refused, "and a session of theirs")?;
+    }
+    let over = ok(await store.requirePasskeys(a, codes[..], renewal(1, 4, 2000), signed(1, 21, 0)))?;
+    Check.isTrue(over == Opened.Refused, "that is not over")?;
+    Check.isTrue(ok(await store.secondFactor(a))?.isNull(), "nothing is on yet")?;
+    Check.isTrue(await live(store, 1, 1100)? && await live(store, 2, 1100)?, "and nothing has ended")?;
+    let on = ok(await store.requirePasskeys(a, codes[..], renewal(1, 4, 1100), signed(1, 21, 0)))?;
+    Check.isTrue(on == Opened.Done, "it is on")?;
+    let f = ok(await store.secondFactor(a))? ?? { return Check.fail("it is there"); };
+    Check.isTrue(f.app.isNull() && f.onlyPasskeys == Some(1100) && f.codesLeft == 2, "with what was given")?;
+    let kept = ok(await store.session(digest(4), 1100))? ?? { return Check.fail("the session has its new token"); };
+    Check.isTrue(kept.id == Id.fromU64(1) && kept.authenticatedAt == 1100, "it is the one that was named")?;
+    Check.isFalse(await live(store, 1, 1100)? || await live(store, 2, 1100)?, "the others are over")?;
+    Check.isTrue(await live(store, 3, 1100)?, "another user's session stays")?;
+    Check.isTrue(ok(await store.secondFactor(b))?.isNull(), "and so does their password")?;
+    Check.isTrue(await enter(store, b, 5, Proof.Password)? == Opened.Done, "which logs them in")?;
+
+    // A password is not enough, nor with a code of an app.
+    Check.isTrue(await enter(store, a, 6, Proof.Password)? == Opened.NeedsPasskey, "a password is not enough")?;
+    Check.isTrue(await enter(store, a, 6, Proof.Code(101))? == Opened.NeedsPasskey, "nor is a code")?;
+    let bare = ok(await store.renewSession(renewal(4, 6, 1200), Proof.Password))?;
+    Check.isTrue(bare == Opened.NeedsPasskey, "nor to renew a session")?;
+    await drafted(store, a, "a@x", 9)?;
+    let app = ok(await store.turnOnSecondFactor(a, sealed(9), 100, codes[..], renewal(4, 7, 1200)))?;
+    Check.isTrue(app, "an app is set up beside it")?;
+    let both = ok(await store.secondFactor(a))? ?? { return Check.fail("both are there"); };
+    Check.isTrue(both.app == Some(1200) && both.onlyPasskeys == Some(1100) && both.codesLeft == 2, "both are on")?;
+    Check.isTrue(await enter(store, a, 6, Proof.Code(101))? == Opened.NeedsPasskey, "the app's codes log nobody in")?;
+    Check.isTrue(ok(await store.dropSecondFactor(a, Some(FactorPart.App)))?, "the app goes")?;
+    Check.isFalse(ok(await store.dropSecondFactor(a, Some(FactorPart.App)))?, "once")?;
+    Check.isTrue(await enter(store, a, 6, Proof.Password)? == Opened.NeedsPasskey, "a password is not enough yet")?;
+    Check.equalU64(2, await left(store, a)? as u64)?;
+    Check.isTrue(await enter(store, a, 6, Proof.Recovery(digest(30)))? == Opened.Done, "a recovery code is good")?;
+    Check.isTrue(await enter(store, a, 8, Proof.Recovery(digest(30)))? == Opened.BadCode, "once")?;
+    Check.isTrue(ok(await store.replaceRecoveryCodes(a, ([digest(35)])[..]))?, "there are others")?;
+    Check.isTrue(await enterWith(store, a, 8, signed(1, 20, 0))? == Opened.Done, "a passkey logs in")?;
+
+    // What was proven is more than a link shows.
+    Check.isTrue(await giveWith(store, a, 50, Purpose.VerifyEmail, "new@x", null)?, "a new address needs no link")?;
+    await ask(store, 23, Asked.Add(a))?;
+    let more = ok(await store.addPasskey(passkeyOf(a, 3, 0)?, digest(23), null, digest(8), 20, 1000))?;
+    Check.isTrue(more == PasskeyAdded.Done, "nor does another passkey")?;
+
+    // The mailbox does not turn it off, nor take the passkeys away. The last one stays.
+    Check.isTrue(await give(store, a, 51, Purpose.ResetPassword, "a@x")?, "a token is kept")?;
+    Check.isTrue(ok(await store.resetPassword(digest(51), "new", true, 1000))? == Some(a), "the password is reset")?;
+    Check.equalU64(2, await count(store, a)?)?;
+    let still = ok(await store.createSession(visit(a, 9)?, 1, Proof.Password))?;
+    Check.isTrue(still == Opened.NeedsPasskey, "a password is not enough")?;
+    let first = ok(await store.removePasskey(a, Id.fromU64(501), null))?;
+    Check.isTrue(first == PasskeyRemoved.Done, "one of two is removed")?;
+    await ask(store, 24, Asked.LogIn)?;
+    let other = ok(await store.createSession(visit(a, 9)?, 1, Proof.Passkey(signed(3, 24, 0))))?;
+    Check.isTrue(other == Opened.Done, "the other one logs in")?;
+    let last = ok(await store.removePasskey(a, Id.fromU64(503), null))?;
+    Check.isTrue(last == PasskeyRemoved.LastOne && await live(store, 9, 1000)?, "it is not removed")?;
+
+    // On again, with other codes, and off.
+    await ask(store, 25, Asked.Confirm(a))?;
+    let again = ok(await store.requirePasskeys(a, ([digest(40)])[..], renewal(9, 10, 1000), signed(3, 25, 0)))?;
+    Check.isTrue(again == Opened.Done && await left(store, a)? == 1, "it gives other codes")?;
+    let c = await add(store, 3, "c@x")?;
+    await open(store, c, 30, 0)?;
+    await addKey(store, c, "c@x", 30, 7, 0)?;
+    await ask(store, 37, Asked.Confirm(c))?;
+    let theirs = ok(await store.requirePasskeys(c, ([digest(41)])[..], renewal(30, 31, 1000), signed(7, 37, 0)))?;
+    Check.isTrue(theirs == Opened.Done, "another user turns it on")?;
+    Check.isTrue(ok(await store.dropSecondFactor(a, Some(FactorPart.OnlyPasskeys)))?, "it is turned off")?;
+    Check.isFalse(ok(await store.dropSecondFactor(a, Some(FactorPart.OnlyPasskeys)))?, "once")?;
+    Check.isTrue(ok(await store.secondFactor(a))?.isNull(), "and nothing is left")?;
+    Check.isTrue(await enter(store, c, 32, Proof.Password)? == Opened.NeedsPasskey, "of that user")?;
+    let password = ok(await store.createSession(visit(a, 11)?, 1, Proof.Password))?;
+    Check.isTrue(password == Opened.Done, "a password is enough again")?;
+    let code = ok(await store.createSession(visit(a, 12)?, 1, Proof.Recovery(digest(40))))?;
+    Check.isTrue(code == Opened.BadCode, "the recovery codes are gone")?;
+    Check.isTrue(ok(await store.removePasskey(a, Id.fromU64(503), null))? == PasskeyRemoved.Done, "the last one goes")?;
+
+    // An app keeps the codes when a password is allowed again, and an application may turn all of it off.
+    await turnedOn(store, b, "b@x", 3, 60)?;
+    await ask(store, 26, Asked.Confirm(b))?;
+    let hard = ok(await store.requirePasskeys(b, codes[..], renewal(3, 13, 1000), signed(2, 26, 0)))?;
+    Check.isTrue(hard == Opened.Done && await left(store, b)? == 2, "it is on beside an app")?;
+    Check.isTrue(ok(await store.dropSecondFactor(b, Some(FactorPart.OnlyPasskeys)))?, "it is turned off")?;
+    Check.isTrue(await enter(store, b, 14, Proof.Password)? == Opened.NeedsCode, "the app is asked for again")?;
+    Check.isTrue(await enter(store, b, 14, Proof.Code(101))? == Opened.Done, "and its codes log in")?;
+    Check.equalU64(2, await left(store, b)? as u64)?;
+    await ask(store, 27, Asked.Confirm(b))?;
+    let more2 = ok(await store.requirePasskeys(b, codes[..], renewal(13, 15, 1000), signed(2, 27, 0)))?;
+    Check.isTrue(more2 == Opened.Done, "it is on again")?;
+    Check.isTrue(ok(await store.dropSecondFactor(b, null))?, "all of it is turned off")?;
+    Check.isTrue(ok(await store.secondFactor(b))?.isNull(), "nothing is left")?;
+    Check.equalU64(1, await count(store, b)?)?;
+    await ask(store, 28, Asked.Confirm(b))?;
+    let end = ok(await store.requirePasskeys(b, codes[..], renewal(15, 16, 1000), signed(2, 28, 0)))?;
+    Check.isTrue(end == Opened.Done, "it is on again")?;
+    Check.isTrue(ok(await store.deleteUser(b))? == Change.Done, "and the user is deleted")?;
+    let _ = await add(store, 2, "b@x")?;
+    return Check.isTrue(await enter(store, b, 17, Proof.Password)? == Opened.Done, "one who comes back starts anew");
+}
+
+/// What several callers do at once.
+enum Rush {
+    LogIn,
+    Count,
+    Add,
+}
+
+async fn rushed(store: borrow Box<dyn AuthStore + Send + Share>, what: Rush) -> Result<u64, TestFailure> {
+    let won = AtomicU64.create(0);
+    let count = borrow won;
+    let a = Id.fromU64(1);
+    await Async.scope(TestFailure.create("out of memory"), (s) => {
+        for (n in 0..8u8) {
+            s.spawnSend(async move () => {
+                let got = match (what) {
+                    Rush.LogIn => await enterWith(store, a, 100 + n, signed(1, 20, 0))? == Opened.Done,
+                    // Each with a challenge of its own, and the same count.
+                    Rush.Count => await enterWith(store, a, 110 + n, signed(2, 30 + n, 1))? == Opened.Done,
+                    Rush.Add => ok(await store.addPasskey(
+                        passkeyOf(a, 40 + n, 0)?,
+                        digest(40 + n),
+                        Some(digest(21)),
+                        digest(1),
+                        20,
+                        1000,
+                    ))? == PasskeyAdded.Done,
+                };
+                if (got) {
+                    let _ = count.fetchAdd(1);
+                }
+                return Ok();
+            });
+        }
+    })?;
+    return Ok(won.load());
+}
+
+async fn passkeyRaces(store: borrow Box<dyn AuthStore + Send + Share>) -> Result<void, TestFailure> {
+    let a = await add(store, 1, "a@x")?;
+    await open(store, a, 1, 0)?;
+    await addKey(store, a, "a@x", 1, 1, 0)?;
+    await addKey(store, a, "a@x", 1, 2, 0)?;
+    await ask(store, 20, Asked.LogIn)?;
+    for (n in 0..8u8) {
+        await ask(store, 30 + n, Asked.LogIn)?;
+        await ask(store, 40 + n, Asked.Add(a))?;
+    }
+    Check.isTrue(await give(store, a, 21, Purpose.AddPasskey, "a@x")?, "a token is kept")?;
+    Check.equalU64(1, await rushed(store, Rush.LogIn)?)?;
+    Check.equalU64(1, await rushed(store, Rush.Count)?)?;
+    Check.equalU64(1, await rushed(store, Rush.Add)?)?;
+
+    // Logins with a passkey while it is removed, and with the password while it stops being enough: none is left open.
+    let b = await add(store, 2, "b@x")?;
+    await open(store, b, 2, 0)?;
+    await addKey(store, b, "b@x", 2, 3, 0)?;
+    for (n in 0..8u8) {
+        await ask(store, 50 + n, Asked.LogIn)?;
+    }
+    await Async.scope(TestFailure.create("out of memory"), (s) => {
+        for (n in 0..8u8) {
+            s.spawnSend(async move () => {
+                if (n == 4) {
+                    let gone = ok(await store.removePasskey(b, Id.fromU64(503), Some(digest(2))))?;
+                    Check.isTrue(gone == PasskeyRemoved.Done, "it is removed")?;
+                } else {
+                    let _ = await enterWith(store, b, 60 + n, signed(3, 50 + n, 0))?;
+                }
+                return Ok();
+            });
+        }
+    })?;
+    let one = ok(await store.sessionsOf(b, 1000))?;
+    Check.isTrue(one.length == 1 && one[0].token == digest(2), "only the session that removed it is open")?;
+    await addKey(store, b, "b@x", 2, 3, 0)?;
+    await ask(store, 58, Asked.Confirm(b))?;
+    await Async.scope(TestFailure.create("out of memory"), (s) => {
+        for (n in 0..8u8) {
+            s.spawnSend(async move () => {
+                if (n == 4) {
+                    let codes = [digest(80)];
+                    let on = ok(await store.requirePasskeys(b, codes[..], renewal(2, 3, 1000), signed(3, 58, 0)))?;
+                    Check.isTrue(on == Opened.Done, "a password stops being enough")?;
+                } else {
+                    let _ = await enter(store, b, 70 + n, Proof.Password)?;
+                }
+                return Ok();
+            });
+        }
+    })?;
+    let open = ok(await store.sessionsOf(b, 1000))?;
+    Check.isTrue(open.length == 1 && open[0].token == digest(3), "only the session that turned it on is open")?;
+
+    // Two passkeys removed at once, of a user whom only a passkey logs in: one of them stays.
+    await ask(store, 59, Asked.Add(b))?;
+    let second = ok(await store.addPasskey(passkeyOf(b, 4, 0)?, digest(59), null, digest(3), 20, 1000))?;
+    Check.isTrue(second == PasskeyAdded.Done, "there are two")?;
+    await Async.scope(TestFailure.create("out of memory"), (s) => {
+        for (n in [503u64, 504]) {
+            s.spawnSend(async move () => {
+                let _ = ok(await store.removePasskey(b, Id.fromU64(n), Some(digest(3))))?;
+                return Ok();
+            });
+        }
+    })?;
+    return Check.equalU64(1, await count(store, b)?);
+}

@@ -60,6 +60,8 @@ public enum LoginResult {
     /// The password is right, and codes from the app are not taken any more, after too many wrong ones or because the
     /// application lost its key. A recovery code is.
     CodesStopped,
+    /// The password is right, and only a passkey logs this user in: `askPasskey`, or a recovery code with the password.
+    NeedsPasskey,
 }
 
 /// What a request for a mail did.
@@ -77,7 +79,8 @@ public enum MailResult {
     LoginAgain,
     /// For `changeEmail`: it takes a link of `requestEmailChange`, and this is none, or it was used or is too old.
     NeedsLink,
-    /// For `requestSecondFactor`: the application has no key for it (`Auth.withSecondFactor`).
+    /// For `requestSecondFactor` and `requestPasskey`: the application has not set it up (`Auth.withSecondFactor`,
+    /// `Auth.withPasskeys`).
     NotSetUp,
 }
 
@@ -100,8 +103,60 @@ public enum PasswordResult {
     NeedsCode,
     WrongCode,
     CodesStopped,
+    NeedsPasskey,
     /// There is no such session.
     NoSession,
+}
+
+/// What a call about passkeys did.
+public enum PasskeyResult<T> {
+    Done(T),
+    /// There is no such session.
+    NoSession,
+    /// The user has to prove who they are first, with `confirmLogin` or `confirmWithPasskey`.
+    LoginAgain,
+    /// It takes a link of `requestPasskey`, and this is none, or it was used or is too old.
+    NeedsLink,
+    /// The answer is not right, or came too late, or was used before, or the passkey is there already.
+    Refused,
+    /// The user has `AuthSettings.passkeysMost`.
+    Full,
+    /// It is the last one, and only a passkey logs the user in.
+    LastOne,
+    /// The user has no such passkey, or none at all.
+    Missing,
+    /// This cannot be a passkey's name: it is empty, or has line breaks or the like in it.
+    BadName,
+    /// Too many tries from this client: one may be made after so many milliseconds.
+    Wait(u64),
+    /// The application has not set passkeys up (`Auth.withPasskeys`).
+    NotSetUp,
+}
+
+/// What a page asks the browser with, which asks the passkey. Bytes are in base64url.
+public struct PasskeyQuestion {
+    /// The bytes to sign.
+    public challenge: String;
+    /// Until when an answer is taken.
+    public expiresAt: i64;
+    /// The authenticator's names of the user's passkeys: one of these is to answer, or, to add another one, none of them.
+    /// Empty when logging in, where nobody has said who they are.
+    public known: Vector<String>;
+    /// To add one: whose it will be, for the authenticator to keep, and the address, for it to show.
+    public user: String;
+    public email: String;
+}
+
+/// The site, and what reads its passkeys' answers.
+struct Passkeys {
+    site: PasskeySite;
+    reader: Box<dyn PasskeyReader + Send + Share>;
+}
+
+/// A passkey that has signed what it was asked to.
+struct Shown {
+    user: Id;
+    proof: PasskeyProof;
 }
 
 /// What a call about the second factor did.
@@ -144,6 +199,7 @@ public struct FactorTurnedOn {
 enum Second {
     Proven(Proof),
     NeedsCode,
+    NeedsPasskey,
     WrongCode,
     CodesStopped,
     Wait(u64),
@@ -201,6 +257,7 @@ public struct Auth {
     private clock: Box<dyn TimeSource + Send + Share>;
     private issuer: String;
     private keys: Vector<SecretKey>;
+    private passkeySetup: Passkeys?;
 }
 
 impl Auth {
@@ -230,6 +287,7 @@ impl Auth {
         clock: clock,
         issuer: String.create(),
         keys: Vector<SecretKey>.create(),
+        passkeySetup: null,
     };
 
     /// These flows, with a second factor for whoever turns it on. `issuer` is the site's name, as the app will show it.
@@ -241,6 +299,19 @@ impl Auth {
         a.keys = keys;
         return a;
     }
+
+    /// These flows, with passkeys at `site` for whoever adds one. `ceeauth_passkey` has a `reader`.
+    public fn withPasskeys(this, site: PasskeySite, reader: Box<dyn PasskeyReader + Send + Share>) -> Auth {
+        var a = this;
+        a.passkeySetup = Some(Passkeys { site: site, reader: reader });
+        return a;
+    }
+
+    /// The site that passkeys are for; null without `withPasskeys`.
+    public fn passkeySite(borrow this) -> borrow PasskeySite? => match (borrow this.passkeySetup) {
+        Some(p) => Some(borrow p.site),
+        null => null,
+    };
 
     /// The store, for what has no flow: organisations, disabling a user, purging.
     public fn store(borrow this) -> borrow Box<dyn AuthStore + Send + Share> => borrow this.accounts;
@@ -311,7 +382,14 @@ impl Auth {
         let unfinished = user.passwordHash.isNull() && user.emailVerifiedAt.isNull();
         if (signingUp && !unfinished) {
             await this.mailer.send(
-                Mail { kind: MailKind.AccountExists, to: user.email, token: null, expiresAt: null, codesLeft: null },
+                Mail {
+                    kind: MailKind.AccountExists,
+                    to: user.email,
+                    token: null,
+                    expiresAt: null,
+                    codesLeft: null,
+                    passkey: null,
+                },
             );
             return Ok(MailResult.Sent);
         }
@@ -332,11 +410,14 @@ impl Auth {
     }
 
     /// Chooses the password of the user whom `mailToken` was mailed to, uses the token up, and logs them in. Every other
-    /// session of theirs ends. A user with a second factor is not logged in (`PasswordResult.LogIn`).
+    /// session of theirs ends. A user with a second factor is not logged in (`PasswordResult.LogIn`). Their passkeys
+    /// stay, unless `dropPasskeys` says that somebody else may have added one; those of a user with a second factor stay
+    /// even then.
     public async fn choosePassword(
         borrow this,
         mailToken: StringView,
         password: StringView,
+        dropPasskeys: bool,
         client: borrow Client,
     ) -> Result<PasswordResult, AuthError> {
         let now = this.clock.now();
@@ -353,7 +434,9 @@ impl Auth {
         let hash = (await this.passwords.hash(password)).mapErr(hashing)?;
         // The clock again: a hash may have waited for its turn, and the token ends when it ends.
         let at = this.clock.now();
-        let changed = (await this.accounts.resetPassword(digest, hash.view(), at)).mapErr(stored)?;
+        let changed = (await this.accounts.resetPassword(digest, hash.view(), dropPasskeys, at)).mapErr(
+            stored,
+        )?;
         if (changed.isNull()) {
             return Ok(PasswordResult.Refused);
         }
@@ -366,6 +449,7 @@ impl Auth {
         match (await this.open(borrow user, Proof.Password, client, at)?) {
             Entry.In(login) => { return Ok(PasswordResult.Done(login)); }
             Entry.Not(Opened.NeedsCode) => { return Ok(PasswordResult.LogIn); }
+            Entry.Not(Opened.NeedsPasskey) => { return Ok(PasswordResult.LogIn); }
             Entry.Not(_) => { return Ok(PasswordResult.Refused); }
         }
     }
@@ -828,7 +912,7 @@ impl Auth {
         return Ok(FactorResult.Done(codes));
     }
 
-    /// Turns the second factor off, for a user who logged in recently, which took it. `Off` if there was none.
+    /// Turns the codes from the app off, for a user who logged in recently, which took it. `Off` if there was none.
     public async fn turnOffSecondFactor(
         borrow this,
         token: StringView,
@@ -838,12 +922,519 @@ impl Auth {
         if (!this.isRecent(borrow session)) {
             return Ok(FactorResult.LoginAgain);
         }
-        if (!(await this.accounts.dropSecondFactor(session.user)).mapErr(stored)?) {
+        if (!(await this.accounts.dropSecondFactor(session.user, Some(FactorPart.App))).mapErr(stored)?) {
             return Ok(FactorResult.Off);
         }
         await this.note(EventKind.SecondFactorOff, Some(session.user), client, this.clock.now());
         await this.tellUser(MailKind.SecondFactorOff, session.user)?;
         return Ok(FactorResult.Done(true));
+    }
+
+    // ---- Passkeys
+
+    /// A question for a login page: whoever has a passkey for the site may answer it (`loginWithPasskey`). It says nothing
+    /// about anybody.
+    public async fn askPasskey(
+        borrow this,
+        client: borrow Client,
+    ) -> Result<PasskeyResult<PasskeyQuestion>, AuthError> {
+        if (this.passkeySetup.isNull()) {
+            return Ok(PasskeyResult.NotSetUp);
+        }
+        let now = this.clock.now();
+        let wait = await this.tryAddress("passkey", client, this.settings.passkeysByAddress, now)?;
+        if (wait > 0) {
+            return Ok(PasskeyResult.Wait(wait));
+        }
+        return Ok(PasskeyResult.Done(await this.question(Asked.LogIn, null, now)?));
+    }
+
+    /// Logs in whoever's passkey gave `answer`, the browser's JSON, to a question of `askPasskey`. It takes no password and
+    /// no code, also of a user with a second factor: the passkey has verified its user.
+    public async fn loginWithPasskey(
+        borrow this,
+        answer: Slice<u8>,
+        client: borrow Client,
+    ) -> Result<LoginResult, AuthError> {
+        let now = this.clock.now();
+        let wait = await this.tryAddress("passkey", client, this.settings.passkeysByAddress, now)?;
+        if (wait > 0) {
+            return Ok(LoginResult.Wait(wait));
+        }
+        let shown = match (await this.shown(answer, null, client, now)?) {
+            Some(s) => s,
+            null => { return Ok(LoginResult.Refused); }
+        };
+        let user = match ((await this.accounts.userById(shown.user)).mapErr(stored)?) {
+            Some(u) => u,
+            null => { return Ok(LoginResult.Refused); }
+        };
+        match (await this.open(borrow user, Proof.Passkey(shown.proof), client, now)?) {
+            Entry.In(login) => {
+                await this.note(EventKind.LoggedIn, Some(user.id), client, now);
+                return Ok(LoginResult.Done(login));
+            }
+            Entry.Not(why) => {
+                await this.untaken(borrow user, borrow shown, why, client, now)?;
+                return Ok(LoginResult.Refused);
+            }
+        }
+    }
+
+    /// A question for the passkeys of the user of a session: for `confirmWithPasskey`, `requirePasskeys` and
+    /// `changePasswordWithPasskey`.
+    public async fn askOwnPasskey(
+        borrow this,
+        token: StringView,
+        client: borrow Client,
+    ) -> Result<PasskeyResult<PasskeyQuestion>, AuthError> {
+        if (this.passkeySetup.isNull()) {
+            return Ok(PasskeyResult.NotSetUp);
+        }
+        let now = this.clock.now();
+        let session = match (await this.session(token)?) {
+            Some(s) => s,
+            null => { return Ok(PasskeyResult.NoSession); }
+        };
+        let wait = await this.tryAddress("passkey", client, this.settings.passkeysByAddress, now)?;
+        if (wait > 0) {
+            return Ok(PasskeyResult.Wait(wait));
+        }
+        let asked = await this.question(Asked.Confirm(session.user), Some(session.user), now)?;
+        if (asked.known.length == 0) {
+            return Ok(PasskeyResult.Missing);
+        }
+        return Ok(PasskeyResult.Done(asked));
+    }
+
+    /// Takes a passkey's answer for `confirmLogin`: the session gets a new token, and its login is recent.
+    public async fn confirmWithPasskey(
+        borrow this,
+        token: StringView,
+        answer: Slice<u8>,
+        client: borrow Client,
+    ) -> Result<LoginResult, AuthError> {
+        let now = this.clock.now();
+        let session = match (await this.session(token)?) {
+            Some(s) => s,
+            null => { return Ok(LoginResult.Refused); }
+        };
+        let wait = await this.tryAddress("passkey", client, this.settings.passkeysByAddress, now)?;
+        if (wait > 0) {
+            return Ok(LoginResult.Wait(wait));
+        }
+        let shown = match (await this.shown(answer, Some(session.user), client, now)?) {
+            Some(s) => s,
+            null => { return Ok(LoginResult.Refused); }
+        };
+        let next = newToken()?;
+        let renewal = Renewal { token: session.token, next: Digest.of(next.view().bytes()), now: now };
+        let done = (await this.accounts.renewSession(renewal, Proof.Passkey(shown.proof))).mapErr(stored)?;
+        if (done != Opened.Done) {
+            if ((await this.accounts.userById(session.user)).mapErr(stored)? is Some(user)) {
+                await this.untaken(borrow user, borrow shown, done, client, now)?;
+            }
+            return Ok(LoginResult.Refused);
+        }
+        match (await this.renewed(next, now)?) {
+            Some(login) => { return Ok(LoginResult.Done(login)); }
+            null => { return Ok(LoginResult.Refused); }
+        }
+    }
+
+    /// Changes the password of a user who is logged in, with a passkey's answer in place of the present password. Every
+    /// other session ends, and this one gets a new token.
+    public async fn changePasswordWithPasskey(
+        borrow this,
+        token: StringView,
+        answer: Slice<u8>,
+        password: StringView,
+        client: borrow Client,
+    ) -> Result<PasswordResult, AuthError> {
+        let now = this.clock.now();
+        let session = match (await this.session(token)?) {
+            Some(s) => s,
+            null => { return Ok(PasswordResult.NoSession); }
+        };
+        match (this.unfit(password)) {
+            Some(r) => { return Ok(r); }
+            null => {}
+        }
+        let wait = await this.tryAddress("passkey", client, this.settings.passkeysByAddress, now)?;
+        if (wait > 0) {
+            return Ok(PasswordResult.Wait(wait));
+        }
+        let user = match ((await this.accounts.userById(session.user)).mapErr(stored)?) {
+            Some(u) => u,
+            null => { return Ok(PasswordResult.NoSession); }
+        };
+        // Before a hash is paid for.
+        let shown = match (await this.shown(answer, Some(session.user), client, now)?) {
+            Some(s) => s,
+            null => { return Ok(PasswordResult.Refused); }
+        };
+        let hash = (await this.passwords.hash(password)).mapErr(hashing)?;
+        let next = newToken()?;
+        let at = this.clock.now();
+        let renewal = Renewal { token: session.token, next: Digest.of(next.view().bytes()), now: at };
+        let done = (await this.accounts.setPassword(
+            user.id,
+            user.epoch,
+            hash.view(),
+            Some(renewal),
+            Some(Proof.Passkey(shown.proof)),
+        )).mapErr(stored)?;
+        if (done != Opened.Done) {
+            await this.untaken(borrow user, borrow shown, done, client, now)?;
+            return Ok(PasswordResult.Refused);
+        }
+        await this.note(EventKind.PasswordChanged, Some(user.id), client, now);
+        await this.forget("login to", user.email.view());
+        await this.tell(MailKind.PasswordChanged, user.email.view())?;
+        match (await this.renewed(next, at)?) {
+            Some(login) => { return Ok(PasswordResult.Done(login)); }
+            null => { return Ok(PasswordResult.NoSession); }
+        }
+    }
+
+    /// The passkeys of the user whose session this is, the oldest first.
+    public async fn passkeys(borrow this, token: StringView) -> Result<PasskeyResult<Vector<Passkey>>, AuthError> {
+        let session = match (await this.session(token)?) {
+            Some(s) => s,
+            null => { return Ok(PasskeyResult.NoSession); }
+        };
+        return Ok(PasskeyResult.Done((await this.accounts.passkeysOf(session.user)).mapErr(stored)?));
+    }
+
+    /// Asks for a link to add a passkey with (`beginPasskey`), for a user who logged in recently. It goes to their address:
+    /// with a password alone, somebody could add a passkey of theirs, which a new password does not end. A user with a
+    /// second factor has proven more, and needs none.
+    public async fn requestPasskey(
+        borrow this,
+        token: StringView,
+        client: borrow Client,
+    ) -> Result<MailResult, AuthError> {
+        if (this.passkeySetup.isNull()) {
+            return Ok(MailResult.NotSetUp);
+        }
+        return await this.mailSelf(token, Purpose.AddPasskey, MailKind.AddPasskey, client);
+    }
+
+    /// A question to make a passkey with, for a user who logged in recently, with `link`, the token from a mail of
+    /// `requestPasskey`. The link stays good until `addPasskey` has added one.
+    public async fn beginPasskey(
+        borrow this,
+        token: StringView,
+        link: StringView?,
+        client: borrow Client,
+    ) -> Result<PasskeyResult<PasskeyQuestion>, AuthError> {
+        if (this.passkeySetup.isNull()) {
+            return Ok(PasskeyResult.NotSetUp);
+        }
+        let now = this.clock.now();
+        let session = match (await this.session(token)?) {
+            Some(s) => s,
+            null => { return Ok(PasskeyResult.NoSession); }
+        };
+        if (!this.isRecent(borrow session)) {
+            return Ok(PasskeyResult.LoginAgain);
+        }
+        let wait = await this.tryAddress("passkey", client, this.settings.passkeysByAddress, now)?;
+        if (wait > 0) {
+            return Ok(PasskeyResult.Wait(wait));
+        }
+        // To answer with it before the browser asks the user. `addPasskey` looks again, and is what decides.
+        if ((await this.accounts.secondFactor(session.user)).mapErr(stored)?.isNull()) {
+            let digest = tokenDigest(link ?? "") ?? { return Ok(PasskeyResult.NeedsLink); };
+            let owner = (await this.accounts.tokenOwner(digest, Purpose.AddPasskey, now)).mapErr(stored)?;
+            if (owner != Some(session.user)) {
+                return Ok(PasskeyResult.NeedsLink);
+            }
+        }
+        let asked = await this.question(Asked.Add(session.user), Some(session.user), now)?;
+        if (asked.known.length >= this.settings.passkeysMost as usize) {
+            return Ok(PasskeyResult.Full);
+        }
+        return Ok(PasskeyResult.Done(asked));
+    }
+
+    /// Adds the passkey in `answer`, the browser's JSON, which it made with a question of `beginPasskey`, and calls it
+    /// `name`. `link` is the same as there.
+    public async fn addPasskey(
+        borrow this,
+        token: StringView,
+        link: StringView?,
+        name: StringView,
+        answer: Slice<u8>,
+        client: borrow Client,
+    ) -> Result<PasskeyResult<Passkey>, AuthError> {
+        let now = this.clock.now();
+        let session = match (await this.session(token)?) {
+            Some(s) => s,
+            null => { return Ok(PasskeyResult.NoSession); }
+        };
+        if (!this.isRecent(borrow session)) {
+            return Ok(PasskeyResult.LoginAgain);
+        }
+        let called = passkeyName(name).mapErr(noMemory)? ?? { return Ok(PasskeyResult.BadName); };
+        let read: NewPasskey? = match (borrow this.passkeySetup) {
+            Some(p) => p.reader.made(borrow p.site, answer).mapErr(noMemory)?,
+            null => { return Ok(PasskeyResult.NotSetUp); }
+        };
+        let made = match (read) {
+            Some(m) => m,
+            null => {
+                await this.note(EventKind.PasskeyRefused, Some(session.user), client, now);
+                return Ok(PasskeyResult.Refused);
+            }
+        };
+        let challenge = made.challenge;
+        let passkey = Passkey {
+            id: Id.random().mapErr((e) => AuthError.NoRandom)?,
+            user: session.user,
+            name: called,
+            credential: made.credential,
+            key: made.key,
+            counter: made.counter,
+            synced: made.synced,
+            backedUp: made.backedUp,
+            createdAt: now,
+            usedAt: null,
+        };
+        let kept = passkey.copy().mapErr(noMemory)?;
+        let done = (await this.accounts.addPasskey(
+            kept,
+            challenge,
+            tokenDigest(link ?? ""),
+            session.token,
+            this.settings.passkeysMost,
+            now,
+        )).mapErr(stored)?;
+        match (done) {
+            PasskeyAdded.Done => {}
+            PasskeyAdded.NeedsLink => { return Ok(PasskeyResult.NeedsLink); }
+            PasskeyAdded.Full => { return Ok(PasskeyResult.Full); }
+            _ => {
+                await this.note(EventKind.PasskeyRefused, Some(session.user), client, now);
+                return Ok(PasskeyResult.Refused);
+            }
+        }
+        await this.note(EventKind.PasskeyAdded, Some(session.user), client, now);
+        await this.tellUserOf(MailKind.PasskeyAdded, session.user, passkey.name.view())?;
+        return Ok(PasskeyResult.Done(passkey));
+    }
+
+    /// Gives a passkey of the user of a session another name.
+    public async fn renamePasskey(
+        borrow this,
+        token: StringView,
+        id: Id,
+        name: StringView,
+    ) -> Result<PasskeyResult<bool>, AuthError> {
+        let session = match (await this.session(token)?) {
+            Some(s) => s,
+            null => { return Ok(PasskeyResult.NoSession); }
+        };
+        let called = passkeyName(name).mapErr(noMemory)? ?? { return Ok(PasskeyResult.BadName); };
+        let done = (await this.accounts.renamePasskey(session.user, id, called.view())).mapErr(stored)?;
+        return Ok(if (done) PasskeyResult.Done(true) else PasskeyResult.Missing);
+    }
+
+    /// Removes a passkey of a user who logged in recently. Every other session of theirs ends: the device that is lost may
+    /// be logged in.
+    public async fn removePasskey(
+        borrow this,
+        token: StringView,
+        id: Id,
+        client: borrow Client,
+    ) -> Result<PasskeyResult<bool>, AuthError> {
+        let session = match (await this.session(token)?) {
+            Some(s) => s,
+            null => { return Ok(PasskeyResult.NoSession); }
+        };
+        if (!this.isRecent(borrow session)) {
+            return Ok(PasskeyResult.LoginAgain);
+        }
+        let own = (await this.accounts.passkeysOf(session.user)).mapErr(stored)?;
+        match ((await this.accounts.removePasskey(session.user, id, Some(session.token))).mapErr(stored)?) {
+            PasskeyRemoved.Done => {}
+            PasskeyRemoved.Missing => { return Ok(PasskeyResult.Missing); }
+            PasskeyRemoved.LastOne => { return Ok(PasskeyResult.LastOne); }
+        }
+        await this.note(EventKind.PasskeyRemoved, Some(session.user), client, this.clock.now());
+        for (i in 0..own.length) {
+            if (own[i].id == id) {
+                await this.tellUserOf(MailKind.PasskeyRemoved, session.user, own[i].name.view())?;
+            }
+        }
+        return Ok(PasskeyResult.Done(true));
+    }
+
+    /// From now on only a passkey logs the user of this session in, or a recovery code with the password: what a false page
+    /// can ask for is not enough any more. `answer` is a passkey's, to a question of `askOwnPasskey`. The session gets a new
+    /// token, every other one ends, and the user gets new recovery codes.
+    public async fn requirePasskeys(
+        borrow this,
+        token: StringView,
+        answer: Slice<u8>,
+        client: borrow Client,
+    ) -> Result<PasskeyResult<FactorTurnedOn>, AuthError> {
+        let now = this.clock.now();
+        let session = match (await this.session(token)?) {
+            Some(s) => s,
+            null => { return Ok(PasskeyResult.NoSession); }
+        };
+        let wait = await this.tryAddress("passkey", client, this.settings.passkeysByAddress, now)?;
+        if (wait > 0) {
+            return Ok(PasskeyResult.Wait(wait));
+        }
+        let shown = match (await this.shown(answer, Some(session.user), client, now)?) {
+            Some(s) => s,
+            null => { return Ok(PasskeyResult.Refused); }
+        };
+        let (codes, digests) = recoveryCodes(session.user)?;
+        let next = newToken()?;
+        let renewal = Renewal { token: session.token, next: Digest.of(next.view().bytes()), now: now };
+        let done = (await this.accounts.requirePasskeys(session.user, digests.view(), renewal, shown.proof)).mapErr(
+            stored,
+        )?;
+        if (done != Opened.Done) {
+            if ((await this.accounts.userById(session.user)).mapErr(stored)? is Some(user)) {
+                await this.untaken(borrow user, borrow shown, done, client, now)?;
+            }
+            return Ok(PasskeyResult.Refused);
+        }
+        await this.note(EventKind.OnlyPasskeysOn, Some(session.user), client, now);
+        await this.tellUser(MailKind.OnlyPasskeysOn, session.user)?;
+        match (await this.renewed(next, now)?) {
+            Some(login) => { return Ok(PasskeyResult.Done(FactorTurnedOn { login: login, codes: codes })); }
+            null => { return Ok(PasskeyResult.NoSession); }
+        }
+    }
+
+    /// Lets a password log the user in again, for one who logged in recently, which took a passkey or a recovery code.
+    /// `Off` if it does already.
+    public async fn allowPassword(
+        borrow this,
+        token: StringView,
+        client: borrow Client,
+    ) -> Result<FactorResult<bool>, AuthError> {
+        let session = match (await this.session(token)?) {
+            Some(s) => s,
+            null => { return Ok(FactorResult.NoSession); }
+        };
+        if (!this.isRecent(borrow session)) {
+            return Ok(FactorResult.LoginAgain);
+        }
+        let part = Some(FactorPart.OnlyPasskeys);
+        if (!(await this.accounts.dropSecondFactor(session.user, part)).mapErr(stored)?) {
+            return Ok(FactorResult.Off);
+        }
+        await this.note(EventKind.OnlyPasskeysOff, Some(session.user), client, this.clock.now());
+        await this.tellUser(MailKind.OnlyPasskeysOff, session.user)?;
+        return Ok(FactorResult.Done(true));
+    }
+
+    /// Keeps a new challenge, and says what to ask with it: `user`'s passkeys, or anybody's.
+    async fn question(borrow this, asked: Asked, user: Id?, now: i64) -> Result<PasskeyQuestion, AuthError> {
+        var bytes = [0u8; 32];
+        Random.fill(mut bytes[..]).mapErr((e) => AuthError.NoRandom)?;
+        let until = now + this.settings.challengeMs;
+        let text = base64url(bytes[..]).mapErr(noMemory)?;
+        var question = PasskeyQuestion {
+            challenge: text,
+            expiresAt: until,
+            known: Vector<String>.create(),
+            user: String.create(),
+            email: String.create(),
+        };
+        if (user is Some(id)) {
+            let own = (await this.accounts.passkeysOf(id)).mapErr(stored)?;
+            for (i in 0..own.length) {
+                question.known.push(base64url(own[i].credential.view()).mapErr(noMemory)?).mapErr(noMemory)?;
+            }
+            question.user = base64url(id.bytes[..]).mapErr(noMemory)?;
+            if ((await this.accounts.userById(id)).mapErr(stored)? is Some(u)) {
+                question.email = u.email;
+            }
+        }
+        let kept = Challenge { digest: Digest.of(bytes[..]), asked: asked, expiresAt: until };
+        (await this.accounts.putChallenge(kept)).mapErr(stored)?;
+        return Ok(question);
+    }
+
+    /// The passkey that gave `answer`, if all of it is right but for what only the store knows: whether the challenge is
+    /// good, and the counter. It must be one of `owner`'s; null is a login, where the answer says whose it is.
+    async fn shown(
+        borrow this,
+        answer: Slice<u8>,
+        owner: Id?,
+        client: borrow Client,
+        now: i64,
+    ) -> Result<Shown?, AuthError> {
+        let found = await this.recognised(answer, owner, now)?;
+        if (found.isNull()) {
+            await this.note(EventKind.PasskeyRefused, owner, client, now);
+        }
+        return Ok(found);
+    }
+
+    async fn recognised(borrow this, answer: Slice<u8>, owner: Id?, now: i64) -> Result<Shown?, AuthError> {
+        let on = match (borrow this.passkeySetup) {
+            Some(p) => p,
+            null => { return Ok(null); }
+        };
+        let given = match (on.reader.answered(borrow on.site, answer).mapErr(noMemory)?) {
+            Some(a) => a,
+            null => { return Ok(null); }
+        };
+        let passkey = match ((await this.accounts.passkey(given.credential.view())).mapErr(stored)?) {
+            Some(p) => p,
+            null => { return Ok(null); }
+        };
+        // The authenticator says whose the passkey is. At a login it has to; where the user is known, it may.
+        let says = given.user ?? owner;
+        if (says != Some(passkey.user) || (owner.isSome() && owner != Some(passkey.user))) {
+            return Ok(null);
+        }
+        if (given.synced != passkey.synced || !on.reader.signed(passkey.key.view(), borrow given)) {
+            return Ok(null);
+        }
+        let proof = PasskeyProof {
+            passkey: passkey.id,
+            challenge: given.challenge,
+            counter: given.counter,
+            backedUp: given.backedUp,
+            now: now,
+        };
+        return Ok(Some(Shown { user: passkey.user, proof: proof }));
+    }
+
+    /// Notes why the store did not take a passkey's answer. The user is told of a counter that went back.
+    async fn untaken(
+        borrow this,
+        user: borrow User,
+        shown: borrow Shown,
+        why: Opened,
+        client: borrow Client,
+        now: i64,
+    ) -> Result<void, AuthError> {
+        if (why != Opened.CopiedPasskey) {
+            await this.note(EventKind.PasskeyRefused, Some(user.id), client, now);
+            return Ok();
+        }
+        await this.note(EventKind.PasskeyCopied, Some(user.id), client, now);
+        // Whoever has the copy could else send as many mails as they like.
+        if (await this.tryKey("copied passkey of", user.email.view(), this.settings.mailsByAccount, now)? > 0) {
+            return Ok();
+        }
+        let own = (await this.accounts.passkeysOf(user.id)).mapErr(stored)?;
+        for (i in 0..own.length) {
+            if (own[i].id == shown.proof.passkey) {
+                await this.tellOf(MailKind.PasskeyCopied, user.email.view(), Some(own[i].name.view()))?;
+            }
+        }
+        return Ok();
     }
 
     /// The secret in `sealed`, with whichever key it is.
@@ -864,10 +1455,18 @@ impl Auth {
         client: borrow Client,
         now: i64,
     ) -> Result<Second, AuthError> {
-        if ((await this.accounts.secondFactor(user.id)).mapErr(stored)?.isNull()) {
-            return Ok(Second.Proven(Proof.Password));
+        let only = match ((await this.accounts.secondFactor(user.id)).mapErr(stored)?) {
+            Some(f) => f.onlyPasskeys.isSome(),
+            null => { return Ok(Second.Proven(Proof.Password)); }
+        };
+        let typed = typedCode(user.id, code ?? "");
+        if (only) {
+            match (typed) {
+                Typed.Recovery(digest) => { return Ok(Second.Proven(Proof.Recovery(digest))); }
+                _ => { return Ok(Second.NeedsPasskey); }
+            }
         }
-        let number = match (typedCode(user.id, code ?? "")) {
+        let number = match (typed) {
             Typed.Nothing => { return Ok(Second.NeedsCode); }
             Typed.Recovery(digest) => { return Ok(Second.Proven(Proof.Recovery(digest))); }
             Typed.Other => {
@@ -902,6 +1501,7 @@ impl Auth {
         await this.forget("login to", user.email.view());
         match (proof) {
             Proof.Password => {}
+            Proof.Passkey(_) => {}
             Proof.Code(_) => { await this.forget("code of", user.email.view()); }
             Proof.Recovery(_) => {
                 await this.note(EventKind.RecoveryCodeUsed, Some(user.id), client, now);
@@ -911,7 +1511,14 @@ impl Auth {
                 };
                 if (user.email.clone() is Ok(to)) {
                     await this.mailer.send(
-                        Mail { kind: MailKind.RecoveryCodeUsed, to: to, token: null, expiresAt: null, codesLeft: left },
+                        Mail {
+                            kind: MailKind.RecoveryCodeUsed,
+                            to: to,
+                            token: null,
+                            expiresAt: null,
+                            codesLeft: left,
+                            passkey: null,
+                        },
                     );
                 }
             }
@@ -922,6 +1529,7 @@ impl Auth {
     async fn unproven(borrow this, user: borrow User, why: Opened, client: borrow Client, now: i64) -> Second? {
         match (why) {
             Opened.NeedsCode => { return Some(Second.NeedsCode); }
+            Opened.NeedsPasskey => { return Some(Second.NeedsPasskey); }
             Opened.BadCode => {
                 await this.note(EventKind.CodeRefused, Some(user.id), client, now);
                 return Some(Second.WrongCode);
@@ -936,6 +1544,14 @@ impl Auth {
     async fn tellUser(borrow this, kind: MailKind, user: Id) -> Result<void, AuthError> {
         if ((await this.accounts.userById(user)).mapErr(stored)? is Some(u)) {
             await this.tell(kind, u.email.view())?;
+        }
+        return Ok();
+    }
+
+    /// The same about the passkey called `passkey`.
+    async fn tellUserOf(borrow this, kind: MailKind, user: Id, passkey: StringView) -> Result<void, AuthError> {
+        if ((await this.accounts.userById(user)).mapErr(stored)? is Some(u)) {
+            await this.tellOf(kind, u.email.view(), Some(passkey))?;
         }
         return Ok();
     }
@@ -1073,16 +1689,33 @@ impl Auth {
         };
         if ((await this.accounts.putToken(kept, proof, this.clock.now())).mapErr(stored)?) {
             await this.mailer.send(
-                Mail { kind: kind, to: to, token: Some(token), expiresAt: Some(until), codesLeft: null },
+                Mail {
+                    kind: kind,
+                    to: to,
+                    token: Some(token),
+                    expiresAt: Some(until),
+                    codesLeft: null,
+                    passkey: null,
+                },
             );
         }
         return Ok();
     }
 
     /// Mails `to` a notice.
-    async fn tell(borrow this, kind: MailKind, to: StringView) -> Result<void, AuthError> {
+    async fn tell(borrow this, kind: MailKind, to: StringView) -> Result<void, AuthError> =>
+        await this.tellOf(kind, to, null);
+
+    /// Mails `to` a notice about the passkey called `passkey`.
+    async fn tellOf(borrow this, kind: MailKind, to: StringView, passkey: StringView?) -> Result<void, AuthError> {
         let copy = String.from(to).mapErr(noMemory)?;
-        await this.mailer.send(Mail { kind: kind, to: copy, token: null, expiresAt: null, codesLeft: null });
+        let name: String? = match (passkey) {
+            Some(p) => Some(String.from(p).mapErr(noMemory)?),
+            null => null,
+        };
+        await this.mailer.send(
+            Mail { kind: kind, to: copy, token: null, expiresAt: null, codesLeft: null, passkey: name },
+        );
         return Ok();
     }
 
@@ -1109,6 +1742,7 @@ fn notLoggedIn(why: Second?) -> LoginResult => match (why) {
     Some(Second.NeedsCode) => LoginResult.NeedsCode,
     Some(Second.WrongCode) => LoginResult.WrongCode,
     Some(Second.CodesStopped) => LoginResult.CodesStopped,
+    Some(Second.NeedsPasskey) => LoginResult.NeedsPasskey,
     Some(Second.Wait(ms)) => LoginResult.Wait(ms),
     _ => LoginResult.Refused,
 };
@@ -1118,9 +1752,22 @@ fn notChanged(why: Second?) -> PasswordResult => match (why) {
     Some(Second.NeedsCode) => PasswordResult.NeedsCode,
     Some(Second.WrongCode) => PasswordResult.WrongCode,
     Some(Second.CodesStopped) => PasswordResult.CodesStopped,
+    Some(Second.NeedsPasskey) => PasswordResult.NeedsPasskey,
     Some(Second.Wait(ms)) => PasswordResult.Wait(ms),
     _ => PasswordResult.Refused,
 };
+
+/// `typed` as a passkey's name: without space around it, and the first 100 bytes. Null if nothing is left, or if it would
+/// end a line of a mail.
+fn passkeyName(typed: StringView) -> Result<String?, AllocError> {
+    let name = shortened(typed.trim(), 100)?;
+    for (b in name.view().bytes()) {
+        if (b < ' ' || b == 127) {
+            return Ok(null);
+        }
+    }
+    return Ok(if (name.length == 0) null else Some(name));
+}
 
 /// New recovery codes for `user`, and what the store knows them by.
 fn recoveryCodes(user: Id) -> Result<(Vector<String>, Vector<Digest>), AuthError> {

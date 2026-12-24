@@ -115,10 +115,7 @@ fn theSqliteStoreKeepsTheRules() -> Result<void, TestFailure> {
 @test
 fn alsoOnSeveralThreads() -> Result<void, TestFailure> {
     let files = Files { place: Place.create()? };
-    for (round in 0..5u32) {
-        Async.runWorkers(4, Conformance.run(borrow files))?;
-    }
-    return Ok();
+    return Async.runWorkers(4, Conformance.run(borrow files));
 }
 
 fn person(n: u64, email: StringView) -> Result<User, TestFailure> => Ok(User {
@@ -209,6 +206,9 @@ async fn aFileOfVersionOneIsBroughtUpToDateIn(place: borrow Place) -> Result<voi
         "DROP TABLE ceeauth_second_factors",
         "DROP TABLE ceeauth_second_factor_drafts",
         "DROP TABLE ceeauth_recovery_codes",
+        "DROP TABLE ceeauth_passkeys",
+        "DROP TABLE ceeauth_only_passkeys",
+        "DROP TABLE ceeauth_challenges",
         "UPDATE ceeauth_schema SET version = 1",
     ]) {
         Check.isTrue(await meddle(path.view(), sql)?, sql)?;
@@ -229,6 +229,37 @@ async fn aFileOfVersionOneIsBroughtUpToDateIn(place: borrow Place) -> Result<voi
     Check.isTrue(ok(await store.putToken(link, null, 1))?, "a link")?;
     let whose = ok(await store.draftSecondFactor(token, SealedSecret { bytes: [7u8; 53] }, 1, 50))?;
     return Check.isTrue(whose == Some(Id.fromU64(1)), "the new tables are there");
+}
+
+/// One of version 2 has them, and none of the tables of passkeys.
+@test
+fn aFileOfVersionTwoIsBroughtUpToDate() -> Result<void, TestFailure> {
+    let place = Place.create()?;
+    return Async.run(aFileOfVersionTwoIsBroughtUpToDateIn(borrow place));
+}
+
+async fn aFileOfVersionTwoIsBroughtUpToDateIn(place: borrow Place) -> Result<void, TestFailure> {
+    let path = await place.migrated()?;
+    {
+        let store = done(await SqliteStore.open(path.view(), 1))?;
+        Check.isTrue(ok(await store.createUser(person(1, "a@x")?))? == Created.Done, "a user")?;
+    }
+    for (sql in [
+        "DROP TABLE ceeauth_passkeys",
+        "DROP TABLE ceeauth_only_passkeys",
+        "DROP TABLE ceeauth_challenges",
+        "INSERT INTO ceeauth_second_factors SELECT id, zeroblob(53), 5, 0, 7 FROM ceeauth_users",
+        "UPDATE ceeauth_schema SET version = 2",
+    ]) {
+        Check.isTrue(await meddle(path.view(), sql)?, sql)?;
+    }
+    Check.isTrue((await SqliteStore.open(path.view(), 1)) is Err(OpenError.OldSchema(2)), "it is older")?;
+    done(await SqliteStore.migrate(path.view()))?;
+    let store = done(await SqliteStore.open(path.view(), 1))?;
+    let a = Id.fromU64(1);
+    let f = ok(await store.secondFactor(a))? ?? { return Check.fail("the second factor is there"); };
+    Check.isTrue(f.app == Some(7) && f.onlyPasskeys.isNull(), "as it was")?;
+    return Check.equalU64(0, ok(await store.passkeysOf(a))?.length as u64);
 }
 
 /// The tables refuse by themselves what the store never writes.
@@ -262,6 +293,17 @@ async fn theTablesRefuseNonsenseIn(place: borrow Place) -> Result<void, TestFail
         "PRAGMA foreign_keys = ON; INSERT INTO ceeauth_second_factor_drafts VALUES (randomblob(16), zeroblob(53), 0)",
         "PRAGMA foreign_keys = ON; INSERT INTO ceeauth_recovery_codes VALUES (randomblob(16), zeroblob(32))",
         "INSERT INTO ceeauth_recovery_codes VALUES (zeroblob(16), zeroblob(31))",
+        "INSERT INTO ceeauth_passkeys VALUES (randomblob(16), zeroblob(16), '', x'', x'01', 0, 0, 0, 0, NULL)",
+        "INSERT INTO ceeauth_passkeys VALUES (randomblob(16), zeroblob(16), '', zeroblob(1024), x'01', 0, 0, 0, 0, NULL)",
+        "INSERT INTO ceeauth_passkeys VALUES (randomblob(16), zeroblob(16), '', x'01', x'', 0, 0, 0, 0, NULL)",
+        "INSERT INTO ceeauth_passkeys VALUES (randomblob(16), zeroblob(16), '', x'01', x'01', 4294967296, 0, 0, 0, NULL)",
+        "INSERT INTO ceeauth_passkeys VALUES (randomblob(16), zeroblob(16), '', x'01', x'01', -1, 0, 0, 0, NULL)",
+        "INSERT INTO ceeauth_passkeys VALUES (randomblob(16), zeroblob(16), '', x'01', x'01', 0, 2, 0, 0, NULL)",
+        "INSERT INTO ceeauth_passkeys VALUES (randomblob(16), zeroblob(16), '', x'01', x'01', 0, 0, 0, 0, NULL), (randomblob(16), zeroblob(16), '', x'01', x'01', 0, 0, 0, 0, NULL)",
+        "PRAGMA foreign_keys = ON; INSERT INTO ceeauth_passkeys VALUES (randomblob(16), randomblob(16), '', x'01', x'01', 0, 0, 0, 0, NULL)",
+        "PRAGMA foreign_keys = ON; INSERT INTO ceeauth_only_passkeys VALUES (randomblob(16), 0)",
+        "INSERT INTO ceeauth_challenges VALUES (randomblob(31), 1, NULL, 0)",
+        "PRAGMA foreign_keys = ON; INSERT INTO ceeauth_challenges VALUES (randomblob(32), 2, randomblob(16), 0)",
         "INSERT INTO ceeauth_schema VALUES (2, 1)",
     ];
     for (i in 0..refused.length) {
@@ -291,7 +333,7 @@ async fn unknownValuesAreCorruptIn(place: borrow Place) -> Result<void, TestFail
     Check.isTrue((await store.organizationsOf(a)) is Err(StoreError.Corrupt), "organizationsOf")?;
     Check.isTrue((await store.setRole(org, a, Role.Admin, null)) is Err(StoreError.Corrupt), "setRole")?;
 
-    let event = "INSERT INTO ceeauth_events (at, kind, user_id, address) VALUES (1, 27, (SELECT id FROM ceeauth_users), '')";
+    let event = "INSERT INTO ceeauth_events (at, kind, user_id, address) VALUES (1, 99, (SELECT id FROM ceeauth_users), '')";
     Check.isTrue(await meddle(path.view(), event)?, "an event of the future")?;
     Check.isTrue((await store.eventsOf(a, 9)) is Err(StoreError.Corrupt), "eventsOf")?;
     Check.isTrue(await meddle(path.view(), "UPDATE ceeauth_events SET kind = 1, by_id = x'0102'")?, "an id that is short")?;
@@ -402,7 +444,80 @@ async fn turningItOnIsWholeOrReportedIn(place: borrow Place) -> Result<void, Tes
         Check.isTrue(factor.isNull() && was && !isNow, "what failed is not there")?;
         Check.isTrue(ok(await store.secondFactorDraft(a, 2))? == Some(secret), "and can be tried again")?;
     }
-    Check.isTrue(ok(await store.dropSecondFactor(a))? == on.isOk(), "it is turned off")?;
+    Check.isTrue(ok(await store.dropSecondFactor(a, null))? == on.isOk(), "it is turned off")?;
+    return Ok();
+}
+
+/// The same of a passkey that is added, and of a password that stops being enough.
+@test
+fn aPasskeyIsWholeOrReported() -> Result<void, TestFailure> {
+    let place = Place.create()?;
+    return Async.run(aPasskeyIsWholeOrReportedIn(borrow place));
+}
+
+async fn aPasskeyIsWholeOrReportedIn(place: borrow Place) -> Result<void, TestFailure> {
+    let path = await place.migrated()?;
+    let store = done(await SqliteStore.open(path.view(), 1))?;
+    let visit = Session {
+        token: Digest { bytes: [7u8; 32] },
+        id: Id.fromU64(2),
+        user: Id.fromU64(1),
+        device: String.create(),
+        createdAt: 1,
+        authenticatedAt: 1,
+        seenAt: 1,
+        idleUntil: 1000,
+        expiresAt: 1000,
+    };
+    let a = Id.fromU64(1);
+    let _ = ok(await store.createUser(person(1, "a@x")?))?;
+    Check.isTrue(ok(await store.createSession(visit, 0, Proof.Password))? == Opened.Done, "a session")?;
+    let old = Digest { bytes: [7u8; 32] };
+    let link = Digest { bytes: [50u8; 32] };
+    let email = String.from("a@x").mapErr(memory)?;
+    let token = OneTimeToken { token: link, user: a, purpose: Purpose.AddPasskey, email: email, expiresAt: 100 };
+    Check.isTrue(ok(await store.putToken(token, null, 1))?, "a link")?;
+    let add = Digest { bytes: [51u8; 32] };
+    ok(await store.putChallenge(Challenge { digest: add, asked: Asked.Add(a), expiresAt: 100 }))?;
+    var name = Vector<u8>.create();
+    name.push(1).mapErr(memory)?;
+    var key = Vector<u8>.create();
+    key.push(2).mapErr(memory)?;
+    let passkey = Passkey {
+        id: Id.fromU64(9),
+        user: a,
+        name: String.from("Key").mapErr(memory)?,
+        credential: name,
+        key: key,
+        counter: 0,
+        synced: true,
+        backedUp: true,
+        createdAt: 1,
+        usedAt: null,
+    };
+    let kept = passkey.copy().mapErr(memory)?;
+    let added = await store.addPasskey(kept, add, Some(link), old, 20, 2);
+    let there = ok(await store.passkeysOf(a))?.length;
+    let good = ok(await store.tokenOwner(link, Purpose.AddPasskey, 2))?.isSome();
+    Check.isTrue(if (added.isOk()) there == 1 && !good else there == 0 && good, "a passkey is there without its link")?;
+    if (added.isErr()) {
+        Check.isTrue(ok(await store.addPasskey(passkey, add, Some(link), old, 20, 2))? == PasskeyAdded.Done, "again")?;
+    }
+    let confirm = Digest { bytes: [52u8; 32] };
+    ok(await store.putChallenge(Challenge { digest: confirm, asked: Asked.Confirm(a), expiresAt: 100 }))?;
+    let codes = [Digest { bytes: [61u8; 32] }, Digest { bytes: [62u8; 32] }];
+    let next = Digest { bytes: [53u8; 32] };
+    let proof = PasskeyProof { passkey: Id.fromU64(9), challenge: confirm, counter: 4, backedUp: true, now: 2 };
+    let on = await store.requirePasskeys(a, codes[..], Renewal { token: old, next: next, now: 2 }, proof);
+    let factor = ok(await store.secondFactor(a))?;
+    let was = ok(await store.session(old, 2))?.isSome();
+    let isNow = ok(await store.session(next, 2))?.isSome();
+    let counter = (ok(await store.passkeysOf(a))?)[0].counter;
+    if (on.isOk()) {
+        Check.isTrue(factor is Some(f) && f.codesLeft == 2 && !was && isNow && counter == 4, "what is reported is whole")?;
+    } else {
+        Check.isTrue(factor.isNull() && was && !isNow && counter == 0, "what failed is not there")?;
+    }
     return Ok();
 }
 

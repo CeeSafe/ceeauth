@@ -231,10 +231,18 @@ impl AuthStore for SqliteStore {
         return await Async.blocking(() => whole<Verified>(w, (c) => verifyEmail(c, token, now)));
     }
 
-    async fn resetPassword(borrow this, token: Digest, passwordHash: StringView, now: i64) -> Result<Id?, StoreError> {
+    async fn resetPassword(
+        borrow this,
+        token: Digest,
+        passwordHash: StringView,
+        dropPasskeys: bool,
+        now: i64,
+    ) -> Result<Id?, StoreError> {
         var guard = await this.writing()?;
         let w = guard.data();
-        return await Async.blocking(() => whole<Id?>(w, (c) => resetPassword(c, token, passwordHash, now)));
+        return await Async.blocking(
+            () => whole<Id?>(w, (c) => resetPassword(c, token, passwordHash, dropPasskeys, now)),
+        );
     }
 
     async fn draftSecondFactor(
@@ -288,10 +296,79 @@ impl AuthStore for SqliteStore {
         return await Async.blocking(() => whole<bool>(w, (c) => replaceRecoveryCodes(c, user, codes)));
     }
 
-    async fn dropSecondFactor(borrow this, user: Id) -> Result<bool, StoreError> {
+    async fn dropSecondFactor(borrow this, user: Id, part: FactorPart?) -> Result<bool, StoreError> {
         var guard = await this.writing()?;
         let w = guard.data();
-        return await Async.blocking(() => whole<bool>(w, (c) => dropSecondFactor(c, user)));
+        return await Async.blocking(() => whole<bool>(w, (c) => dropSecondFactor(c, user, part)));
+    }
+
+    async fn putChallenge(borrow this, challenge: Challenge) -> Result<void, StoreError> {
+        var guard = await this.writing()?;
+        let w = guard.data();
+        return await Async.blocking(() => whole<void>(w, (c) => putChallenge(c, challenge)));
+    }
+
+    async fn addPasskey(
+        borrow this,
+        passkey: Passkey,
+        challenge: Digest,
+        link: Digest?,
+        session: Digest,
+        most: u32,
+        now: i64,
+    ) -> Result<PasskeyAdded, StoreError> {
+        var guard = await this.writing()?;
+        let w = guard.data();
+        return await Async.blocking(
+            () => whole<PasskeyAdded>(w, (c) => addPasskey(c, borrow passkey, challenge, link, session, most, now)),
+        );
+    }
+
+    async fn passkey(borrow this, credential: Slice<u8>) -> Result<Passkey?, StoreError> {
+        var lease = await this.reading()?;
+        let c = lease.get().blocking();
+        return await Async.blocking(() => passkey(c, credential));
+    }
+
+    async fn passkeysOf(borrow this, user: Id) -> Result<Vector<Passkey>, StoreError> {
+        var lease = await this.reading()?;
+        let c = lease.get().blocking();
+        return await Async.blocking(() => passkeysOf(c, user));
+    }
+
+    async fn renamePasskey(borrow this, user: Id, passkey: Id, name: StringView) -> Result<bool, StoreError> {
+        var guard = await this.writing()?;
+        let w = guard.data();
+        return await Async.blocking(
+            () => whole<bool>(
+                w,
+                (c) => Ok(
+                    run(
+                        c,
+                        "UPDATE ceeauth_passkeys SET name = ?3 WHERE id = ?1 AND user_id = ?2",
+                        Args.none().id(passkey)?.id(user)?.text(name)?,
+                    )? > 0,
+                ),
+            ),
+        );
+    }
+
+    async fn removePasskey(borrow this, user: Id, passkey: Id, keep: Digest?) -> Result<PasskeyRemoved, StoreError> {
+        var guard = await this.writing()?;
+        let w = guard.data();
+        return await Async.blocking(() => whole<PasskeyRemoved>(w, (c) => removePasskey(c, user, passkey, keep)));
+    }
+
+    async fn requirePasskeys(
+        borrow this,
+        user: Id,
+        codes: Slice<Digest>,
+        keep: Renewal,
+        proof: PasskeyProof,
+    ) -> Result<Opened, StoreError> {
+        var guard = await this.writing()?;
+        let w = guard.data();
+        return await Async.blocking(() => whole<Opened>(w, (c) => requirePasskeys(c, user, codes, keep, proof)));
     }
 
     async fn createOrganization(borrow this, organization: Organization, owner: Id) -> Result<bool, StoreError> {

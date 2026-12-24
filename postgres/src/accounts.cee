@@ -63,11 +63,17 @@ async fn dropToken(c: borrow mut PgConnection, user: Id, purpose: Purpose) -> Re
     return Ok();
 }
 
-async fn dropTokens(c: borrow mut PgConnection, user: Id) -> Result<void, Failure> {
-    await dropToken(c, user, Purpose.VerifyEmail)?;
+/// Ends the links that were mailed to the address of `user` for them to use, all but one that verifies an address.
+async fn dropLinks(c: borrow mut PgConnection, user: Id) -> Result<void, Failure> {
+    await dropToken(c, user, Purpose.ResetPassword)?;
     await dropToken(c, user, Purpose.ChangeEmail)?;
     await dropToken(c, user, Purpose.SecondFactor)?;
-    return await dropToken(c, user, Purpose.ResetPassword);
+    return await dropToken(c, user, Purpose.AddPasskey);
+}
+
+async fn dropTokens(c: borrow mut PgConnection, user: Id) -> Result<void, Failure> {
+    await dropToken(c, user, Purpose.VerifyEmail)?;
+    return await dropLinks(c, user);
 }
 
 async fn setPassword(
@@ -91,7 +97,7 @@ async fn setPassword(
         stays = Some(k.next);
     }
     if (proof is Some(p)) {
-        let enough = await prove(c, user, p)?;
+        let enough = await prove(c, user, p, Asked.Confirm(user))?;
         if (enough != Opened.Done) {
             return Ok(enough);
         }
@@ -105,9 +111,7 @@ async fn setPassword(
         Args.none().id(user)?.text(hash)?,
     )?;
     let _ = await dropSessions(c, user, stays)?;
-    await dropToken(c, user, Purpose.ResetPassword)?;
-    await dropToken(c, user, Purpose.ChangeEmail)?;
-    await dropToken(c, user, Purpose.SecondFactor)?;
+    await dropLinks(c, user)?;
     return Ok(Opened.Done);
 }
 
@@ -125,6 +129,7 @@ async fn setDisabled(c: borrow mut PgConnection, user: Id, disabled: bool) -> Re
     let _ = await dropSessions(c, user, null)?;
     await dropTokens(c, user)?;
     await dropDraft(c, user)?;
+    await dropChallenges(c, user)?;
     await dropInvitationsBy(c, user, null, Role.Member)?;
     return Ok(true);
 }
@@ -142,7 +147,9 @@ async fn deleteUser(c: borrow mut PgConnection, user: Id) -> Result<Change, Fail
     }
     let _ = await dropSessions(c, user, null)?;
     await dropTokens(c, user)?;
-    let _ = await dropSecondFactor(c, user)?;
+    let _ = await dropSecondFactor(c, user, null)?;
+    await dropPasskeys(c, user)?;
+    await dropChallenges(c, user)?;
     await dropInvitationsBy(c, user, null, Role.Member)?;
     let _ = await run(c, "DELETE FROM ceeauth_members WHERE user_id = $1", Args.none().id(user)?)?;
     let _ = await run(c, "DELETE FROM ceeauth_users WHERE id = $1", Args.none().id(user)?)?;
@@ -161,7 +168,7 @@ async fn createSession(
     if (user.disabled || user.epoch != epoch) {
         return Ok(Opened.Refused);
     }
-    let enough = await prove(c, s.user, proof)?;
+    let enough = await prove(c, s.user, proof, Asked.LogIn)?;
     if (enough != Opened.Done) {
         return Ok(enough);
     }
@@ -251,9 +258,7 @@ async fn verifyEmail(c: borrow mut PgConnection, token: Digest, now: i64) -> Res
                 "UPDATE ceeauth_users SET email = $2 WHERE id = $1",
                 Args.none().id(user)?.text(email.view())?,
             )?;
-            await dropToken(c, user, Purpose.ResetPassword)?;
-            await dropToken(c, user, Purpose.ChangeEmail)?;
-            await dropToken(c, user, Purpose.SecondFactor)?;
+            await dropLinks(c, user)?;
         }
     }
     let _ = await run(
@@ -264,7 +269,13 @@ async fn verifyEmail(c: borrow mut PgConnection, token: Digest, now: i64) -> Res
     return Ok(Verified.Done(user));
 }
 
-async fn resetPassword(c: borrow mut PgConnection, token: Digest, hash: StringView, now: i64) -> Result<Id?, Failure> {
+async fn resetPassword(
+    c: borrow mut PgConnection,
+    token: Digest,
+    hash: StringView,
+    dropsPasskeys: bool,
+    now: i64,
+) -> Result<Id?, Failure> {
     let user = await tokenOwner(c, token, Purpose.ResetPassword, now)? ?? { return Ok(null); };
     let _ = await run(
         c,
@@ -272,9 +283,10 @@ async fn resetPassword(c: borrow mut PgConnection, token: Digest, hash: StringVi
         Args.none().id(user)?.text(hash)?.integer(now)?,
     )?;
     let _ = await dropSessions(c, user, null)?;
-    await dropToken(c, user, Purpose.ResetPassword)?;
-    await dropToken(c, user, Purpose.ChangeEmail)?;
-    await dropToken(c, user, Purpose.SecondFactor)?;
+    await dropLinks(c, user)?;
+    if (dropsPasskeys && await secondFactor(c, user)?.isNull()) {
+        await dropPasskeys(c, user)?;
+    }
     return Ok(Some(user));
 }
 

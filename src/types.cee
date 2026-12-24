@@ -104,13 +104,99 @@ public struct SealedSecret {
     public bytes: [u8; 53];
 }
 
-/// A user's second factor, as far as it may be shown.
+/// What a user's password is not enough beside, as far as it may be shown: an app, or a passkey only, or both.
 @derive(Equal)
 public struct SecondFactor {
-    /// When it was turned on.
-    public since: i64;
+    /// When the authenticator app was set up; null without one.
+    public app: i64?;
+    /// Since when only a passkey logs in; null if a password with a code does.
+    public onlyPasskeys: i64?;
     /// How many recovery codes are not used up.
     public codesLeft: u32;
+}
+
+/// A part of a second factor that can be turned off by itself.
+@derive(Equal)
+public enum FactorPart {
+    /// The authenticator app.
+    App,
+    /// That only a passkey logs in.
+    OnlyPasskeys,
+}
+
+/// A key that a user's device, or their password manager, has the private half of.
+public struct Passkey {
+    /// What it is called by here. It is not the authenticator's name for it, which is `credential`.
+    public id: Id;
+    public user: Id;
+    /// What the user calls it.
+    public name: String;
+    /// The authenticator's name for it, at most 1023 bytes. No two passkeys have the same one, whoever's they are.
+    public credential: Vector<u8>;
+    /// The public key, as `PasskeyReader` gave it.
+    public key: Vector<u8>;
+    /// How often it has signed, by its own count. Many say 0 for ever.
+    public counter: u32;
+    /// Whether it may be copied to the user's other devices. It never changes.
+    public synced: bool;
+    /// Whether it was, when it was last used.
+    public backedUp: bool;
+    public createdAt: i64;
+    /// When it last logged in, or proved who the user is; null: not yet.
+    public usedAt: i64?;
+}
+
+impl Passkey {
+    /// A copy.
+    public fn copy(borrow this) -> Result<Passkey, AllocError> {
+        var credential = Vector<u8>.create();
+        credential.extend(this.credential.view())?;
+        var key = Vector<u8>.create();
+        key.extend(this.key.view())?;
+        return Ok(Passkey {
+            id: this.id,
+            user: this.user,
+            name: this.name.clone()?,
+            credential: credential,
+            key: key,
+            counter: this.counter,
+            synced: this.synced,
+            backedUp: this.backedUp,
+            createdAt: this.createdAt,
+            usedAt: this.usedAt,
+        });
+    }
+}
+
+/// What a passkey was asked to sign something for.
+@derive(Equal)
+public enum Asked {
+    /// To log in. Whose passkey will answer is not known.
+    LogIn,
+    /// To prove that this user, who is logged in, is still there.
+    Confirm(Id),
+    /// To be added to this user's.
+    Add(Id),
+}
+
+/// Random bytes that a passkey is to sign, good once.
+public struct Challenge {
+    /// The digest of the bytes.
+    public digest: Digest;
+    public asked: Asked;
+    public expiresAt: i64;
+}
+
+/// An answer of a passkey whose signature was found right, and which verified its user.
+@derive(Equal)
+public struct PasskeyProof {
+    public passkey: Id;
+    /// The digest of the challenge that it signed.
+    public challenge: Digest;
+    /// Its counter.
+    public counter: u32;
+    public backedUp: bool;
+    public now: i64;
 }
 
 /// What a user has proven, for a store to compare with what they have to prove.
@@ -122,6 +208,8 @@ public enum Proof {
     Code(i64),
     /// That and the recovery code with this digest, which is used up.
     Recovery(Digest),
+    /// That their passkey signed a challenge, which is used up. It is enough by itself, for every user.
+    Passkey(PasskeyProof),
 }
 
 /// A new token for a session, whose user has just proven who they are again.
@@ -184,6 +272,9 @@ public enum Purpose {
     /// Sent to the address that the user has, and lets them set an authenticator app up: whoever knows only the password
     /// cannot keep the owner out with one.
     SecondFactor,
+    /// Sent to the address that the user has, and lets them add a passkey: whoever knows only the password cannot make a
+    /// way in that stays when the owner changes it.
+    AddPasskey,
 }
 
 /// A secret mailed to a user, good once.
@@ -301,6 +392,14 @@ public enum EventKind {
     CodeRefused,
     RecoveryCodeUsed,
     RecoveryCodesReplaced,
+    PasskeyAdded,
+    PasskeyRemoved,
+    /// A passkey's answer was not right, or not good any more.
+    PasskeyRefused,
+    /// A passkey's counter went back: there may be a copy of it.
+    PasskeyCopied,
+    OnlyPasskeysOn,
+    OnlyPasskeysOff,
 }
 
 /// A line of the audit log. It must hold no secret: no password, no token, not even one that was refused.

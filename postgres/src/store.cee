@@ -172,11 +172,17 @@ impl AuthStore for PostgresStore {
         return await asked<Verified>(borrow this.pool, Kind.Whole, async (c) => await verifyEmail(c, token, now));
     }
 
-    async fn resetPassword(borrow this, token: Digest, passwordHash: StringView, now: i64) -> Result<Id?, StoreError> {
+    async fn resetPassword(
+        borrow this,
+        token: Digest,
+        passwordHash: StringView,
+        dropPasskeys: bool,
+        now: i64,
+    ) -> Result<Id?, StoreError> {
         return await asked<Id?>(
             borrow this.pool,
             Kind.Whole,
-            async (c) => await resetPassword(c, token, passwordHash, now),
+            async (c) => await resetPassword(c, token, passwordHash, dropPasskeys, now),
         );
     }
 
@@ -229,8 +235,72 @@ impl AuthStore for PostgresStore {
         return await asked<bool>(borrow this.pool, Kind.Whole, async (c) => await replaceRecoveryCodes(c, user, codes));
     }
 
-    async fn dropSecondFactor(borrow this, user: Id) -> Result<bool, StoreError> {
-        return await asked<bool>(borrow this.pool, Kind.Whole, async (c) => await dropSecondFactor(c, user));
+    async fn dropSecondFactor(borrow this, user: Id, part: FactorPart?) -> Result<bool, StoreError> {
+        return await asked<bool>(borrow this.pool, Kind.Whole, async (c) => await dropSecondFactor(c, user, part));
+    }
+
+    async fn putChallenge(borrow this, challenge: Challenge) -> Result<void, StoreError> {
+        return await asked<void>(borrow this.pool, Kind.Single, async (c) => await putChallenge(c, challenge));
+    }
+
+    async fn addPasskey(
+        borrow this,
+        passkey: Passkey,
+        challenge: Digest,
+        link: Digest?,
+        session: Digest,
+        most: u32,
+        now: i64,
+    ) -> Result<PasskeyAdded, StoreError> {
+        return await asked<PasskeyAdded>(
+            borrow this.pool,
+            Kind.Whole,
+            async (c) => await addPasskey(c, borrow passkey, challenge, link, session, most, now),
+        );
+    }
+
+    async fn passkey(borrow this, credential: Slice<u8>) -> Result<Passkey?, StoreError> {
+        return await asked<Passkey?>(borrow this.pool, Kind.Reading, async (c) => await passkey(c, credential));
+    }
+
+    async fn passkeysOf(borrow this, user: Id) -> Result<Vector<Passkey>, StoreError> {
+        return await asked<Vector<Passkey>>(borrow this.pool, Kind.Reading, async (c) => await passkeysOf(c, user));
+    }
+
+    async fn renamePasskey(borrow this, user: Id, passkey: Id, name: StringView) -> Result<bool, StoreError> {
+        return await asked<bool>(
+            borrow this.pool,
+            Kind.Single,
+            async (c) => Ok(
+                await run(
+                    c,
+                    "UPDATE ceeauth_passkeys SET name = $3 WHERE id = $1 AND user_id = $2",
+                    Args.none().id(passkey)?.id(user)?.text(name)?,
+                )? > 0,
+            ),
+        );
+    }
+
+    async fn removePasskey(borrow this, user: Id, passkey: Id, keep: Digest?) -> Result<PasskeyRemoved, StoreError> {
+        return await asked<PasskeyRemoved>(
+            borrow this.pool,
+            Kind.Whole,
+            async (c) => await removePasskey(c, user, passkey, keep),
+        );
+    }
+
+    async fn requirePasskeys(
+        borrow this,
+        user: Id,
+        codes: Slice<Digest>,
+        keep: Renewal,
+        proof: PasskeyProof,
+    ) -> Result<Opened, StoreError> {
+        return await asked<Opened>(
+            borrow this.pool,
+            Kind.Whole,
+            async (c) => await requirePasskeys(c, user, codes, keep, proof),
+        );
     }
 
     async fn createOrganization(borrow this, organization: Organization, owner: Id) -> Result<bool, StoreError> {
@@ -383,6 +453,7 @@ impl AuthStore for PostgresStore {
         for (sql in [
             "DELETE FROM ceeauth_sessions WHERE idle_until <= $1 OR expires_at <= $1",
             "DELETE FROM ceeauth_tokens WHERE expires_at <= $1",
+            "DELETE FROM ceeauth_challenges WHERE expires_at <= $1",
             "DELETE FROM ceeauth_second_factor_drafts WHERE until <= $1",
             "DELETE FROM ceeauth_invitations WHERE expires_at <= $1",
             "DELETE FROM ceeauth_throttles WHERE until <= $1",

@@ -90,7 +90,7 @@ async fn aSecondFactorsLife() -> Result<void, TestFailure> {
     let t = token.view();
     let off = await w.call("GET /auth/second-factor", t, "")?;
     off.has("cache-control: no-store\r\n")?;
-    off.has("\r\n\r\n{\"on\":false}")?;
+    off.has("\r\n\r\n{\"on\":false,\"onlyPasskeys\":false,\"codesLeft\":0}")?;
     (await w.call("DELETE /auth/second-factor", t, "")?).refused(404, "not-found")?;
     (await w.call("POST /auth/recovery-codes", t, "")?).refused(404, "not-found")?;
     (await w.call("POST /auth/second-factor", t, "{\"token\":\"x\"}")?).refused(403, "needs-link")?;
@@ -120,7 +120,7 @@ async fn aSecondFactorsLife() -> Result<void, TestFailure> {
     (await w.call("GET /auth/session", t, "")?).refused(401, "log-in")?;
     let state = await w.call("GET /auth/second-factor", next.view(), "")?;
     state.has("{\"on\":true,\"since\":")?;
-    state.has(",\"codesLeft\":10}")?;
+    state.has(",\"onlyPasskeys\":false,\"codesLeft\":10}")?;
 
     // Logging in.
     (await w.login("kim@example.org", "wrong")?).refused(401, "refused")?;

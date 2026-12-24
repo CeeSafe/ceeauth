@@ -1,0 +1,649 @@
+// The flows of passkeys, with a reader of the tests' own. An answer is words: what a browser would have made JSON of.
+
+/// Reads `made NAME CHALLENGE COUNTER SYNCED` and `got NAME CHALLENGE COUNTER SYNCED USER SIGNATURE`.
+struct FakeReader {
+    _none: bool;
+}
+
+fn wordsOf(answer: Slice<u8>) -> Result<Vector<String>, AllocError> {
+    var out = Vector<String>.create();
+    let text = StringView.fromUtf8(answer) ?? { return Ok(out); };
+    for (word in text.split(" ")) {
+        out.push(String.from(word)?)?;
+    }
+    return Ok(out);
+}
+
+fn bytesOf(text: StringView) -> Result<Vector<u8>, AllocError> {
+    var out = Vector<u8>.create();
+    out.extend(text.bytes())?;
+    return Ok(out);
+}
+
+fn digestOf(challenge: StringView) -> Result<Digest?, AllocError> {
+    let bytes = fromBase64url(challenge)? ?? { return Ok(null); };
+    return Ok(Some(Digest.of(bytes.view())));
+}
+
+fn countOf(text: StringView) -> u32 {
+    var n: u32 = 0;
+    for (c in text.bytes()) {
+        n = n * 10 + (c - '0') as u32;
+    }
+    return n;
+}
+
+impl PasskeyReader for FakeReader {
+    @effects(alloc)
+    fn made(borrow this, site: borrow PasskeySite, answer: Slice<u8>) -> Result<NewPasskey?, AllocError> {
+        let w = wordsOf(answer)?;
+        if (w.length != 5 || w[0] != "made" || site.id != "x.org") {
+            return Ok(null);
+        }
+        let digest = digestOf(w[2].view())? ?? { return Ok(null); };
+        return Ok(Some(NewPasskey {
+            credential: bytesOf(w[1].view())?,
+            key: bytesOf(w[1].view())?,
+            challenge: digest,
+            counter: countOf(w[3].view()),
+            synced: w[4] == "synced",
+            backedUp: false,
+        }));
+    }
+
+    @effects(alloc)
+    fn answered(borrow this, site: borrow PasskeySite, answer: Slice<u8>) -> Result<PasskeyAnswer?, AllocError> {
+        let w = wordsOf(answer)?;
+        if (w.length != 7 || w[0] != "got" || site.id != "x.org") {
+            return Ok(null);
+        }
+        let digest = digestOf(w[2].view())? ?? { return Ok(null); };
+        var user: Id? = null;
+        if (fromBase64url(w[5].view())? is Some(bytes) && bytes.length == 16) {
+            var id = [0u8; 16];
+            for (i in 0..16usize) {
+                id[i] = bytes[i];
+            }
+            user = Some(Id { bytes: id });
+        }
+        return Ok(Some(PasskeyAnswer {
+            credential: bytesOf(w[1].view())?,
+            user: user,
+            challenge: digest,
+            counter: countOf(w[3].view()),
+            synced: w[4] == "synced",
+            backedUp: true,
+            signed: Vector<u8>.create(),
+            signature: bytesOf(w[6].view())?,
+        }));
+    }
+
+    @effects(alloc)
+    fn signed(borrow this, key: Slice<u8>, answer: borrow PasskeyAnswer) -> bool =>
+        key.equals(answer.credential.view()) && answer.signature.view().equals("signed".bytes());
+}
+
+fn siteWorld() -> Result<World, TestFailure> {
+    let w = world(0, 0)?;
+    let site = PasskeySite.create("X", "https://app.x.org", Some("x.org")).mapErr(memory)? ?? {
+        return Err(TestFailure.create("this is a site"));
+    };
+    let reader: Box<dyn PasskeyReader + Send + Share> = Box.create(FakeReader { _none: true }).mapErr(memory)?;
+    return Ok(World {
+        auth: w.auth.withPasskeys(site, reader),
+        mails: w.mails,
+        ms: w.ms,
+        asked: w.asked,
+        client: w.client,
+    });
+}
+
+fn passed<T>(r: PasskeyResult<T>) -> Result<T, TestFailure> => match (r) {
+    PasskeyResult.Done(v) => Ok(v),
+    PasskeyResult.NoSession => Err(TestFailure.create("there is no session")),
+    PasskeyResult.LoginAgain => Err(TestFailure.create("the login is old")),
+    PasskeyResult.NeedsLink => Err(TestFailure.create("a link is needed")),
+    PasskeyResult.Refused => Err(TestFailure.create("the passkey is refused")),
+    PasskeyResult.Full => Err(TestFailure.create("there are too many")),
+    PasskeyResult.LastOne => Err(TestFailure.create("it is the last one")),
+    PasskeyResult.Missing => Err(TestFailure.create("there is none")),
+    PasskeyResult.BadName => Err(TestFailure.create("this is no name")),
+    PasskeyResult.Wait(_) => Err(TestFailure.create("it has to wait")),
+    PasskeyResult.NotSetUp => Err(TestFailure.create("passkeys are not set up")),
+};
+
+/// What the passkey `name` of `user` answers to `challenge`.
+fn answerOf(name: StringView, challenge: borrow String, counter: u32, user: StringView) -> Result<String, TestFailure> =>
+    String.format($"got {name} {challenge} {counter} synced {user} signed").mapErr(memory);
+
+async fn passkeyLink(w: borrow World, token: borrow String, email: StringView) -> Result<String, TestFailure> {
+    let asked = ok(await w.auth.requestPasskey(token.view(), borrow w.client))?;
+    Check.isTrue(asked == MailResult.Sent, "a link to add a passkey")?;
+    return await w.mail(MailKind.AddPasskey, email);
+}
+
+/// Takes the only mail there is, which must be of this kind; the passkey it names.
+async fn aboutOne(w: borrow World, kind: MailKind) -> Result<String, TestFailure> {
+    var told = await w.takeMails()?;
+    Check.equalU64(1, told.length as u64)?;
+    let m = told.pop() ?? { return Err(TestFailure.create("no mail")); };
+    Check.isTrue(m.kind == kind, "the mail is of another kind")?;
+    return Ok(m.passkey ?? { return Err(TestFailure.create("which one is not told")); });
+}
+
+/// Adds the passkey `name`; the user's handle.
+async fn addOne(
+    w: borrow World,
+    token: borrow String,
+    email: StringView,
+    name: StringView,
+    counter: u32,
+) -> Result<String, TestFailure> {
+    let link = await passkeyLink(w, token, email)?;
+    let q = passed(ok(await w.auth.beginPasskey(token.view(), Some(link.view()), borrow w.client))?)?;
+    let answer = String.format($"made {name} {q.challenge} {counter} synced").mapErr(memory)?;
+    let added = ok(await w.auth.addPasskey(
+        token.view(),
+        Some(link.view()),
+        name,
+        answer.view().bytes(),
+        borrow w.client,
+    ))?;
+    let p = passed(added)?;
+    Check.equalText(name, p.name.view())?;
+    Check.equalText(name, await aboutOne(w, MailKind.PasskeyAdded)?.view())?;
+    return Ok(q.user);
+}
+
+/// Logs in with the passkey `name` of `user`.
+async fn use(
+    w: borrow World,
+    name: StringView,
+    counter: u32,
+    user: StringView,
+) -> Result<LoginResult, TestFailure> {
+    let q = passed(ok(await w.auth.askPasskey(borrow w.client))?)?;
+    let answer = answerOf(name, borrow q.challenge, counter, user)?;
+    return ok(await w.auth.loginWithPasskey(answer.view().bytes(), borrow w.client));
+}
+
+/// What the passkey `name` answers to a question for the user of `token`.
+async fn own(
+    w: borrow World,
+    token: borrow String,
+    name: StringView,
+    counter: u32,
+) -> Result<String, TestFailure> {
+    let q = passed(ok(await w.auth.askOwnPasskey(token.view(), borrow w.client))?)?;
+    return answerOf(name, borrow q.challenge, counter, "-");
+}
+
+/// Turns the switch on with the passkey `name`.
+async fn requireThem(
+    w: borrow World,
+    token: borrow String,
+    email: StringView,
+    name: StringView,
+) -> Result<FactorTurnedOn, TestFailure> {
+    let answer = await own(w, token, name, 0)?;
+    let on = passed(ok(await w.auth.requirePasskeys(token.view(), answer.view().bytes(), borrow w.client))?)?;
+    let _ = await w.mail(MailKind.OnlyPasskeysOn, email)?;
+    return Ok(on);
+}
+
+/// How many events of `kind` the user of `token` has.
+async fn happened(w: borrow World, user: Id, kind: EventKind) -> Result<u64, TestFailure> {
+    let all = kept(await w.auth.store().eventsOf(user, 100))?;
+    var n: u64 = 0;
+    for (i in 0..all.length) {
+        if (all[i].kind == kind) {
+            n += 1;
+        }
+    }
+    return Ok(n);
+}
+
+async fn userOf(w: borrow World, token: borrow String) -> Result<Id, TestFailure> {
+    let s = ok(await w.auth.session(token.view()))? ?? { return Err(TestFailure.create("there is no session")); };
+    return Ok(s.user);
+}
+
+@test
+async fn addingAPasskey() -> Result<void, TestFailure> {
+    let w = siteWorld()?;
+    let ann = await w.join("ann@x.org", LONG)?;
+    let bob = await w.join("bob@x.org", LONG)?;
+    let c = borrow w.client;
+    let annId = await userOf(borrow w, borrow ann)?;
+
+    // Whoever has the password, and not the mailbox, cannot add one.
+    let his = await passkeyLink(borrow w, borrow bob, "bob@x.org")?;
+    let bobQuestion = passed(ok(await w.auth.beginPasskey(bob.view(), Some(his.view()), c))?)?;
+    let bobAnswer = String.format($"made evil {bobQuestion.challenge} 0 synced").mapErr(memory)?;
+    for (link in ["", "nothing", his.view()]) {
+        let begun = ok(await w.auth.beginPasskey(ann.view(), Some(link), c))?;
+        Check.isTrue(begun is PasskeyResult.NeedsLink, "it takes the link from the user's mailbox")?;
+        let added = ok(await w.auth.addPasskey(ann.view(), Some(link), "Evil", bobAnswer.view().bytes(), c))?;
+        Check.isTrue(added is PasskeyResult.NeedsLink, "and so does adding it")?;
+    }
+    let bare = ok(await w.auth.beginPasskey(ann.view(), null, c))?;
+    Check.isTrue(bare is PasskeyResult.NeedsLink, "it takes a link")?;
+
+    let link = await passkeyLink(borrow w, borrow ann, "ann@x.org")?;
+    let q = passed(ok(await w.auth.beginPasskey(ann.view(), Some(link.view()), c))?)?;
+    Check.isTrue(q.challenge.length == 43 && q.known.length == 0, "a question")?;
+    Check.isTrue(q.expiresAt == 1000000 + 600000, "that is good for ten minutes")?;
+    Check.equalText("ann@x.org", q.email.view())?;
+    Check.equalText(base64url(annId.bytes[..]).mapErr(memory)?.view(), q.user.view())?;
+
+    // What is not right adds nothing, and the link stays good.
+    let foreign = ok(await w.auth.addPasskey(ann.view(), Some(link.view()), "Evil", bobAnswer.view().bytes(), c))?;
+    Check.isTrue(foreign is PasskeyResult.Refused, "another user's question")?;
+    let junk = ok(await w.auth.addPasskey(ann.view(), Some(link.view()), "Evil", "junk".bytes(), c))?;
+    Check.isTrue(junk is PasskeyResult.Refused, "no answer")?;
+    Check.equalU64(2, await happened(borrow w, annId, EventKind.PasskeyRefused)?)?;
+    let answer = String.format($"made phone {q.challenge} 0 synced").mapErr(memory)?;
+    for (name in ["", "  ", "a\nb", "a\0"]) {
+        let r = ok(await w.auth.addPasskey(ann.view(), Some(link.view()), name, answer.view().bytes(), c))?;
+        Check.isTrue(r is PasskeyResult.BadName, "this is no name")?;
+    }
+    await w.noMail()?;
+    let p = passed(ok(await w.auth.addPasskey(ann.view(), Some(link.view()), " Phone ", answer.view().bytes(), c))?)?;
+    Check.equalText("Phone", p.name.view())?;
+    let _ = await w.mail(MailKind.PasskeyAdded, "ann@x.org")?;
+    Check.equalU64(1, await happened(borrow w, annId, EventKind.PasskeyAdded)?)?;
+    Check.isTrue(await w.live(borrow ann)?, "the session goes on")?;
+
+    // The link is used up. The next question names the passkey that is there, so that it is not made twice.
+    let again = ok(await w.auth.beginPasskey(ann.view(), Some(link.view()), c))?;
+    Check.isTrue(again is PasskeyResult.NeedsLink, "a link adds one")?;
+    let second = await passkeyLink(borrow w, borrow ann, "ann@x.org")?;
+    let more = passed(ok(await w.auth.beginPasskey(ann.view(), Some(second.view()), c))?)?;
+    Check.isTrue(more.known.length == 1 && more.known[0] == "cGhvbmU", "the passkey that is there")?;
+
+    // It takes a recent login.
+    w.pass(3600000);
+    Check.isTrue(ok(await w.auth.requestPasskey(ann.view(), c))? == MailResult.LoginAgain, "a recent login")?;
+    let late = ok(await w.auth.beginPasskey(ann.view(), Some(second.view()), c))?;
+    Check.isTrue(late is PasskeyResult.LoginAgain, "to begin")?;
+    let later = ok(await w.auth.addPasskey(ann.view(), Some(second.view()), "Key", answer.view().bytes(), c))?;
+    Check.isTrue(later is PasskeyResult.LoginAgain, "to add one")?;
+    let gone = ok(await w.auth.removePasskey(ann.view(), p.id, c))?;
+    return Check.isTrue(gone is PasskeyResult.LoginAgain, "and to remove one");
+}
+
+@test
+async fn loggingInWithAPasskey() -> Result<void, TestFailure> {
+    let w = siteWorld()?;
+    let c = borrow w.client;
+    let ann = await w.join("ann@x.org", LONG)?;
+    let bob = await w.join("bob@x.org", LONG)?;
+    let hers = await addOne(borrow w, borrow ann, "ann@x.org", "phone", 5)?;
+    let his = await addOne(borrow w, borrow bob, "bob@x.org", "laptop", 0)?;
+    let annId = await userOf(borrow w, borrow ann)?;
+
+    let hashes = w.asked.get().load();
+    let token = entered(await use(borrow w, "phone", 6, hers.view())?)?;
+    Check.isTrue(await userOf(borrow w, borrow token)? == annId, "it logs its user in")?;
+    Check.equalU64(hashes as u64, w.asked.get().load() as u64)?;
+    await w.noMail()?;
+
+    // Each word of an answer wrong.
+    let q = passed(ok(await w.auth.askPasskey(c))?)?;
+    Check.isTrue(q.known.length == 0 && q.user.length == 0 && q.email.length == 0, "a question tells of nobody")?;
+    let n = q.challenge.view();
+    let other = passed(ok(await w.auth.askOwnPasskey(ann.view(), c))?)?;
+    let o = other.challenge.view();
+    let u = hers.view();
+    let h = his.view();
+    let wrong = [
+        String.format($"got nobody {n} 7 synced {u} signed").mapErr(memory)?,
+        String.format($"got laptop {n} 7 synced {u} signed").mapErr(memory)?,
+        String.format($"got phone {n} 7 synced {h} signed").mapErr(memory)?,
+        String.format($"got phone {n} 7 synced - signed").mapErr(memory)?,
+        String.format($"got phone {n} 7 bound {u} signed").mapErr(memory)?,
+        String.format($"got phone {n} 7 synced {u} forged").mapErr(memory)?,
+        String.format($"got phone {o} 7 synced {u} signed").mapErr(memory)?,
+        String.format($"got phone AAAA 7 synced {u} signed").mapErr(memory)?,
+        String.from("junk").mapErr(memory)?,
+    ];
+    for (i in 0..wrong.length) {
+        let r = ok(await w.auth.loginWithPasskey(wrong[i].view().bytes(), c))?;
+        Check.isTrue(r is LoginResult.Refused, wrong[i].view())?;
+    }
+    await w.noMail()?;
+    let right = answerOf("phone", borrow q.challenge, 7, u)?;
+    let _ = entered(ok(await w.auth.loginWithPasskey(right.view().bytes(), c))?)?;
+    let twice = ok(await w.auth.loginWithPasskey(right.view().bytes(), c))?;
+    Check.isTrue(twice is LoginResult.Refused, "an answer is good once")?;
+
+    // Too late.
+    let old = passed(ok(await w.auth.askPasskey(c))?)?;
+    w.pass(600000);
+    let late = answerOf("phone", borrow old.challenge, 8, u)?;
+    Check.isTrue(ok(await w.auth.loginWithPasskey(late.view().bytes(), c))? is LoginResult.Refused, "for ten minutes")?;
+
+    // A counter that goes back: the user is told, and not for each try.
+    for (i in 0..5) {
+        Check.isTrue(await use(borrow w, "phone", 7, u)? is LoginResult.Refused, "it may be a copy")?;
+    }
+    Check.equalU64(5, await happened(borrow w, annId, EventKind.PasskeyCopied)?)?;
+    var told = await w.takeMails()?;
+    Check.isTrue(told.length > 0 && told.length < 5, "the user is told")?;
+    let first = told.pop() ?? { return Check.fail("no mail"); };
+    Check.isTrue(first.kind == MailKind.PasskeyCopied, "of a copy")?;
+    Check.isTrue(first.passkey is Some(name) && name == "phone", "which one it is")?;
+
+    // It logs a user in whose password logins have to wait.
+    for (i in 0..12) {
+        let _ = await w.login("bob@x.org", "wrong wrong wrong")?;
+    }
+    Check.isTrue(await w.login("bob@x.org", LONG)? is LoginResult.Wait(_), "the password waits")?;
+    let _ = entered(await use(borrow w, "laptop", 0, h)?)?;
+
+    // And not one who is disabled.
+    let bobId = await userOf(borrow w, borrow bob)?;
+    Check.isTrue(kept(await w.auth.store().setDisabled(bobId, true))?, "the user is disabled")?;
+    return Check.isTrue(await use(borrow w, "laptop", 0, h)? is LoginResult.Refused, "a disabled user is not let in");
+}
+
+@test
+async fn aPasskeyInPlaceOfThePassword() -> Result<void, TestFailure> {
+    let w = siteWorld()?;
+    let c = borrow w.client;
+    let ann = await w.join("ann@x.org", LONG)?;
+    let bob = await w.join("bob@x.org", LONG)?;
+    let _ = await addOne(borrow w, borrow ann, "ann@x.org", "phone", 0)?;
+    let bobs = await addOne(borrow w, borrow bob, "bob@x.org", "laptop", 0)?;
+    let annId = await userOf(borrow w, borrow ann)?;
+    w.pass(3600000);
+
+    // A login that is recent again.
+    let q = passed(ok(await w.auth.askOwnPasskey(ann.view(), c))?)?;
+    Check.isTrue(q.known.length == 1 && q.known[0] == "cGhvbmU", "one of the user's")?;
+    let his = answerOf("laptop", borrow q.challenge, 0, "-")?;
+    let foreign = ok(await w.auth.confirmWithPasskey(ann.view(), his.view().bytes(), c))?;
+    Check.isTrue(foreign is LoginResult.Refused, "another user's passkey")?;
+    Check.equalU64(1, await happened(borrow w, annId, EventKind.PasskeyRefused)?)?;
+    let named = answerOf("laptop", borrow q.challenge, 0, bobs.view())?;
+    let open = ok(await w.auth.confirmWithPasskey(ann.view(), named.view().bytes(), c))?;
+    Check.isTrue(open is LoginResult.Refused, "that says whose it is")?;
+    let login = passed(ok(await w.auth.askPasskey(c))?)?;
+    let stale = answerOf("phone", borrow login.challenge, 0, "-")?;
+    let mixed = ok(await w.auth.confirmWithPasskey(ann.view(), stale.view().bytes(), c))?;
+    Check.isTrue(mixed is LoginResult.Refused, "the question of a login page")?;
+    let right = answerOf("phone", borrow q.challenge, 0, "-")?;
+    let next = entered(ok(await w.auth.confirmWithPasskey(ann.view(), right.view().bytes(), c))?)?;
+    Check.isFalse(await w.live(borrow ann)?, "the session has a new token")?;
+    let s = ok(await w.auth.session(next.view()))? ?? { return Check.fail("the session goes on"); };
+    Check.isTrue(w.auth.isRecent(borrow s), "its login is recent")?;
+
+    // Another password.
+    let phone = entered(await w.login("ann@x.org", LONG)?)?;
+    let first = await own(borrow w, borrow next, "phone", 0)?;
+    let short = ok(await w.auth.changePasswordWithPasskey(next.view(), first.view().bytes(), "short", c))?;
+    Check.isTrue(short is PasswordResult.TooShort, "a password has a length")?;
+    let bad = ok(await w.auth.changePasswordWithPasskey(next.view(), "junk".bytes(), OTHER, c))?;
+    Check.isTrue(bad is PasswordResult.Refused, "it takes a passkey")?;
+    Check.isTrue(await w.live(borrow phone)?, "nothing has changed")?;
+    let after = opened(ok(await w.auth.changePasswordWithPasskey(next.view(), first.view().bytes(), OTHER, c))?)?;
+    let _ = await w.mail(MailKind.PasswordChanged, "ann@x.org")?;
+    Check.isFalse(await w.live(borrow phone)? || await w.live(borrow next)?, "the other sessions are over")?;
+    Check.isTrue(await w.live(borrow after)?, "this one is not")?;
+    Check.isTrue(await w.login("ann@x.org", LONG)? is LoginResult.Refused, "the old password is gone")?;
+    let _ = entered(await w.login("ann@x.org", OTHER)?)?;
+    let used = ok(await w.auth.changePasswordWithPasskey(after.view(), first.view().bytes(), LONG, c))?;
+    return Check.isTrue(used is PasswordResult.Refused, "an answer is good once");
+}
+
+@test
+async fn namesAndRemoval() -> Result<void, TestFailure> {
+    let w = siteWorld()?;
+    let c = borrow w.client;
+    let ann = await w.join("ann@x.org", LONG)?;
+    let bob = await w.join("bob@x.org", LONG)?;
+    let hers = await addOne(borrow w, borrow ann, "ann@x.org", "phone", 0)?;
+    let all = passed(ok(await w.auth.passkeys(ann.view()))?)?;
+    Check.equalU64(1, all.length as u64)?;
+    let id = all[0].id;
+    let foreign = ok(await w.auth.renamePasskey(bob.view(), id, "Mine"))?;
+    Check.isTrue(foreign is PasskeyResult.Missing, "nobody else renames it")?;
+    Check.isTrue(ok(await w.auth.renamePasskey(ann.view(), id, "a\tb"))? is PasskeyResult.BadName, "no name")?;
+    let ten = "123456789 ";
+    let long = String.format($"{ten}{ten}{ten}{ten}{ten}{ten}{ten}{ten}{ten}12345678éé").mapErr(memory)?;
+    let _ = passed(ok(await w.auth.renamePasskey(ann.view(), id, long.view()))?)?;
+    let shorter = passed(ok(await w.auth.passkeys(ann.view()))?)?;
+    Check.equalU64(100, shorter[0].name.length as u64)?;
+    Check.isTrue(shorter[0].name.view().endsWith("8é"), "a long name is cut off after a letter")?;
+    let _ = passed(ok(await w.auth.renamePasskey(ann.view(), id, "Old phone"))?)?;
+    Check.isTrue(ok(await w.auth.removePasskey(bob.view(), id, c))? is PasskeyResult.Missing, "nor removes it")?;
+    await w.noMail()?;
+
+    let lost = entered(await use(borrow w, "phone", 0, hers.view())?)?;
+    let _ = passed(ok(await w.auth.removePasskey(ann.view(), id, c))?)?;
+    Check.equalText("Old phone", await aboutOne(borrow w, MailKind.PasskeyRemoved)?.view())?;
+    Check.isTrue(await w.live(borrow ann)? && !await w.live(borrow lost)?, "the lost device is logged out")?;
+    Check.isTrue(await use(borrow w, "phone", 0, hers.view())? is LoginResult.Refused, "and does not log in")?;
+    let none = ok(await w.auth.askOwnPasskey(ann.view(), c))?;
+    Check.isTrue(none is PasskeyResult.Missing, "there is none to ask for")?;
+    return Check.equalU64(0, passed(ok(await w.auth.passkeys(ann.view()))?)?.length as u64);
+}
+
+/// The switch: each way to a session but a passkey, and a recovery code with the password.
+@test
+async fn onlyAPasskeyLogsIn() -> Result<void, TestFailure> {
+    let w = siteWorld()?;
+    let c = borrow w.client;
+    let ann = await w.join("ann@x.org", LONG)?;
+    let phone = entered(await w.login("ann@x.org", LONG)?)?;
+    let user = await addOne(borrow w, borrow ann, "ann@x.org", "phone", 0)?;
+    let junk = ok(await w.auth.requirePasskeys(ann.view(), "junk".bytes(), c))?;
+    Check.isTrue(junk is PasskeyResult.Refused, "it takes a passkey")?;
+    Check.isTrue(ok(await w.auth.allowPassword(ann.view(), c))? is FactorResult.Off, "it is off")?;
+    let on = await requireThem(borrow w, borrow ann, "ann@x.org", "phone")?;
+    let token = on.login.token;
+    Check.equalU64(10, on.codes.length as u64)?;
+    Check.isFalse(await w.live(borrow phone)? || await w.live(borrow ann)?, "the other sessions are over")?;
+
+    // A right password says what is missing; a wrong one says nothing.
+    Check.isTrue(await w.login("ann@x.org", LONG)? is LoginResult.NeedsPasskey, "a password is not enough")?;
+    Check.isTrue(await w.login("ann@x.org", OTHER)? is LoginResult.Refused, "a wrong one is wrong")?;
+    Check.isTrue(await enter(borrow w, "ann@x.org", LONG, "123456")? is LoginResult.NeedsPasskey, "nor is a code")?;
+    let confirmed = ok(await w.auth.confirmLogin(token.view(), LONG, null, c))?;
+    Check.isTrue(confirmed is LoginResult.NeedsPasskey, "nor for a recent login")?;
+    let changed = ok(await w.auth.changePassword(token.view(), LONG, OTHER, null, c))?;
+    Check.isTrue(changed is PasswordResult.NeedsPasskey, "nor for another password")?;
+    await w.noMail()?;
+
+    // Nor is the mailbox, which does not take the passkeys away either.
+    let _ = ok(await w.auth.requestPasswordReset("ann@x.org", c))?;
+    let link = await w.mail(MailKind.ResetPassword, "ann@x.org")?;
+    let reset = ok(await w.auth.choosePassword(link.view(), OTHER, true, c))?;
+    Check.isTrue(reset is PasswordResult.LogIn, "nobody is logged in by it")?;
+    let _ = await w.mail(MailKind.PasswordChanged, "ann@x.org")?;
+    Check.isTrue(await w.login("ann@x.org", OTHER)? is LoginResult.NeedsPasskey, "a new password is not enough")?;
+
+    // An app beside it changes nothing.
+    w.pass(600000);
+    let inside = entered(await use(borrow w, "phone", 0, user.view())?)?;
+    let third = await factorLink(borrow w, inside.view(), "ann@x.org")?;
+    let setup = factored(ok(await w.auth.beginSecondFactor(inside.view(), third.view()))?)?;
+    let app = App.told(setup.secret.view())?;
+    let code = app.shows(borrow w, 0)?;
+    let both = factored(ok(await w.auth.confirmSecondFactor(inside.view(), code.view(), c))?)?;
+    let _ = await w.mail(MailKind.SecondFactorOn, "ann@x.org")?;
+    w.pass(30000);
+    let next = app.shows(borrow w, 0)?;
+    Check.isTrue(await enter(borrow w, "ann@x.org", OTHER, next.view())? is LoginResult.NeedsPasskey, "a right code")?;
+    let _ = factored(ok(await w.auth.turnOffSecondFactor(both.login.token.view(), c))?)?;
+    let _ = await w.mail(MailKind.SecondFactorOff, "ann@x.org")?;
+    Check.isTrue(await w.login("ann@x.org", OTHER)? is LoginResult.NeedsPasskey, "without the app too")?;
+
+    // The way back: a recovery code, which the user is told of, and which turns the switch off.
+    let back = entered(await enter(borrow w, "ann@x.org", OTHER, both.codes[0].view())?)?;
+    let _ = await w.mail(MailKind.RecoveryCodeUsed, "ann@x.org")?;
+    let passkey = passed(ok(await w.auth.passkeys(back.view()))?)?[0].id;
+    let last = ok(await w.auth.removePasskey(back.view(), passkey, c))?;
+    Check.isTrue(last is PasskeyResult.LastOne, "the last one stays")?;
+    await w.noMail()?;
+    let _ = factored(ok(await w.auth.allowPassword(back.view(), c))?)?;
+    let _ = await w.mail(MailKind.OnlyPasskeysOff, "ann@x.org")?;
+    let _ = entered(await w.login("ann@x.org", OTHER)?)?;
+    let id = await userOf(borrow w, borrow back)?;
+    Check.equalU64(1, await happened(borrow w, id, EventKind.OnlyPasskeysOn)?)?;
+    Check.equalU64(1, await happened(borrow w, id, EventKind.OnlyPasskeysOff)?)?;
+    return Check.isTrue(ok(await w.auth.removePasskey(back.view(), passkey, c))? is PasskeyResult.Done(_), "it goes now");
+}
+
+/// With the switch on, or an app, a recent login has more than a password in it.
+@test
+async fn whoIsProtectedNeedsNoLink() -> Result<void, TestFailure> {
+    let w = siteWorld()?;
+    let c = borrow w.client;
+    let ann = await w.join("ann@x.org", LONG)?;
+    let _ = await addOne(borrow w, borrow ann, "ann@x.org", "phone", 0)?;
+    let on = await requireThem(borrow w, borrow ann, "ann@x.org", "phone")?;
+    let bob = await w.join("bob@x.org", LONG)?;
+    let careful = await turnOn(borrow w, bob.view(), "bob@x.org")?;
+    for (token in [on.login.token.view(), careful.token.view()]) {
+        let q = passed(ok(await w.auth.beginPasskey(token, null, c))?)?;
+        let answer = String.format($"made key-{q.user} {q.challenge} 0 synced").mapErr(memory)?;
+        let _ = passed(ok(await w.auth.addPasskey(token, null, "Key", answer.view().bytes(), c))?)?;
+        let told = await w.takeMails()?;
+        Check.isTrue(told.length == 1 && told[0].kind == MailKind.PasskeyAdded, "the user is told")?;
+    }
+    return Ok();
+}
+
+@test
+async fn aResetKeepsPasskeysUnlessAsked() -> Result<void, TestFailure> {
+    let w = siteWorld()?;
+    let c = borrow w.client;
+    let ann = await w.join("ann@x.org", LONG)?;
+    let _ = await addOne(borrow w, borrow ann, "ann@x.org", "phone", 0)?;
+    for (drops in [false, true]) {
+        w.pass(600000);
+        let _ = ok(await w.auth.requestPasswordReset("ann@x.org", c))?;
+        let link = await w.mail(MailKind.ResetPassword, "ann@x.org")?;
+        let token = opened(ok(await w.auth.choosePassword(link.view(), OTHER, drops, c))?)?;
+        let _ = await w.takeMails()?;
+        let left = passed(ok(await w.auth.passkeys(token.view()))?)?.length;
+        Check.equalU64(if (drops) 0 else 1, left as u64)?;
+    }
+    return Ok();
+}
+
+@test
+async fn questionsHaveALimit() -> Result<void, TestFailure> {
+    let w = siteWorld()?;
+    let ann = await w.join("ann@x.org", LONG)?;
+    var asked: u64 = 0;
+    while (asked < 5000) {
+        match (ok(await w.auth.askPasskey(borrow w.client))?) {
+            PasskeyResult.Done(_) => { asked += 1; }
+            PasskeyResult.Wait(ms) => {
+                Check.isTrue(ms > 0 && asked >= 60, "after a number of them")?;
+                let r = ok(await w.auth.loginWithPasskey("junk".bytes(), borrow w.client))?;
+                Check.isTrue(r is LoginResult.Wait(_), "and answers wait too")?;
+                let elsewhere = Client {
+                    address: String.from("198.51.100.7").mapErr(memory)?,
+                    device: String.from("").mapErr(memory)?,
+                };
+                let other = ok(await w.auth.askPasskey(borrow elsewhere))?;
+                return Check.isTrue(other is PasskeyResult.Done(_), "but not those of others");
+            }
+            _ => { return Check.fail("a question is asked"); }
+        }
+    }
+    return Check.fail("there is no limit");
+}
+
+@test
+async fn withoutASiteThereAreNone() -> Result<void, TestFailure> {
+    let w = world(0, 0)?;
+    let c = borrow w.client;
+    let ann = await w.join("ann@x.org", LONG)?;
+    let t = ann.view();
+    Check.isTrue(w.auth.passkeySite().isNull(), "there is no site")?;
+    Check.isTrue(ok(await w.auth.askPasskey(c))? is PasskeyResult.NotSetUp, "askPasskey")?;
+    Check.isTrue(ok(await w.auth.askOwnPasskey(t, c))? is PasskeyResult.NotSetUp, "askOwnPasskey")?;
+    Check.isTrue(ok(await w.auth.requestPasskey(t, c))? == MailResult.NotSetUp, "requestPasskey")?;
+    Check.isTrue(ok(await w.auth.beginPasskey(t, null, c))? is PasskeyResult.NotSetUp, "beginPasskey")?;
+    Check.isTrue(ok(await w.auth.addPasskey(t, null, "a", "x".bytes(), c))? is PasskeyResult.NotSetUp, "addPasskey")?;
+    let login = ok(await w.auth.loginWithPasskey("x".bytes(), c))?;
+    Check.isTrue(login is LoginResult.Refused, "loginWithPasskey")?;
+    return await w.noMail();
+}
+
+@test
+async fn withoutASessionThereAreNone() -> Result<void, TestFailure> {
+    let w = siteWorld()?;
+    let c = borrow w.client;
+    let id = Id.fromU64(1);
+    let a = "x".bytes();
+    for (t in ["", "x"]) {
+        Check.isTrue(ok(await w.auth.passkeys(t))? is PasskeyResult.NoSession, "passkeys")?;
+        Check.isTrue(ok(await w.auth.askOwnPasskey(t, c))? is PasskeyResult.NoSession, "askOwnPasskey")?;
+        Check.isTrue(ok(await w.auth.requestPasskey(t, c))? == MailResult.NoSession, "requestPasskey")?;
+        Check.isTrue(ok(await w.auth.beginPasskey(t, null, c))? is PasskeyResult.NoSession, "beginPasskey")?;
+        Check.isTrue(ok(await w.auth.addPasskey(t, null, "a", a, c))? is PasskeyResult.NoSession, "addPasskey")?;
+        Check.isTrue(ok(await w.auth.renamePasskey(t, id, "a"))? is PasskeyResult.NoSession, "renamePasskey")?;
+        Check.isTrue(ok(await w.auth.removePasskey(t, id, c))? is PasskeyResult.NoSession, "removePasskey")?;
+        Check.isTrue(ok(await w.auth.requirePasskeys(t, a, c))? is PasskeyResult.NoSession, "requirePasskeys")?;
+        Check.isTrue(ok(await w.auth.allowPassword(t, c))? is FactorResult.NoSession, "allowPassword")?;
+        Check.isTrue(ok(await w.auth.confirmWithPasskey(t, a, c))? is LoginResult.Refused, "confirmWithPasskey")?;
+        let p = ok(await w.auth.changePasswordWithPasskey(t, a, OTHER, c))?;
+        Check.isTrue(p is PasswordResult.NoSession, "changePasswordWithPasskey")?;
+    }
+    return Ok();
+}
+
+/// The RP ID of the site at `origin` with the domain `id` ("" for none); "-" if there is none.
+fn siteId(origin: StringView, id: StringView) -> Result<String, TestFailure> {
+    let site = PasskeySite.create("X", origin, if (id == "") null else Some(id)).mapErr(memory)?;
+    match (site) {
+        Some(s) => {
+            Check.equalText(origin, s.origin.view())?;
+            return Ok(s.id);
+        }
+        null => { return String.from("-").mapErr(memory); }
+    }
+}
+
+@test
+fn whichSitesHavePasskeys() -> Result<void, TestFailure> {
+    Check.equalText("x.org", siteId("https://x.org", "")?.view())?;
+    Check.equalText("app.x.org", siteId("https://app.x.org:8443", "")?.view())?;
+    Check.equalText("x.org", siteId("https://app.x.org", "x.org")?.view())?;
+    Check.equalText("app.x.org", siteId("https://app.x.org", "app.x.org")?.view())?;
+    Check.equalText("localhost", siteId("http://localhost:8080", "")?.view())?;
+    Check.equalText("app.localhost", siteId("http://app.localhost", "")?.view())?;
+    for (origin in [
+        "",
+        "x.org",
+        "http://x.org",
+        "ftp://x.org",
+        "https://",
+        "https://X.org",
+        "https://x.org/",
+        "https://x.org:443",
+        "https://x.org:",
+        "https://x.org:x",
+        "https://x.org:080",
+        "https://x.org:65536",
+        "http://localhost:80",
+        "https://192.0.2.1",
+        "https://[::1]",
+        "https://x..org",
+        "https://.x.org",
+        "https://x.org.",
+        "http://notlocalhost",
+        "https://a@x.org",
+    ]) {
+        Check.equalText("-", siteId(origin, "")?.view())?;
+    }
+    for (id in ["org", "ple.org", "y.org", ".x.org", "app.x.org.", "b.app.x.org", "X.org"]) {
+        Check.equalText("-", siteId("https://app.x.org", id)?.view())?;
+    }
+    return Check.equalText("-", siteId("https://app.example.org", "ple.org")?.view());
+}

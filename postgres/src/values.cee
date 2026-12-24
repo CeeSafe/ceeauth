@@ -47,6 +47,12 @@ impl Args {
         return added(a, done);
     }
 
+    fn bytes(this, b: Slice<u8>) -> Result<Args, Failure> {
+        var a = this;
+        let done = a.params.bytes(b);
+        return added(a, done);
+    }
+
     fn integer(this, n: i64) -> Result<Args, Failure> {
         var a = this;
         let done = a.params.int64(n);
@@ -158,6 +164,16 @@ fn sealedAt(r: borrow PgRows, n: usize, i: usize) -> Result<SealedSecret, Failur
     return if (unhex(text, mut bytes[..])) Ok(SealedSecret { bytes: bytes }) else Err(corrupt());
 }
 
+/// As `digestAt`, of any length.
+fn bytesAt(r: borrow PgRows, n: usize, i: usize) -> Result<Vector<u8>, Failure> {
+    let text = r.text(n, i) ?? { return Err(corrupt()); };
+    var out = Vector<u8>.create();
+    for (k in 0..text.length / 2) {
+        out.push(0).mapErr(memory)?;
+    }
+    return if (unhex(text, mut out.viewMut())) Ok(out) else Err(corrupt());
+}
+
 // ---- Enums. The numbers are in databases: one that is used is never given to another value.
 
 fn roleNumber(role: Role) -> i64 => match (role) {
@@ -178,6 +194,20 @@ fn purposeNumber(purpose: Purpose) -> i64 => match (purpose) {
     Purpose.ResetPassword => 2,
     Purpose.ChangeEmail => 3,
     Purpose.SecondFactor => 4,
+    Purpose.AddPasskey => 5,
+};
+
+fn askedNumber(asked: Asked) -> i64 => match (asked) {
+    Asked.LogIn => 1,
+    Asked.Confirm(_) => 2,
+    Asked.Add(_) => 3,
+};
+
+/// Whom a challenge is for, where that is known.
+fn askedUser(asked: Asked) -> Id? => match (asked) {
+    Asked.LogIn => null,
+    Asked.Confirm(user) => Some(user),
+    Asked.Add(user) => Some(user),
 };
 
 fn kindNumber(kind: EventKind) -> i64 => match (kind) {
@@ -207,6 +237,12 @@ fn kindNumber(kind: EventKind) -> i64 => match (kind) {
     EventKind.CodeRefused => 24,
     EventKind.RecoveryCodeUsed => 25,
     EventKind.RecoveryCodesReplaced => 26,
+    EventKind.PasskeyAdded => 27,
+    EventKind.PasskeyRemoved => 28,
+    EventKind.PasskeyRefused => 29,
+    EventKind.PasskeyCopied => 30,
+    EventKind.OnlyPasskeysOn => 31,
+    EventKind.OnlyPasskeysOff => 32,
 };
 
 fn kindOf(n: i64) -> Result<EventKind, Failure> => match (n) {
@@ -236,6 +272,12 @@ fn kindOf(n: i64) -> Result<EventKind, Failure> => match (n) {
     24 => Ok(EventKind.CodeRefused),
     25 => Ok(EventKind.RecoveryCodeUsed),
     26 => Ok(EventKind.RecoveryCodesReplaced),
+    27 => Ok(EventKind.PasskeyAdded),
+    28 => Ok(EventKind.PasskeyRemoved),
+    29 => Ok(EventKind.PasskeyRefused),
+    30 => Ok(EventKind.PasskeyCopied),
+    31 => Ok(EventKind.OnlyPasskeysOn),
+    32 => Ok(EventKind.OnlyPasskeysOff),
     _ => Err(corrupt()),
 };
 
@@ -261,6 +303,19 @@ fn sessionOf(r: borrow PgRows, n: usize) -> Result<Session, Failure> => Ok(Sessi
     seenAt: integerAt(r, n, 6)?,
     idleUntil: integerAt(r, n, 7)?,
     expiresAt: integerAt(r, n, 8)?,
+});
+
+fn passkeyOf(r: borrow PgRows, n: usize) -> Result<Passkey, Failure> => Ok(Passkey {
+    id: idAt(r, n, 0)?,
+    user: idAt(r, n, 1)?,
+    name: textAt(r, n, 2)?,
+    credential: bytesAt(r, n, 3)?,
+    key: bytesAt(r, n, 4)?,
+    counter: truncate<u32>(integerAt(r, n, 5)?),
+    synced: boolAt(r, n, 6)?,
+    backedUp: boolAt(r, n, 7)?,
+    createdAt: integerAt(r, n, 8)?,
+    usedAt: maybeIntegerAt(r, n, 9)?,
 });
 
 fn memberOf(r: borrow PgRows, n: usize) -> Result<Member, Failure> => Ok(Member {

@@ -12,6 +12,8 @@ public enum SiteError {
     BadOrigin,
     /// `http` is for this machine only: `localhost`, `127.0.0.1` and `[::1]`.
     NotSecure,
+    /// The passkeys of the `Auth` are for the pages of another origin (`Auth.withPasskeys`), so none would be taken here.
+    OtherPasskeys,
     OutOfMemory,
 }
 
@@ -37,6 +39,9 @@ impl AuthSite {
         }
         if (!secure && !isLocal(place)) {
             return Err(SiteError.NotSecure);
+        }
+        if (auth.passkeySite() is Some(on) && on.origin != origin) {
+            return Err(SiteError.OtherPasskeys);
         }
         return Ok(AuthSite {
             flows: auth,

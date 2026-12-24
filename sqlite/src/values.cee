@@ -41,6 +41,8 @@ impl Args {
 
     fn sealed(this, s: SealedSecret) -> Result<Args, StoreError> => this.add(SqliteValue.blob(s.bytes[..]));
 
+    fn bytes(this, b: Slice<u8>) -> Result<Args, StoreError> => this.add(SqliteValue.blob(b));
+
     fn integer(this, n: i64) -> Result<Args, StoreError> => this.add(Ok(SqliteValue.Integer(n)));
 
     fn maybeInteger(this, n: i64?) -> Result<Args, StoreError> => match (n) {
@@ -166,6 +168,20 @@ fn sealedAt(r: borrow Vector<SqliteValue>, i: usize) -> Result<SealedSecret, Sto
     return Err(StoreError.Corrupt);
 }
 
+fn bytesAt(r: borrow Vector<SqliteValue>, i: usize) -> Result<Vector<u8>, StoreError> {
+    if (i < r.length) {
+        match (borrow r[i]) {
+            SqliteValue.Blob(b) => {
+                var out = Vector<u8>.create();
+                out.extend(b.view()).mapErr(storeMemory)?;
+                return Ok(out);
+            }
+            _ => {}
+        }
+    }
+    return Err(StoreError.Corrupt);
+}
+
 // ---- Enums. The numbers are in databases: one that is used is never given to another value.
 
 fn roleNumber(role: Role) -> i64 => match (role) {
@@ -186,6 +202,20 @@ fn purposeNumber(purpose: Purpose) -> i64 => match (purpose) {
     Purpose.ResetPassword => 2,
     Purpose.ChangeEmail => 3,
     Purpose.SecondFactor => 4,
+    Purpose.AddPasskey => 5,
+};
+
+fn askedNumber(asked: Asked) -> i64 => match (asked) {
+    Asked.LogIn => 1,
+    Asked.Confirm(_) => 2,
+    Asked.Add(_) => 3,
+};
+
+/// Whom a challenge is for, where that is known.
+fn askedUser(asked: Asked) -> Id? => match (asked) {
+    Asked.LogIn => null,
+    Asked.Confirm(user) => Some(user),
+    Asked.Add(user) => Some(user),
 };
 
 fn kindNumber(kind: EventKind) -> i64 => match (kind) {
@@ -215,6 +245,12 @@ fn kindNumber(kind: EventKind) -> i64 => match (kind) {
     EventKind.CodeRefused => 24,
     EventKind.RecoveryCodeUsed => 25,
     EventKind.RecoveryCodesReplaced => 26,
+    EventKind.PasskeyAdded => 27,
+    EventKind.PasskeyRemoved => 28,
+    EventKind.PasskeyRefused => 29,
+    EventKind.PasskeyCopied => 30,
+    EventKind.OnlyPasskeysOn => 31,
+    EventKind.OnlyPasskeysOff => 32,
 };
 
 fn kindOf(n: i64) -> Result<EventKind, StoreError> => match (n) {
@@ -244,6 +280,12 @@ fn kindOf(n: i64) -> Result<EventKind, StoreError> => match (n) {
     24 => Ok(EventKind.CodeRefused),
     25 => Ok(EventKind.RecoveryCodeUsed),
     26 => Ok(EventKind.RecoveryCodesReplaced),
+    27 => Ok(EventKind.PasskeyAdded),
+    28 => Ok(EventKind.PasskeyRemoved),
+    29 => Ok(EventKind.PasskeyRefused),
+    30 => Ok(EventKind.PasskeyCopied),
+    31 => Ok(EventKind.OnlyPasskeysOn),
+    32 => Ok(EventKind.OnlyPasskeysOff),
     _ => Err(StoreError.Corrupt),
 };
 
@@ -269,6 +311,19 @@ fn sessionOf(r: borrow Vector<SqliteValue>) -> Result<Session, StoreError> => Ok
     seenAt: integerAt(r, 6)?,
     idleUntil: integerAt(r, 7)?,
     expiresAt: integerAt(r, 8)?,
+});
+
+fn passkeyOf(r: borrow Vector<SqliteValue>) -> Result<Passkey, StoreError> => Ok(Passkey {
+    id: idAt(r, 0)?,
+    user: idAt(r, 1)?,
+    name: textAt(r, 2)?,
+    credential: bytesAt(r, 3)?,
+    key: bytesAt(r, 4)?,
+    counter: truncate<u32>(integerAt(r, 5)?),
+    synced: integerAt(r, 6)? != 0,
+    backedUp: integerAt(r, 7)? != 0,
+    createdAt: integerAt(r, 8)?,
+    usedAt: maybeIntegerAt(r, 9)?,
 });
 
 fn memberOf(r: borrow Vector<SqliteValue>) -> Result<Member, StoreError> => Ok(Member {
