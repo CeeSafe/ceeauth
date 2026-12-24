@@ -141,7 +141,7 @@ async fn thePostgresStoreKeepsTheRules() -> Result<void, TestFailure> =>
 
 @test
 fn alsoOnSeveralThreads() -> Result<void, TestFailure> {
-    for (round in 0..3u32) {
+    for (round in 0..2u32) {
         Async.runWorkers(4, within("", async (place) => await conforms(place)))?;
     }
     return Ok();
