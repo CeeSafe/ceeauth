@@ -2,13 +2,14 @@
 
 Accounts, logins and sessions for [CeeSafe](https://ceesafe.github.io/CeeSafe/) applications.
 
-**Not ready to protect anything.** The login flows are there (phase 1), without HTTP and without a store that keeps
-anything (phase 2). Nobody outside has reviewed it.
+**Not ready to protect anything.** The login flows are there (phase 1). Of phase 2 there is the SQLite store, not yet
+tested with several processes or against crashes; HTTP is still missing. Nobody outside has reviewed it.
 
 | Package | What it has now |
 |---|---|
 | `ceeauth` (this directory) | `Auth`: signing up, logging in, sessions, resetting a password, changing an address; `User`, `Session`, `OneTimeToken`, `Event`; `Organization`, `Member`, `Invitation`; the storage interface `AuthStore`; `MemoryStore`, for tests and development |
 | [`conformance`](conformance) | the rules of `AuthStore` as checks for any store |
+| [`sqlite`](sqlite) | `SqliteStore`, which keeps it all in an SQLite file |
 | [`password`](password) | `Argon2Passwords`, the password hash for `Auth`; Argon2id (RFC 9106) |
 | [`tools`](tools) | `argon2_bench` times password hashing; `mutate.py` checks the tests |
 

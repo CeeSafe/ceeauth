@@ -222,6 +222,10 @@ public interface AuthStore {
 
     /// Removes the sessions, tokens, invitations and throttles that are over at `now`; how many.
     async fn purge(borrow this, now: i64) -> Result<u64, StoreError>;
+
+    /// Removes the events from before `before`; how many. They have network addresses in them, so an application says
+    /// how long it keeps them; `purge` leaves them alone.
+    async fn purgeEvents(borrow this, before: i64) -> Result<u64, StoreError>;
 }
 
 /// The arithmetic of `takeTry`, which every store shares: a key keeps one time, that at which all its tries will have

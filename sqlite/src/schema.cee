@@ -1,0 +1,159 @@
+// The tables, and the steps that make them.
+import sqlite.Connection;
+import sqlite.Params;
+import sqlite.SqliteError;
+import sqlite.SqliteValue;
+
+/// Why a database could not be opened as a store, or not be migrated.
+public enum OpenError {
+    /// It has no tables of ceeauth's: `SqliteStore.migrate` was never run on it.
+    NoSchema,
+    /// Its tables are of this version, older than the program's: `SqliteStore.migrate` brings them up to date.
+    OldSchema(i64),
+    /// Its tables are of this version, newer than the program knows. Nothing was changed.
+    NewSchema(i64),
+    /// SQLite could not do it, and says why.
+    Failed(String),
+    OutOfMemory,
+}
+
+fn unopened(e: SqliteError) -> OpenError => match (e.messageText()) {
+    Ok(text) => OpenError.Failed(text),
+    Err(_) => OpenError.OutOfMemory,
+};
+
+/// The steps, each of which takes the tables from the version of its place to the next. One that has been released is
+/// never changed: databases have been through it. The `typeof` checks say what STRICT does: the original SQLite keeps to
+/// STRICT, and the engine this is built on reads the word and does not.
+const STEPS: [StringView; 1] = [
+    """
+    CREATE TABLE ceeauth_users (
+        id BLOB NOT NULL PRIMARY KEY CHECK (typeof(id) = 'blob' AND length(id) = 16),
+        email TEXT NOT NULL UNIQUE CHECK (typeof(email) = 'text'),
+        email_verified_at INTEGER CHECK (typeof(email_verified_at) IN ('integer', 'null')),
+        password_hash TEXT CHECK (typeof(password_hash) IN ('text', 'null')),
+        disabled INTEGER NOT NULL CHECK (typeof(disabled) = 'integer' AND disabled IN (0, 1)),
+        epoch INTEGER NOT NULL CHECK (typeof(epoch) = 'integer'),
+        created_at INTEGER NOT NULL CHECK (typeof(created_at) = 'integer')
+    ) STRICT;
+    CREATE TABLE ceeauth_sessions (
+        token BLOB NOT NULL PRIMARY KEY CHECK (typeof(token) = 'blob' AND length(token) = 32),
+        id BLOB NOT NULL UNIQUE CHECK (typeof(id) = 'blob' AND length(id) = 16),
+        user_id BLOB NOT NULL REFERENCES ceeauth_users (id) CHECK (typeof(user_id) = 'blob'),
+        device TEXT NOT NULL CHECK (typeof(device) = 'text'),
+        created_at INTEGER NOT NULL CHECK (typeof(created_at) = 'integer'),
+        authenticated_at INTEGER NOT NULL CHECK (typeof(authenticated_at) = 'integer'),
+        seen_at INTEGER NOT NULL CHECK (typeof(seen_at) = 'integer'),
+        idle_until INTEGER NOT NULL CHECK (typeof(idle_until) = 'integer'),
+        expires_at INTEGER NOT NULL CHECK (typeof(expires_at) = 'integer')
+    ) STRICT;
+    CREATE INDEX ceeauth_sessions_user ON ceeauth_sessions (user_id);
+    CREATE TABLE ceeauth_tokens (
+        token BLOB NOT NULL PRIMARY KEY CHECK (typeof(token) = 'blob' AND length(token) = 32),
+        user_id BLOB NOT NULL REFERENCES ceeauth_users (id) CHECK (typeof(user_id) = 'blob'),
+        purpose INTEGER NOT NULL CHECK (typeof(purpose) = 'integer'),
+        email TEXT NOT NULL CHECK (typeof(email) = 'text'),
+        expires_at INTEGER NOT NULL CHECK (typeof(expires_at) = 'integer'),
+        UNIQUE (user_id, purpose)
+    ) STRICT;
+    CREATE TABLE ceeauth_organizations (
+        id BLOB NOT NULL PRIMARY KEY CHECK (typeof(id) = 'blob' AND length(id) = 16),
+        name TEXT NOT NULL CHECK (typeof(name) = 'text'),
+        created_at INTEGER NOT NULL CHECK (typeof(created_at) = 'integer')
+    ) STRICT;
+    CREATE TABLE ceeauth_members (
+        organization_id BLOB NOT NULL REFERENCES ceeauth_organizations (id) CHECK (typeof(organization_id) = 'blob'),
+        user_id BLOB NOT NULL REFERENCES ceeauth_users (id) CHECK (typeof(user_id) = 'blob'),
+        role INTEGER NOT NULL CHECK (typeof(role) = 'integer'),
+        joined_at INTEGER NOT NULL CHECK (typeof(joined_at) = 'integer'),
+        PRIMARY KEY (organization_id, user_id)
+    ) STRICT;
+    CREATE INDEX ceeauth_members_user ON ceeauth_members (user_id, organization_id);
+    CREATE TABLE ceeauth_invitations (
+        token BLOB NOT NULL PRIMARY KEY CHECK (typeof(token) = 'blob' AND length(token) = 32),
+        organization_id BLOB NOT NULL REFERENCES ceeauth_organizations (id) CHECK (typeof(organization_id) = 'blob'),
+        email TEXT NOT NULL CHECK (typeof(email) = 'text'),
+        role INTEGER NOT NULL CHECK (typeof(role) = 'integer'),
+        invited_by BLOB REFERENCES ceeauth_users (id) CHECK (typeof(invited_by) IN ('blob', 'null')),
+        expires_at INTEGER NOT NULL CHECK (typeof(expires_at) = 'integer'),
+        UNIQUE (organization_id, email)
+    ) STRICT;
+    CREATE INDEX ceeauth_invitations_by ON ceeauth_invitations (invited_by);
+    CREATE TABLE ceeauth_throttles (
+        key BLOB NOT NULL PRIMARY KEY CHECK (typeof(key) = 'blob' AND length(key) = 32),
+        until INTEGER NOT NULL CHECK (typeof(until) = 'integer')
+    ) STRICT;
+    CREATE TABLE ceeauth_events (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        at INTEGER NOT NULL CHECK (typeof(at) = 'integer'),
+        kind INTEGER NOT NULL CHECK (typeof(kind) = 'integer'),
+        user_id BLOB CHECK (typeof(user_id) IN ('blob', 'null')),
+        by_id BLOB CHECK (typeof(by_id) IN ('blob', 'null')),
+        organization_id BLOB CHECK (typeof(organization_id) IN ('blob', 'null')),
+        address TEXT NOT NULL CHECK (typeof(address) = 'text')
+    ) STRICT;
+    CREATE INDEX ceeauth_events_user ON ceeauth_events (user_id);
+    CREATE INDEX ceeauth_events_organization ON ceeauth_events (organization_id);
+    CREATE INDEX ceeauth_events_at ON ceeauth_events (at);
+    """,
+];
+
+/// The version of the tables; null when there are none.
+fn versionOf(c: borrow mut Connection) -> Result<i64?, SqliteError> {
+    let none = Params.create();
+    let there = c.scalar("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'ceeauth_schema'", borrow none)?;
+    if (there.isNull()) {
+        return Ok(null);
+    }
+    match (c.scalar("SELECT version FROM ceeauth_schema", borrow none)?) {
+        Some(SqliteValue.Integer(version)) => { return Ok(Some(version)); }
+        _ => { return Ok(null); }
+    }
+}
+
+/// Checks that the tables are those this program knows.
+fn known(c: borrow mut Connection) -> Result<void, OpenError> {
+    let version = versionOf(c).mapErr(unopened)? ?? { return Err(OpenError.NoSchema); };
+    let ours = truncate<i64>(STEPS.length);
+    if (version < ours) {
+        return Err(OpenError.OldSchema(version));
+    }
+    return if (version > ours) Err(OpenError.NewSchema(version)) else Ok();
+}
+
+/// Takes the steps that the database has not been through, all of them or none.
+fn migrated(c: borrow mut Connection) -> Result<void, OpenError> {
+    // It stays with the file. It cannot be changed inside a transaction.
+    c.executeScript("PRAGMA journal_mode = WAL").mapErr(unopened)?;
+    // Two programs that start together: the second waits here, and finds nothing left to do.
+    c.executeScript("BEGIN IMMEDIATE").mapErr(unopened)?;
+    match (stepped(c)) {
+        Ok() => { return c.commit().mapErr(unopened); }
+        Err(e) => {
+            let _ = c.rollback();
+            return Err(e);
+        }
+    }
+}
+
+fn stepped(c: borrow mut Connection) -> Result<void, OpenError> {
+    var version = versionOf(c).mapErr(unopened)?;
+    let ours = truncate<i64>(STEPS.length);
+    if (version.isNull()) {
+        c.executeScript(
+            "CREATE TABLE ceeauth_schema (one INTEGER PRIMARY KEY CHECK (one = 1), version INTEGER NOT NULL) STRICT; INSERT INTO ceeauth_schema VALUES (1, 0)",
+        ).mapErr(unopened)?;
+        version = Some(0);
+    }
+    let from = version ?? 0;
+    if (from > ours) {
+        return Err(OpenError.NewSchema(from));
+    }
+    for (i in truncate<usize>(from)..STEPS.length) {
+        c.executeScript(STEPS[i]).mapErr(unopened)?;
+    }
+    var p = Params.create();
+    p.add(SqliteValue.Integer(ours)).mapErr((e) => OpenError.OutOfMemory)?;
+    let _ = c.execute("UPDATE ceeauth_schema SET version = ?1", borrow p).mapErr(unopened)?;
+    return Ok();
+}

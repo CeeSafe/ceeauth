@@ -806,4 +806,21 @@ impl AuthStore for MemoryStore {
         }
         return Ok(gone);
     }
+
+    async fn purgeEvents(borrow this, before: i64) -> Result<u64, StoreError> {
+        var guard = await this.lock()?;
+        let t = guard.data();
+        var gone: u64 = 0;
+        var i: usize = 0;
+        while (i < t.events.length) {
+            if (t.events[i].at >= before) {
+                i += 1;
+            } else {
+                // Not `swapRemove`: the order is that of recording.
+                let _ = t.events.remove(i);
+                gone += 1;
+            }
+        }
+        return Ok(gone);
+    }
 }

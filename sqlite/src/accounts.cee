@@ -1,0 +1,266 @@
+// What the methods about users, sessions and tokens do inside their transaction.
+import ceeauth;
+import sqlite.Connection;
+
+fn userById(c: borrow mut Connection, id: Id) -> Result<User?, StoreError> {
+    let r = row(
+        c,
+        "SELECT id, email, email_verified_at, password_hash, disabled, epoch, created_at FROM ceeauth_users WHERE id = ?1",
+        Args.none().id(id)?,
+    )? ?? { return Ok(null); };
+    return Ok(Some(userOf(borrow r)?));
+}
+
+fn userByEmail(c: borrow mut Connection, email: StringView) -> Result<User?, StoreError> {
+    let r = row(
+        c,
+        "SELECT id, email, email_verified_at, password_hash, disabled, epoch, created_at FROM ceeauth_users WHERE email = ?1",
+        Args.none().text(email)?,
+    )? ?? { return Ok(null); };
+    return Ok(Some(userOf(borrow r)?));
+}
+
+fn createUser(c: borrow mut Connection, user: borrow User) -> Result<Created, StoreError> {
+    let taken = row(
+        c,
+        "SELECT 1 FROM ceeauth_users WHERE id = ?1 OR email = ?2",
+        Args.none().id(user.id)?.text(user.email.view())?,
+    )?;
+    if (taken.isSome()) {
+        return Ok(Created.Taken);
+    }
+    let args = Args.none().id(user.id)?.text(user.email.view())?.maybeInteger(user.emailVerifiedAt)?;
+    let _ = run(
+        c,
+        "INSERT INTO ceeauth_users (id, email, email_verified_at, password_hash, disabled, epoch, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        args.maybeText(borrow user.passwordHash)?.integer(
+            if (user.disabled) 1 else 0,
+        )?.integer(truncate<i64>(user.epoch))?.integer(user.createdAt)?,
+    )?;
+    return Ok(Created.Done);
+}
+
+/// Ends the sessions of `user` but the one with the token `keep`; how many.
+fn dropSessions(c: borrow mut Connection, user: Id, keep: Digest?) -> Result<u64, StoreError> {
+    let ended = match (keep) {
+        Some(token) => run(
+            c,
+            "DELETE FROM ceeauth_sessions WHERE user_id = ?1 AND token <> ?2",
+            Args.none().id(user)?.digest(token)?,
+        )?,
+        null => run(c, "DELETE FROM ceeauth_sessions WHERE user_id = ?1", Args.none().id(user)?)?,
+    };
+    return Ok(truncate<u64>(ended));
+}
+
+/// Ends the token of `user` for `purpose`.
+fn dropToken(c: borrow mut Connection, user: Id, purpose: Purpose) -> Result<void, StoreError> {
+    let _ = run(
+        c,
+        "DELETE FROM ceeauth_tokens WHERE user_id = ?1 AND purpose = ?2",
+        Args.none().id(user)?.integer(purposeNumber(purpose))?,
+    )?;
+    return Ok();
+}
+
+fn dropTokens(c: borrow mut Connection, user: Id) -> Result<void, StoreError> {
+    dropToken(c, user, Purpose.VerifyEmail)?;
+    return dropToken(c, user, Purpose.ResetPassword);
+}
+
+fn setPassword(
+    c: borrow mut Connection,
+    user: Id,
+    epoch: u64,
+    hash: StringView,
+    keep: Digest?,
+) -> Result<bool, StoreError> {
+    let changed = run(
+        c,
+        "UPDATE ceeauth_users SET password_hash = ?3, epoch = ?4 WHERE id = ?1 AND epoch = ?2",
+        Args.none().id(user)?.integer(truncate<i64>(epoch))?.text(hash)?.integer(truncate<i64>(epoch.wrappingAdd(1)))?,
+    )?;
+    if (changed == 0) {
+        return Ok(false);
+    }
+    let _ = dropSessions(c, user, keep)?;
+    dropToken(c, user, Purpose.ResetPassword)?;
+    return Ok(true);
+}
+
+fn setDisabled(c: borrow mut Connection, user: Id, disabled: bool) -> Result<bool, StoreError> {
+    if (!disabled) {
+        return Ok(run(c, "UPDATE ceeauth_users SET disabled = 0 WHERE id = ?1", Args.none().id(user)?)? > 0);
+    }
+    if (run(c, "UPDATE ceeauth_users SET disabled = 1, epoch = epoch + 1 WHERE id = ?1", Args.none().id(user)?)? == 0) {
+        return Ok(false);
+    }
+    let _ = dropSessions(c, user, null)?;
+    dropTokens(c, user)?;
+    dropInvitationsBy(c, user, null, Role.Member)?;
+    return Ok(true);
+}
+
+fn deleteUser(c: borrow mut Connection, user: Id) -> Result<Change, StoreError> {
+    if (userById(c, user)?.isNull()) {
+        return Ok(Change.Missing);
+    }
+    let memberships = organizationsOf(c, user)?;
+    for (i in 0..memberships.length) {
+        let m = memberships[i];
+        if (m.role == Role.Owner && !ownedWithout(c, m.organization, user)?) {
+            return Ok(Change.LastOwner);
+        }
+    }
+    let _ = dropSessions(c, user, null)?;
+    dropTokens(c, user)?;
+    dropInvitationsBy(c, user, null, Role.Member)?;
+    let _ = run(c, "DELETE FROM ceeauth_members WHERE user_id = ?1", Args.none().id(user)?)?;
+    let _ = run(c, "DELETE FROM ceeauth_users WHERE id = ?1", Args.none().id(user)?)?;
+    return Ok(Change.Done);
+}
+
+// ---- Sessions
+
+fn createSession(c: borrow mut Connection, s: borrow Session, epoch: u64) -> Result<bool, StoreError> {
+    let user = userById(c, s.user)? ?? { return Ok(false); };
+    if (user.disabled || user.epoch != epoch) {
+        return Ok(false);
+    }
+    let args = Args.none().digest(s.token)?.id(s.id)?.id(s.user)?.text(s.device.view())?.integer(s.createdAt)?;
+    let _ = run(
+        c,
+        "INSERT INTO ceeauth_sessions (token, id, user_id, device, created_at, authenticated_at, seen_at, idle_until, expires_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        args.integer(s.authenticatedAt)?.integer(s.seenAt)?.integer(s.idleUntil)?.integer(s.expiresAt)?,
+    )?;
+    return Ok(true);
+}
+
+fn liveSession(c: borrow mut Connection, token: Digest, now: i64) -> Result<Session?, StoreError> {
+    let r = row(
+        c,
+        "SELECT token, id, user_id, device, created_at, authenticated_at, seen_at, idle_until, expires_at FROM ceeauth_sessions WHERE token = ?1 AND ?2 < idle_until AND ?2 < expires_at",
+        Args.none().digest(token)?.integer(now)?,
+    )? ?? { return Ok(null); };
+    return Ok(Some(sessionOf(borrow r)?));
+}
+
+fn sessionsOf(c: borrow mut Connection, user: Id, now: i64) -> Result<Vector<Session>, StoreError> =>
+    listed<Session>(borrow rows(
+        c,
+        "SELECT token, id, user_id, device, created_at, authenticated_at, seen_at, idle_until, expires_at FROM ceeauth_sessions WHERE user_id = ?1 AND ?2 < idle_until AND ?2 < expires_at ORDER BY seen_at DESC, rowid",
+        Args.none().id(user)?.integer(now)?,
+    )?, sessionOf);
+
+// ---- One-time tokens
+
+fn putToken(c: borrow mut Connection, t: borrow OneTimeToken) -> Result<bool, StoreError> {
+    let user = userById(c, t.user)? ?? { return Ok(false); };
+    if (user.disabled) {
+        return Ok(false);
+    }
+    if (t.purpose == Purpose.ResetPassword && t.email.view() != user.email.view()) {
+        return Ok(false);
+    }
+    dropToken(c, t.user, t.purpose)?;
+    let args = Args.none().digest(t.token)?.id(t.user)?.integer(purposeNumber(t.purpose))?;
+    let _ = run(
+        c,
+        "INSERT INTO ceeauth_tokens (token, user_id, purpose, email, expires_at) VALUES (?1, ?2, ?3, ?4, ?5)",
+        args.text(t.email.view())?.integer(t.expiresAt)?,
+    )?;
+    return Ok(true);
+}
+
+fn tokenOwner(c: borrow mut Connection, token: Digest, purpose: Purpose, now: i64) -> Result<Id?, StoreError> {
+    let r = row(
+        c,
+        "SELECT user_id FROM ceeauth_tokens WHERE token = ?1 AND purpose = ?2 AND ?3 < expires_at",
+        Args.none().digest(token)?.integer(purposeNumber(purpose))?.integer(now)?,
+    )? ?? { return Ok(null); };
+    return Ok(Some(idAt(borrow r, 0)?));
+}
+
+fn verifyEmail(c: borrow mut Connection, token: Digest, now: i64) -> Result<Verified, StoreError> {
+    let user = tokenOwner(c, token, Purpose.VerifyEmail, now)? ?? { return Ok(Verified.BadToken); };
+    let r = row(c, "SELECT email FROM ceeauth_tokens WHERE token = ?1", Args.none().digest(token)?)? ?? {
+        return Ok(Verified.BadToken);
+    };
+    let email = textAt(borrow r, 0)?;
+    dropToken(c, user, Purpose.VerifyEmail)?;
+    match (userByEmail(c, email.view())?) {
+        Some(holder) => {
+            if (holder.id != user) {
+                return Ok(Verified.Taken);
+            }
+        }
+        null => {
+            let _ = run(
+                c,
+                "UPDATE ceeauth_users SET email = ?2 WHERE id = ?1",
+                Args.none().id(user)?.text(email.view())?,
+            )?;
+            dropToken(c, user, Purpose.ResetPassword)?;
+        }
+    }
+    let _ = run(
+        c,
+        "UPDATE ceeauth_users SET email_verified_at = ?2 WHERE id = ?1",
+        Args.none().id(user)?.integer(now)?,
+    )?;
+    return Ok(Verified.Done(user));
+}
+
+fn resetPassword(c: borrow mut Connection, token: Digest, hash: StringView, now: i64) -> Result<Id?, StoreError> {
+    let user = tokenOwner(c, token, Purpose.ResetPassword, now)? ?? { return Ok(null); };
+    let _ = run(
+        c,
+        "UPDATE ceeauth_users SET password_hash = ?2, epoch = epoch + 1, email_verified_at = coalesce(email_verified_at, ?3) WHERE id = ?1",
+        Args.none().id(user)?.text(hash)?.integer(now)?,
+    )?;
+    let _ = dropSessions(c, user, null)?;
+    dropToken(c, user, Purpose.ResetPassword)?;
+    return Ok(Some(user));
+}
+
+// ---- Throttles, events and what is over
+
+fn takeTry(c: borrow mut Connection, key: Digest, pace: Pace, now: i64) -> Result<u64, StoreError> {
+    let until: i64? = match (row(c, "SELECT until FROM ceeauth_throttles WHERE key = ?1", Args.none().digest(key)?)?) {
+        Some(r) => Some(integerAt(borrow r, 0)?),
+        null => null,
+    };
+    match (Throttle.take(until, pace, now)) {
+        Ok(next) => {
+            let _ = run(
+                c,
+                "INSERT INTO ceeauth_throttles (key, until) VALUES (?1, ?2) ON CONFLICT (key) DO UPDATE SET until = excluded.until",
+                Args.none().digest(key)?.integer(next)?,
+            )?;
+            return Ok(0);
+        }
+        Err(wait) => { return Ok(wait); }
+    }
+}
+
+fn record(c: borrow mut Connection, e: borrow Event) -> Result<void, StoreError> {
+    let args = Args.none().integer(e.at)?.integer(kindNumber(e.kind))?.maybeId(e.user)?.maybeId(e.by)?;
+    let _ = run(
+        c,
+        "INSERT INTO ceeauth_events (at, kind, user_id, by_id, organization_id, address) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        args.maybeId(e.organization)?.text(e.address.view())?,
+    )?;
+    return Ok();
+}
+
+fn purge(c: borrow mut Connection, now: i64) -> Result<u64, StoreError> {
+    var gone = run(
+        c,
+        "DELETE FROM ceeauth_sessions WHERE idle_until <= ?1 OR expires_at <= ?1",
+        Args.none().integer(now)?,
+    )?;
+    gone += run(c, "DELETE FROM ceeauth_tokens WHERE expires_at <= ?1", Args.none().integer(now)?)?;
+    gone += run(c, "DELETE FROM ceeauth_invitations WHERE expires_at <= ?1", Args.none().integer(now)?)?;
+    gone += run(c, "DELETE FROM ceeauth_throttles WHERE until <= ?1", Args.none().integer(now)?)?;
+    return Ok(truncate<u64>(gone));
+}

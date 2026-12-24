@@ -1,0 +1,389 @@
+// The store.
+import ceeauth;
+import sqlite.AsyncPooledConnection;
+import sqlite.Connection;
+import sqlite.ConnectionPool;
+import sqlite.SqliteError;
+
+/// A store in an SQLite file, which several processes of one machine may share.
+///
+/// ```ceesafe
+/// await SqliteStore.migrate(path)?;                // when the program is installed or updated
+/// let store = await SqliteStore.open(path, 4)?;
+/// ```
+///
+/// The tables, all named `ceeauth_…`, may be in the application's own database. **The file has everybody's address and
+/// password hash in it:** it should be in a directory that only the server's user can read. It has to be on a disk of
+/// this machine, since SQLite's locks do not work on every network file system.
+public struct SqliteStore {
+    /// The connection that writes. SQLite lets one write at a time, and one that finds another writing sleeps and tries
+    /// again; the tasks of this process wait in line for this instead, and only other processes are met there.
+    private writer: AsyncMutex<Connection>;
+    private readers: ConnectionPool;
+}
+
+/// How long to wait for another process that writes, in milliseconds.
+const PATIENCE: i64 = 5000;
+
+impl SqliteStore {
+    /// Makes the tables in the file at `path`, or brings them up to date: all of it, or nothing. The file is made if
+    /// there is none. It is safe to call in several programs at once and when there is nothing to do, and it changes the
+    /// file's journal to a write-ahead log. `open` never does any of this.
+    public async fn migrate(path: StringView) -> Result<void, OpenError> => await Async.blocking(() => {
+        let name = OsString.fromString(String.from(path).mapErr((e) => OpenError.OutOfMemory)?);
+        var c = Connection.openWaiting(name.view(), PATIENCE).mapErr(unopened)?;
+        return migrated(mut c);
+    });
+
+    /// The store in the file at `path`, with at most `readers` connections that read at once besides the one that
+    /// writes. The file must be there, with the tables that this program knows.
+    public async fn open(path: StringView, readers: u32) -> Result<SqliteStore, OpenError> =>
+        await Async.blocking(() => opened(path, readers));
+
+    /// The connection that writes, once it is this task's turn. A method runs `whole` on it. `recover` gives it also after
+    /// a task trapped while it wrote: what that one did is in no commit, and `whole` undoes it.
+    async fn writing(borrow this) -> Result<AsyncMutexGuard<Connection>, StoreError> {
+        match (await this.writer.recover()) {
+            Ok(guard) => { return Ok(guard); }
+            Err(_) => { return Err(StoreError.Unavailable); }
+        }
+    }
+
+    /// A connection that reads. A method that only reads does it with one statement, so that it sees one moment.
+    async fn reading(borrow this) -> Result<AsyncPooledConnection, StoreError> =>
+        (await this.readers.checkoutAsync()).mapErr(failed);
+}
+
+fn opened(path: StringView, readers: u32) -> Result<SqliteStore, OpenError> {
+    let name = OsString.fromString(String.from(path).mapErr((e) => OpenError.OutOfMemory)?);
+    // To open a file that is not there would make it.
+    if (File.kind(name.view()) is Ok(null)) {
+        return Err(OpenError.NoSchema);
+    }
+    var c = Connection.openWaiting(name.view(), PATIENCE).mapErr(unopened)?;
+    known(mut c)?;
+    // FULL: a commit is on the disk when it returns. Without that a power cut could bring a session back that was ended.
+    c.executeScript("PRAGMA synchronous = FULL; PRAGMA foreign_keys = ON").mapErr(unopened)?;
+    let writer = AsyncMutex<Connection>.create(c).mapErr((e) => OpenError.OutOfMemory)?;
+    var pool = ConnectionPool.open(name.view(), readers as usize).mapErr(unopened)?;
+    pool.setBusyTimeout(PATIENCE);
+    return Ok(SqliteStore { writer: writer, readers: pool });
+}
+
+/// `work` between `BEGIN IMMEDIATE` and `COMMIT`; nothing of it is left when it, or the commit, fails.
+fn whole<T: Send>(
+    c: borrow mut Connection,
+    work: borrow fn(borrow mut Connection) -> Result<T, StoreError>,
+) -> Result<T, StoreError> {
+    if (c.inTransaction()) {
+        c.rollback().mapErr(failed)?;
+    }
+    c.executeScript("BEGIN IMMEDIATE").mapErr(failed)?;
+    let result = work(c);
+    if (result.isOk()) {
+        match (c.commit()) {
+            Ok() => { return result; }
+            Err(e) => {
+                if (c.inTransaction()) {
+                    let _ = c.rollback();
+                }
+                return Err(failed(e));
+            }
+        }
+    }
+    // If this fails, the next to write tries again before it begins.
+    let _ = c.rollback();
+    return result;
+}
+
+impl AuthStore for SqliteStore {
+    async fn createUser(borrow this, user: User) -> Result<Created, StoreError> {
+        var guard = await this.writing()?;
+        let w = guard.data();
+        return await Async.blocking(() => whole<Created>(w, (c) => createUser(c, borrow user)));
+    }
+
+    async fn userById(borrow this, id: Id) -> Result<User?, StoreError> {
+        var lease = await this.reading()?;
+        let c = lease.get().blocking();
+        return await Async.blocking(() => userById(c, id));
+    }
+
+    async fn userByEmail(borrow this, email: StringView) -> Result<User?, StoreError> {
+        var lease = await this.reading()?;
+        let c = lease.get().blocking();
+        return await Async.blocking(() => userByEmail(c, email));
+    }
+
+    async fn setPassword(
+        borrow this,
+        user: Id,
+        epoch: u64,
+        passwordHash: StringView,
+        keep: Digest?,
+    ) -> Result<bool, StoreError> {
+        var guard = await this.writing()?;
+        let w = guard.data();
+        return await Async.blocking(() => whole<bool>(w, (c) => setPassword(c, user, epoch, passwordHash, keep)));
+    }
+
+    async fn upgradePasswordHash(borrow this, user: Id, old: StringView, new: StringView) -> Result<bool, StoreError> {
+        var guard = await this.writing()?;
+        let w = guard.data();
+        return await Async.blocking(() => whole<bool>(w, (c) => Ok(run(
+            c,
+            "UPDATE ceeauth_users SET password_hash = ?3 WHERE id = ?1 AND password_hash = ?2",
+            Args.none().id(user)?.text(old)?.text(new)?,
+        )? > 0)));
+    }
+
+    async fn setDisabled(borrow this, user: Id, disabled: bool) -> Result<bool, StoreError> {
+        var guard = await this.writing()?;
+        let w = guard.data();
+        return await Async.blocking(() => whole<bool>(w, (c) => setDisabled(c, user, disabled)));
+    }
+
+    async fn deleteUser(borrow this, user: Id) -> Result<Change, StoreError> {
+        var guard = await this.writing()?;
+        let w = guard.data();
+        return await Async.blocking(() => whole<Change>(w, (c) => deleteUser(c, user)));
+    }
+
+    async fn createSession(borrow this, session: Session, epoch: u64) -> Result<bool, StoreError> {
+        var guard = await this.writing()?;
+        let w = guard.data();
+        return await Async.blocking(() => whole<bool>(w, (c) => createSession(c, borrow session, epoch)));
+    }
+
+    async fn session(borrow this, token: Digest, now: i64) -> Result<Session?, StoreError> {
+        var lease = await this.reading()?;
+        let c = lease.get().blocking();
+        return await Async.blocking(() => liveSession(c, token, now));
+    }
+
+    async fn touchSession(borrow this, token: Digest, now: i64, idleUntil: i64) -> Result<bool, StoreError> {
+        var guard = await this.writing()?;
+        let w = guard.data();
+        return await Async.blocking(() => whole<bool>(w, (c) => Ok(run(
+            c,
+            "UPDATE ceeauth_sessions SET seen_at = max(seen_at, ?2), idle_until = max(idle_until, ?3) WHERE token = ?1 AND ?2 < idle_until AND ?2 < expires_at",
+            Args.none().digest(token)?.integer(now)?.integer(idleUntil)?,
+        )? > 0)));
+    }
+
+    async fn renewSession(borrow this, token: Digest, next: Digest, now: i64) -> Result<bool, StoreError> {
+        var guard = await this.writing()?;
+        let w = guard.data();
+        return await Async.blocking(() => whole<bool>(w, (c) => Ok(run(
+            c,
+            "UPDATE ceeauth_sessions SET token = ?2, authenticated_at = ?3 WHERE token = ?1 AND ?3 < idle_until AND ?3 < expires_at",
+            Args.none().digest(token)?.digest(next)?.integer(now)?,
+        )? > 0)));
+    }
+
+    async fn endSession(borrow this, token: Digest) -> Result<bool, StoreError> {
+        var guard = await this.writing()?;
+        let w = guard.data();
+        return await Async.blocking(
+            () => whole<bool>(
+                w,
+                (c) => Ok(run(c, "DELETE FROM ceeauth_sessions WHERE token = ?1", Args.none().digest(token)?)? > 0),
+            ),
+        );
+    }
+
+    async fn endSessionOf(borrow this, user: Id, session: Id) -> Result<bool, StoreError> {
+        var guard = await this.writing()?;
+        let w = guard.data();
+        return await Async.blocking(() => whole<bool>(w, (c) => Ok(run(
+            c,
+            "DELETE FROM ceeauth_sessions WHERE id = ?1 AND user_id = ?2",
+            Args.none().id(session)?.id(user)?,
+        )? > 0)));
+    }
+
+    async fn endSessions(borrow this, user: Id, keep: Digest?) -> Result<u64, StoreError> {
+        var guard = await this.writing()?;
+        let w = guard.data();
+        return await Async.blocking(() => whole<u64>(w, (c) => dropSessions(c, user, keep)));
+    }
+
+    async fn sessionsOf(borrow this, user: Id, now: i64) -> Result<Vector<Session>, StoreError> {
+        var lease = await this.reading()?;
+        let c = lease.get().blocking();
+        return await Async.blocking(() => sessionsOf(c, user, now));
+    }
+
+    async fn putToken(borrow this, token: OneTimeToken) -> Result<bool, StoreError> {
+        var guard = await this.writing()?;
+        let w = guard.data();
+        return await Async.blocking(() => whole<bool>(w, (c) => putToken(c, borrow token)));
+    }
+
+    async fn tokenOwner(borrow this, token: Digest, purpose: Purpose, now: i64) -> Result<Id?, StoreError> {
+        var lease = await this.reading()?;
+        let c = lease.get().blocking();
+        return await Async.blocking(() => tokenOwner(c, token, purpose, now));
+    }
+
+    async fn verifyEmail(borrow this, token: Digest, now: i64) -> Result<Verified, StoreError> {
+        var guard = await this.writing()?;
+        let w = guard.data();
+        return await Async.blocking(() => whole<Verified>(w, (c) => verifyEmail(c, token, now)));
+    }
+
+    async fn resetPassword(borrow this, token: Digest, passwordHash: StringView, now: i64) -> Result<Id?, StoreError> {
+        var guard = await this.writing()?;
+        let w = guard.data();
+        return await Async.blocking(() => whole<Id?>(w, (c) => resetPassword(c, token, passwordHash, now)));
+    }
+
+    async fn createOrganization(borrow this, organization: Organization, owner: Id) -> Result<bool, StoreError> {
+        var guard = await this.writing()?;
+        let w = guard.data();
+        return await Async.blocking(() => whole<bool>(w, (c) => createOrganization(c, borrow organization, owner)));
+    }
+
+    async fn organization(borrow this, id: Id) -> Result<Organization?, StoreError> {
+        var lease = await this.reading()?;
+        let c = lease.get().blocking();
+        return await Async.blocking(() => organizationById(c, id));
+    }
+
+    async fn renameOrganization(borrow this, id: Id, name: StringView, by: Id?) -> Result<Change, StoreError> {
+        var guard = await this.writing()?;
+        let w = guard.data();
+        return await Async.blocking(() => whole<Change>(w, (c) => renameOrganization(c, id, name, by)));
+    }
+
+    async fn deleteOrganization(borrow this, id: Id, by: Id?) -> Result<Change, StoreError> {
+        var guard = await this.writing()?;
+        let w = guard.data();
+        return await Async.blocking(() => whole<Change>(w, (c) => deleteOrganization(c, id, by)));
+    }
+
+    async fn member(borrow this, organization: Id, user: Id) -> Result<Member?, StoreError> {
+        var lease = await this.reading()?;
+        let c = lease.get().blocking();
+        return await Async.blocking(() => memberAt(c, organization, user));
+    }
+
+    async fn membersOf(borrow this, organization: Id, after: Id?, limit: u32) -> Result<Vector<Member>, StoreError> {
+        var lease = await this.reading()?;
+        let c = lease.get().blocking();
+        return await Async.blocking(() => membersOf(c, organization, after, limit));
+    }
+
+    async fn organizationsOf(borrow this, user: Id) -> Result<Vector<Member>, StoreError> {
+        var lease = await this.reading()?;
+        let c = lease.get().blocking();
+        return await Async.blocking(() => organizationsOf(c, user));
+    }
+
+    async fn setRole(borrow this, organization: Id, user: Id, role: Role, by: Id?) -> Result<Change, StoreError> {
+        var guard = await this.writing()?;
+        let w = guard.data();
+        return await Async.blocking(() => whole<Change>(w, (c) => setRole(c, organization, user, role, by)));
+    }
+
+    async fn removeMember(borrow this, organization: Id, user: Id, by: Id?) -> Result<Change, StoreError> {
+        var guard = await this.writing()?;
+        let w = guard.data();
+        return await Async.blocking(() => whole<Change>(w, (c) => removeMember(c, organization, user, by)));
+    }
+
+    async fn invite(borrow this, invitation: Invitation) -> Result<Change, StoreError> {
+        var guard = await this.writing()?;
+        let w = guard.data();
+        return await Async.blocking(() => whole<Change>(w, (c) => invite(c, borrow invitation)));
+    }
+
+    async fn invitation(borrow this, token: Digest, now: i64) -> Result<Invitation?, StoreError> {
+        var lease = await this.reading()?;
+        let c = lease.get().blocking();
+        return await Async.blocking(() => invitationAt(c, token, now));
+    }
+
+    async fn invitationsOf(borrow this, organization: Id, now: i64) -> Result<Vector<Invitation>, StoreError> {
+        var lease = await this.reading()?;
+        let c = lease.get().blocking();
+        return await Async.blocking(() => invitationsOf(c, organization, now));
+    }
+
+    async fn withdrawInvitation(
+        borrow this,
+        organization: Id,
+        email: StringView,
+        by: Id?,
+    ) -> Result<Change, StoreError> {
+        var guard = await this.writing()?;
+        let w = guard.data();
+        return await Async.blocking(() => whole<Change>(w, (c) => withdrawInvitation(c, organization, email, by)));
+    }
+
+    async fn acceptInvitation(borrow this, token: Digest, user: Id, now: i64) -> Result<Accepted, StoreError> {
+        var guard = await this.writing()?;
+        let w = guard.data();
+        return await Async.blocking(() => whole<Accepted>(w, (c) => acceptInvitation(c, token, user, now)));
+    }
+
+    async fn takeTry(borrow this, key: Digest, pace: Pace, now: i64) -> Result<u64, StoreError> {
+        var guard = await this.writing()?;
+        let w = guard.data();
+        return await Async.blocking(() => whole<u64>(w, (c) => takeTry(c, key, pace, now)));
+    }
+
+    async fn forgetTries(borrow this, key: Digest) -> Result<void, StoreError> {
+        var guard = await this.writing()?;
+        let w = guard.data();
+        return await Async.blocking(() => whole<void>(w, (c) => {
+            let _ = run(c, "DELETE FROM ceeauth_throttles WHERE key = ?1", Args.none().digest(key)?)?;
+            return Ok();
+        }));
+    }
+
+    async fn record(borrow this, event: Event) -> Result<void, StoreError> {
+        var guard = await this.writing()?;
+        let w = guard.data();
+        return await Async.blocking(() => whole<void>(w, (c) => record(c, borrow event)));
+    }
+
+    async fn eventsOf(borrow this, user: Id, limit: u32) -> Result<Vector<Event>, StoreError> {
+        var lease = await this.reading()?;
+        let c = lease.get().blocking();
+        return await Async.blocking(() => listed<Event>(borrow rows(
+            c,
+            "SELECT at, kind, user_id, by_id, organization_id, address FROM ceeauth_events WHERE user_id = ?1 ORDER BY id DESC LIMIT ?2",
+            Args.none().id(user)?.integer(limit as i64)?,
+        )?, eventOf));
+    }
+
+    async fn eventsOfOrganization(borrow this, organization: Id, limit: u32) -> Result<Vector<Event>, StoreError> {
+        var lease = await this.reading()?;
+        let c = lease.get().blocking();
+        return await Async.blocking(() => listed<Event>(borrow rows(
+            c,
+            "SELECT at, kind, user_id, by_id, organization_id, address FROM ceeauth_events WHERE organization_id = ?1 ORDER BY id DESC LIMIT ?2",
+            Args.none().id(organization)?.integer(limit as i64)?,
+        )?, eventOf));
+    }
+
+    async fn purge(borrow this, now: i64) -> Result<u64, StoreError> {
+        var guard = await this.writing()?;
+        let w = guard.data();
+        return await Async.blocking(() => whole<u64>(w, (c) => purge(c, now)));
+    }
+
+    async fn purgeEvents(borrow this, before: i64) -> Result<u64, StoreError> {
+        var guard = await this.writing()?;
+        let w = guard.data();
+        return await Async.blocking(
+            () => whole<u64>(
+                w,
+                (c) => Ok(
+                    truncate<u64>(run(c, "DELETE FROM ceeauth_events WHERE at < ?1", Args.none().integer(before)?)?),
+                ),
+            ),
+        );
+    }
+}

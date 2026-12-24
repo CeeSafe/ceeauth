@@ -1,0 +1,277 @@
+// Between ceeauth's values and SQLite's.
+import ceeauth;
+import sqlite.Connection;
+import sqlite.Params;
+import sqlite.SqliteError;
+import sqlite.SqliteValue;
+
+/// What a failure of SQLite's is to a caller of the store.
+fn failed(e: SqliteError) -> StoreError => match (e) {
+    SqliteError.Alloc(_) => StoreError.OutOfMemory,
+    SqliteError.Io(_) => StoreError.Unavailable,
+    SqliteError.Busy(_) => StoreError.Unavailable,
+    SqliteError.ReadOnly(_) => StoreError.Unavailable,
+    SqliteError.Interrupted => StoreError.Unavailable,
+    // A file that is damaged, or whose tables somebody changed: every statement is right for the ones made here.
+    _ => StoreError.Corrupt,
+};
+
+/// The values of a statement's `?1`, `?2`, …, in order.
+struct Args {
+    params: Params;
+}
+
+impl Args {
+    fn none() -> Args => Args { params: Params.create() };
+
+    fn add(this, value: Result<SqliteValue, AllocError>) -> Result<Args, StoreError> {
+        var a = this;
+        a.params.add(value.mapErr(storeMemory)?).mapErr(storeMemory)?;
+        return Ok(a);
+    }
+
+    fn id(this, id: Id) -> Result<Args, StoreError> => this.add(SqliteValue.blob(id.bytes[..]));
+
+    fn maybeId(this, id: Id?) -> Result<Args, StoreError> => match (id) {
+        Some(i) => this.id(i),
+        null => this.add(Ok(SqliteValue.Null)),
+    };
+
+    fn digest(this, d: Digest) -> Result<Args, StoreError> => this.add(SqliteValue.blob(d.bytes[..]));
+
+    fn integer(this, n: i64) -> Result<Args, StoreError> => this.add(Ok(SqliteValue.Integer(n)));
+
+    fn maybeInteger(this, n: i64?) -> Result<Args, StoreError> => match (n) {
+        Some(v) => this.integer(v),
+        null => this.add(Ok(SqliteValue.Null)),
+    };
+
+    fn text(this, t: StringView) -> Result<Args, StoreError> => this.add(SqliteValue.text(t));
+
+    fn maybeText(this, t: borrow String?) -> Result<Args, StoreError> => match (t) {
+        Some(v) => this.text(v.view()),
+        null => this.add(Ok(SqliteValue.Null)),
+    };
+}
+
+/// Runs a statement that changes rows; how many it changed.
+fn run(c: borrow mut Connection, sql: StringView, args: Args) -> Result<i64, StoreError> =>
+    c.execute(sql, borrow args.params).mapErr(failed);
+
+/// The rows a statement gives.
+fn rows(c: borrow mut Connection, sql: StringView, args: Args) -> Result<Vector<Vector<SqliteValue>>, StoreError> {
+    let result = c.query(sql, borrow args.params).mapErr(failed)?;
+    return Ok(result.rows);
+}
+
+/// The only row a statement gives, or null.
+fn row(c: borrow mut Connection, sql: StringView, args: Args) -> Result<Vector<SqliteValue>?, StoreError> {
+    var all = rows(c, sql, args)?;
+    return Ok(all.pop());
+}
+
+// ---- Reading a row. What is not of the type that is written there is `Corrupt`, and never a value that looks right.
+
+fn integerAt(r: borrow Vector<SqliteValue>, i: usize) -> Result<i64, StoreError> {
+    if (i < r.length && r[i] is SqliteValue.Integer(n)) {
+        return Ok(n);
+    }
+    return Err(StoreError.Corrupt);
+}
+
+fn nullAt(r: borrow Vector<SqliteValue>, i: usize) -> bool => i < r.length && r[i].isNull();
+
+fn maybeIntegerAt(r: borrow Vector<SqliteValue>, i: usize) -> Result<i64?, StoreError> {
+    if (nullAt(r, i)) {
+        return Ok(null);
+    }
+    return Ok(Some(integerAt(r, i)?));
+}
+
+fn textAt(r: borrow Vector<SqliteValue>, i: usize) -> Result<String, StoreError> {
+    if (i >= r.length) {
+        return Err(StoreError.Corrupt);
+    }
+    let text = r[i].textView() ?? { return Err(StoreError.Corrupt); };
+    return String.from(text).mapErr(storeMemory);
+}
+
+fn maybeTextAt(r: borrow Vector<SqliteValue>, i: usize) -> Result<String?, StoreError> {
+    if (nullAt(r, i)) {
+        return Ok(null);
+    }
+    return Ok(Some(textAt(r, i)?));
+}
+
+fn idAt(r: borrow Vector<SqliteValue>, i: usize) -> Result<Id, StoreError> {
+    if (i < r.length) {
+        match (borrow r[i]) {
+            SqliteValue.Blob(b) => {
+                if (b.length == 16) {
+                    var bytes = [0u8; 16];
+                    for (k in 0..16usize) {
+                        bytes[k] = b[k];
+                    }
+                    return Ok(Id { bytes: bytes });
+                }
+            }
+            _ => {}
+        }
+    }
+    return Err(StoreError.Corrupt);
+}
+
+fn maybeIdAt(r: borrow Vector<SqliteValue>, i: usize) -> Result<Id?, StoreError> {
+    if (nullAt(r, i)) {
+        return Ok(null);
+    }
+    return Ok(Some(idAt(r, i)?));
+}
+
+fn digestAt(r: borrow Vector<SqliteValue>, i: usize) -> Result<Digest, StoreError> {
+    if (i < r.length) {
+        match (borrow r[i]) {
+            SqliteValue.Blob(b) => {
+                if (b.length == 32) {
+                    var bytes = [0u8; 32];
+                    for (k in 0..32usize) {
+                        bytes[k] = b[k];
+                    }
+                    return Ok(Digest { bytes: bytes });
+                }
+            }
+            _ => {}
+        }
+    }
+    return Err(StoreError.Corrupt);
+}
+
+// ---- Enums. The numbers are in databases: one that is used is never given to another value.
+
+fn roleNumber(role: Role) -> i64 => match (role) {
+    Role.Owner => 1,
+    Role.Admin => 2,
+    Role.Member => 3,
+};
+
+fn roleOf(n: i64) -> Result<Role, StoreError> => match (n) {
+    1 => Ok(Role.Owner),
+    2 => Ok(Role.Admin),
+    3 => Ok(Role.Member),
+    _ => Err(StoreError.Corrupt),
+};
+
+fn purposeNumber(purpose: Purpose) -> i64 => match (purpose) {
+    Purpose.VerifyEmail => 1,
+    Purpose.ResetPassword => 2,
+};
+
+fn kindNumber(kind: EventKind) -> i64 => match (kind) {
+    EventKind.UserCreated => 1,
+    EventKind.LoggedIn => 2,
+    EventKind.LoginFailed => 3,
+    EventKind.LoginThrottled => 4,
+    EventKind.LoggedOut => 5,
+    EventKind.SessionsRevoked => 6,
+    EventKind.PasswordChanged => 7,
+    EventKind.PasswordResetRequested => 8,
+    EventKind.PasswordReset => 9,
+    EventKind.EmailVerified => 10,
+    EventKind.UserDisabled => 11,
+    EventKind.UserEnabled => 12,
+    EventKind.UserDeleted => 13,
+    EventKind.OrganizationCreated => 14,
+    EventKind.OrganizationRenamed => 15,
+    EventKind.OrganizationDeleted => 16,
+    EventKind.MemberInvited => 17,
+    EventKind.InvitationWithdrawn => 18,
+    EventKind.MemberJoined => 19,
+    EventKind.MemberRemoved => 20,
+    EventKind.RoleChanged => 21,
+};
+
+fn kindOf(n: i64) -> Result<EventKind, StoreError> => match (n) {
+    1 => Ok(EventKind.UserCreated),
+    2 => Ok(EventKind.LoggedIn),
+    3 => Ok(EventKind.LoginFailed),
+    4 => Ok(EventKind.LoginThrottled),
+    5 => Ok(EventKind.LoggedOut),
+    6 => Ok(EventKind.SessionsRevoked),
+    7 => Ok(EventKind.PasswordChanged),
+    8 => Ok(EventKind.PasswordResetRequested),
+    9 => Ok(EventKind.PasswordReset),
+    10 => Ok(EventKind.EmailVerified),
+    11 => Ok(EventKind.UserDisabled),
+    12 => Ok(EventKind.UserEnabled),
+    13 => Ok(EventKind.UserDeleted),
+    14 => Ok(EventKind.OrganizationCreated),
+    15 => Ok(EventKind.OrganizationRenamed),
+    16 => Ok(EventKind.OrganizationDeleted),
+    17 => Ok(EventKind.MemberInvited),
+    18 => Ok(EventKind.InvitationWithdrawn),
+    19 => Ok(EventKind.MemberJoined),
+    20 => Ok(EventKind.MemberRemoved),
+    21 => Ok(EventKind.RoleChanged),
+    _ => Err(StoreError.Corrupt),
+};
+
+// ---- Rows, of the columns in the order that the statements of store.cee name them.
+
+fn userOf(r: borrow Vector<SqliteValue>) -> Result<User, StoreError> => Ok(User {
+    id: idAt(r, 0)?,
+    email: textAt(r, 1)?,
+    emailVerifiedAt: maybeIntegerAt(r, 2)?,
+    passwordHash: maybeTextAt(r, 3)?,
+    disabled: integerAt(r, 4)? != 0,
+    epoch: truncate<u64>(integerAt(r, 5)?),
+    createdAt: integerAt(r, 6)?,
+});
+
+fn sessionOf(r: borrow Vector<SqliteValue>) -> Result<Session, StoreError> => Ok(Session {
+    token: digestAt(r, 0)?,
+    id: idAt(r, 1)?,
+    user: idAt(r, 2)?,
+    device: textAt(r, 3)?,
+    createdAt: integerAt(r, 4)?,
+    authenticatedAt: integerAt(r, 5)?,
+    seenAt: integerAt(r, 6)?,
+    idleUntil: integerAt(r, 7)?,
+    expiresAt: integerAt(r, 8)?,
+});
+
+fn memberOf(r: borrow Vector<SqliteValue>) -> Result<Member, StoreError> => Ok(Member {
+    organization: idAt(r, 0)?,
+    user: idAt(r, 1)?,
+    role: roleOf(integerAt(r, 2)?)?,
+    joinedAt: integerAt(r, 3)?,
+});
+
+fn invitationOf(r: borrow Vector<SqliteValue>) -> Result<Invitation, StoreError> => Ok(Invitation {
+    token: digestAt(r, 0)?,
+    organization: idAt(r, 1)?,
+    email: textAt(r, 2)?,
+    role: roleOf(integerAt(r, 3)?)?,
+    invitedBy: maybeIdAt(r, 4)?,
+    expiresAt: integerAt(r, 5)?,
+});
+
+fn eventOf(r: borrow Vector<SqliteValue>) -> Result<Event, StoreError> => Ok(Event {
+    at: integerAt(r, 0)?,
+    kind: kindOf(integerAt(r, 1)?)?,
+    user: maybeIdAt(r, 2)?,
+    by: maybeIdAt(r, 3)?,
+    organization: maybeIdAt(r, 4)?,
+    address: textAt(r, 5)?,
+});
+
+/// What `one` makes of each row.
+fn listed<T>(
+    all: borrow Vector<Vector<SqliteValue>>,
+    one: fn(borrow Vector<SqliteValue>) -> Result<T, StoreError>,
+) -> Result<Vector<T>, StoreError> {
+    var found = Vector<T>.create();
+    for (i in 0..all.length) {
+        found.push(one(borrow all[i])?).mapErr(storeMemory)?;
+    }
+    return Ok(found);
+}

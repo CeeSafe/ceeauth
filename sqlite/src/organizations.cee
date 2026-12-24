@@ -1,0 +1,246 @@
+// What the methods about organisations, members and invitations do inside their transaction.
+import ceeauth;
+import sqlite.Connection;
+import sqlite.SqliteValue;
+
+fn organizationById(c: borrow mut Connection, id: Id) -> Result<Organization?, StoreError> {
+    let r = row(c, "SELECT id, name, created_at FROM ceeauth_organizations WHERE id = ?1", Args.none().id(id)?)? ?? {
+        return Ok(null);
+    };
+    return Ok(Some(Organization {
+        id: idAt(borrow r, 0)?,
+        name: textAt(borrow r, 1)?,
+        createdAt: integerAt(borrow r, 2)?,
+    }));
+}
+
+fn memberAt(c: borrow mut Connection, organization: Id, user: Id) -> Result<Member?, StoreError> {
+    let r = row(
+        c,
+        "SELECT organization_id, user_id, role, joined_at FROM ceeauth_members WHERE organization_id = ?1 AND user_id = ?2",
+        Args.none().id(organization)?.id(user)?,
+    )? ?? { return Ok(null); };
+    return Ok(Some(memberOf(borrow r)?));
+}
+
+fn membersOf(c: borrow mut Connection, organization: Id, after: Id?, limit: u32) -> Result<Vector<Member>, StoreError> {
+    let args = Args.none().id(organization)?;
+    // No bytes come before all bytes.
+    let from = match (after) {
+        Some(id) => args.id(id)?,
+        null => args.add(SqliteValue.blob("".bytes()))?,
+    };
+    return listed<Member>(borrow rows(
+        c,
+        "SELECT organization_id, user_id, role, joined_at FROM ceeauth_members WHERE organization_id = ?1 AND user_id > ?2 ORDER BY user_id LIMIT ?3",
+        from.integer(limit as i64)?,
+    )?, memberOf);
+}
+
+fn organizationsOf(c: borrow mut Connection, user: Id) -> Result<Vector<Member>, StoreError> =>
+    listed<Member>(borrow rows(
+        c,
+        "SELECT organization_id, user_id, role, joined_at FROM ceeauth_members WHERE user_id = ?1 ORDER BY organization_id",
+        Args.none().id(user)?,
+    )?, memberOf);
+
+/// Whether `user` exists and is not disabled.
+fn enabled(c: borrow mut Connection, user: Id) -> Result<bool, StoreError> =>
+    Ok(row(c, "SELECT 1 FROM ceeauth_users WHERE id = ?1 AND disabled = 0", Args.none().id(user)?)?.isSome());
+
+/// Whether `by` may manage `role` in `organization`: `Done` if so.
+fn may(c: borrow mut Connection, organization: Id, by: Id?, role: Role) -> Result<Change, StoreError> {
+    if (organizationById(c, organization)?.isNull()) {
+        return Ok(Change.Missing);
+    }
+    let who = by ?? { return Ok(Change.Done); };
+    let m = memberAt(c, organization, who)? ?? { return Ok(Change.Missing); };
+    if (!enabled(c, who)?) {
+        return Ok(Change.Missing);
+    }
+    return Ok(if (m.role.manages(role)) Change.Done else Change.Forbidden);
+}
+
+/// Whether `organization` has an owner who is not disabled, `user` left aside.
+fn ownedWithout(c: borrow mut Connection, organization: Id, user: Id) -> Result<bool, StoreError> => Ok(row(
+    c,
+    "SELECT 1 FROM ceeauth_members m JOIN ceeauth_users u ON u.id = m.user_id WHERE m.organization_id = ?1 AND m.role = ?3 AND m.user_id <> ?2 AND u.disabled = 0 LIMIT 1",
+    Args.none().id(organization)?.id(user)?.integer(roleNumber(Role.Owner))?,
+)?.isSome());
+
+/// Ends the invitations that `user` sent, in `organization` or, when it is null, everywhere, but for those to roles that
+/// somebody whose role is `role` manages.
+fn dropInvitationsBy(c: borrow mut Connection, user: Id, organization: Id?, role: Role) -> Result<void, StoreError> {
+    for (offered in [Role.Owner, Role.Admin, Role.Member]) {
+        if (role.manages(offered)) {
+            continue;
+        }
+        let _ = run(
+            c,
+            "DELETE FROM ceeauth_invitations WHERE invited_by = ?1 AND role = ?2 AND (?3 IS NULL OR organization_id = ?3)",
+            Args.none().id(user)?.integer(roleNumber(offered))?.maybeId(organization)?,
+        )?;
+    }
+    return Ok();
+}
+
+fn createOrganization(c: borrow mut Connection, o: borrow Organization, owner: Id) -> Result<bool, StoreError> {
+    if (organizationById(c, o.id)?.isSome() || !enabled(c, owner)?) {
+        return Ok(false);
+    }
+    let _ = run(
+        c,
+        "INSERT INTO ceeauth_organizations (id, name, created_at) VALUES (?1, ?2, ?3)",
+        Args.none().id(o.id)?.text(o.name.view())?.integer(o.createdAt)?,
+    )?;
+    addMember(c, Member { organization: o.id, user: owner, role: Role.Owner, joinedAt: o.createdAt })?;
+    return Ok(true);
+}
+
+fn addMember(c: borrow mut Connection, m: Member) -> Result<void, StoreError> {
+    let _ = run(
+        c,
+        "INSERT INTO ceeauth_members (organization_id, user_id, role, joined_at) VALUES (?1, ?2, ?3, ?4)",
+        Args.none().id(m.organization)?.id(m.user)?.integer(roleNumber(m.role))?.integer(m.joinedAt)?,
+    )?;
+    return Ok();
+}
+
+fn renameOrganization(c: borrow mut Connection, id: Id, name: StringView, by: Id?) -> Result<Change, StoreError> {
+    let allowed = may(c, id, by, Role.Member)?;
+    if (allowed == Change.Done) {
+        let _ = run(c, "UPDATE ceeauth_organizations SET name = ?2 WHERE id = ?1", Args.none().id(id)?.text(name)?)?;
+    }
+    return Ok(allowed);
+}
+
+fn deleteOrganization(c: borrow mut Connection, id: Id, by: Id?) -> Result<Change, StoreError> {
+    let allowed = may(c, id, by, Role.Owner)?;
+    if (allowed == Change.Done) {
+        let _ = run(c, "DELETE FROM ceeauth_members WHERE organization_id = ?1", Args.none().id(id)?)?;
+        let _ = run(c, "DELETE FROM ceeauth_invitations WHERE organization_id = ?1", Args.none().id(id)?)?;
+        let _ = run(c, "DELETE FROM ceeauth_organizations WHERE id = ?1", Args.none().id(id)?)?;
+    }
+    return Ok(allowed);
+}
+
+fn setRole(c: borrow mut Connection, organization: Id, user: Id, role: Role, by: Id?) -> Result<Change, StoreError> {
+    let m = memberAt(c, organization, user)? ?? { return Ok(Change.Missing); };
+    let mayGive = may(c, organization, by, role)?;
+    if (mayGive != Change.Done) {
+        return Ok(mayGive);
+    }
+    let mayTake = may(c, organization, by, m.role)?;
+    if (mayTake != Change.Done) {
+        return Ok(mayTake);
+    }
+    if (m.role == Role.Owner && role != Role.Owner && !ownedWithout(c, organization, user)?) {
+        return Ok(Change.LastOwner);
+    }
+    let _ = run(
+        c,
+        "UPDATE ceeauth_members SET role = ?3 WHERE organization_id = ?1 AND user_id = ?2",
+        Args.none().id(organization)?.id(user)?.integer(roleNumber(role))?,
+    )?;
+    dropInvitationsBy(c, user, Some(organization), role)?;
+    return Ok(Change.Done);
+}
+
+fn removeMember(c: borrow mut Connection, organization: Id, user: Id, by: Id?) -> Result<Change, StoreError> {
+    // Whoever leaves needs no right to, but must be somebody.
+    let asked = if (by == Some(user) && enabled(c, user)?) null else by;
+    let m = memberAt(c, organization, user)? ?? { return Ok(Change.Missing); };
+    let allowed = may(c, organization, asked, m.role)?;
+    if (allowed != Change.Done) {
+        return Ok(allowed);
+    }
+    if (m.role == Role.Owner && !ownedWithout(c, organization, user)?) {
+        return Ok(Change.LastOwner);
+    }
+    let _ = run(
+        c,
+        "DELETE FROM ceeauth_members WHERE organization_id = ?1 AND user_id = ?2",
+        Args.none().id(organization)?.id(user)?,
+    )?;
+    dropInvitationsBy(c, user, Some(organization), Role.Member)?;
+    let _ = run(
+        c,
+        "DELETE FROM ceeauth_invitations WHERE organization_id = ?1 AND email = (SELECT email FROM ceeauth_users WHERE id = ?2)",
+        Args.none().id(organization)?.id(user)?,
+    )?;
+    return Ok(Change.Done);
+}
+
+// ---- Invitations
+
+fn dropInvitation(c: borrow mut Connection, organization: Id, email: StringView) -> Result<void, StoreError> {
+    let _ = run(
+        c,
+        "DELETE FROM ceeauth_invitations WHERE organization_id = ?1 AND email = ?2",
+        Args.none().id(organization)?.text(email)?,
+    )?;
+    return Ok();
+}
+
+fn invite(c: borrow mut Connection, i: borrow Invitation) -> Result<Change, StoreError> {
+    let allowed = may(c, i.organization, i.invitedBy, i.role)?;
+    if (allowed != Change.Done) {
+        return Ok(allowed);
+    }
+    dropInvitation(c, i.organization, i.email.view())?;
+    let args = Args.none().digest(i.token)?.id(i.organization)?.text(i.email.view())?.integer(roleNumber(i.role))?;
+    let _ = run(
+        c,
+        "INSERT INTO ceeauth_invitations (token, organization_id, email, role, invited_by, expires_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        args.maybeId(i.invitedBy)?.integer(i.expiresAt)?,
+    )?;
+    return Ok(Change.Done);
+}
+
+fn invitationAt(c: borrow mut Connection, token: Digest, now: i64) -> Result<Invitation?, StoreError> {
+    let r = row(
+        c,
+        "SELECT token, organization_id, email, role, invited_by, expires_at FROM ceeauth_invitations WHERE token = ?1 AND ?2 < expires_at",
+        Args.none().digest(token)?.integer(now)?,
+    )? ?? { return Ok(null); };
+    return Ok(Some(invitationOf(borrow r)?));
+}
+
+fn invitationsOf(c: borrow mut Connection, organization: Id, now: i64) -> Result<Vector<Invitation>, StoreError> =>
+    listed<Invitation>(borrow rows(
+        c,
+        "SELECT token, organization_id, email, role, invited_by, expires_at FROM ceeauth_invitations WHERE organization_id = ?1 AND ?2 < expires_at ORDER BY email",
+        Args.none().id(organization)?.integer(now)?,
+    )?, invitationOf);
+
+fn withdrawInvitation(
+    c: borrow mut Connection,
+    organization: Id,
+    email: StringView,
+    by: Id?,
+) -> Result<Change, StoreError> {
+    let r = row(
+        c,
+        "SELECT role FROM ceeauth_invitations WHERE organization_id = ?1 AND email = ?2",
+        Args.none().id(organization)?.text(email)?,
+    )? ?? { return Ok(Change.Missing); };
+    let allowed = may(c, organization, by, roleOf(integerAt(borrow r, 0)?)?)?;
+    if (allowed == Change.Done) {
+        dropInvitation(c, organization, email)?;
+    }
+    return Ok(allowed);
+}
+
+fn acceptInvitation(c: borrow mut Connection, token: Digest, user: Id, now: i64) -> Result<Accepted, StoreError> {
+    let i = invitationAt(c, token, now)? ?? { return Ok(Accepted.BadToken); };
+    let u = userById(c, user)? ?? { return Ok(Accepted.WrongUser); };
+    if (u.disabled || u.emailVerifiedAt.isNull() || u.email.view() != i.email.view()) {
+        return Ok(Accepted.WrongUser);
+    }
+    dropInvitation(c, i.organization, i.email.view())?;
+    if (memberAt(c, i.organization, user)?.isSome()) {
+        return Ok(Accepted.AlreadyMember(i.organization));
+    }
+    addMember(c, Member { organization: i.organization, user: user, role: i.role, joinedAt: now })?;
+    return Ok(Accepted.Done(i.organization));
+}

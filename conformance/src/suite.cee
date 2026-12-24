@@ -11,7 +11,7 @@ public interface StoreMaker {
 /// The checks.
 public struct Conformance {
     /// How many rules there are.
-    public fn count() -> u32 => 24;
+    public fn count() -> u32 => 26;
 
     /// Checks every rule, each on a store of its own; fails at the first one broken, with its name.
     public async fn run(maker: borrow dyn StoreMaker) -> Result<void, TestFailure> {
@@ -52,6 +52,8 @@ public struct Conformance {
             21 => { return await acceptedInvitations(store); }
             22 => { return await organizationEvents(store); }
             23 => { return await organizationRaces(store); }
+            24 => { return await exactValues(store); }
+            25 => { return await oldEvents(store); }
             _ => { return Check.fail("no such rule"); }
         }
     }
@@ -82,6 +84,8 @@ fn ruleName(n: u32) -> StringView => match (n) {
     21 => "acceptedInvitations",
     22 => "organizationEvents",
     23 => "organizationRaces",
+    24 => "exactValues",
+    25 => "oldEvents",
     _ => "?",
 };
 
@@ -583,6 +587,113 @@ async fn purges(store: borrow dyn AuthStore) -> Result<void, TestFailure> {
     Check.equalU64(3, ok(await store.purge(5000))?)?;
     Check.equalU64(0, ok(await store.purge(5000))?)?;
     return Check.isTrue(ok(await store.userById(a))?.isSome(), "a user is never purged");
+}
+
+/// What a memory gets right by itself and a database need not: text with quotes in it, letters that a collation takes
+/// for each other, bytes that are not signed, and every value of an enum.
+async fn exactValues(store: borrow dyn AuthStore) -> Result<void, TestFailure> {
+    let texts = ["o'brien\"; drop table users; --@x", "%_\\$1?@x", "é@x", "É@x", "e@x", "E@x", "日本@x"];
+    for (i in 0..texts.length) {
+        let _ = await add(store, i as u64 + 1, texts[i])?;
+    }
+    for (i in 0..texts.length) {
+        let found = ok(await store.userByEmail(texts[i]))? ?? { return Check.fail("each address has its own user"); };
+        Check.isTrue(found.id == Id.fromU64(i as u64 + 1), "an address finds the user who has it")?;
+        Check.equalText(texts[i], found.email.view())?;
+    }
+    Check.isTrue(ok(await store.userByEmail("%@x"))?.isNull(), "an address is no pattern")?;
+
+    // Ids in the order of their bytes, 0x80 after 0x7f.
+    let org = await found(store, 50, Id.fromU64(1))?;
+    var high = [0u8; 16];
+    high[0] = 128;
+    var low = [255u8; 16];
+    low[0] = 127;
+    for (id in [Id { bytes: high }, Id { bytes: low }]) {
+        let email = if (id.bytes[0] == 128) "Z@x" else "a@x";
+        let who = User {
+            id: id,
+            email: text(email)?,
+            emailVerifiedAt: Some(1),
+            passwordHash: null,
+            disabled: false,
+            epoch: 0,
+            createdAt: 1,
+        };
+        Check.isTrue(ok(await store.createUser(who))? == Created.Done, "a user is created")?;
+        did(Change.Done, await store.invite(offer(org, 9, email, Role.Member, null)?), "a user is invited")?;
+        let joined = ok(await store.acceptInvitation(digest(9), id, 1000))?;
+        Check.isTrue(joined == Accepted.Done(org), "a user joins")?;
+    }
+    let members = ok(await store.membersOf(org, null, 10))?;
+    Check.equalU64(3, members.length as u64)?;
+    Check.isTrue(members[1].user.bytes[0] == 127 && members[2].user.bytes[0] == 128, "ids are in the order of bytes")?;
+    let rest = ok(await store.membersOf(org, Some(Id { bytes: low }), 10))?;
+    Check.isTrue(rest.length == 1 && rest[0].user.bytes[0] == 128, "and pages follow it")?;
+
+    // Addresses in the order of their bytes: capitals first, letters with accents last.
+    let guests = ["b@x", "é@y", "B@x", "a'@x"];
+    for (i in 0..guests.length) {
+        did(
+            Change.Done,
+            await store.invite(offer(org, 20 + truncate<u8>(i), guests[i], Role.Member, null)?),
+            "invited",
+        )?;
+    }
+    let sent = ok(await store.invitationsOf(org, 1000))?;
+    Check.equalU64(4, sent.length as u64)?;
+    Check.equalText("B@x", sent[0].email.view())?;
+    Check.equalText("a'@x", sent[1].email.view())?;
+    Check.equalText("b@x", sent[2].email.view())?;
+    Check.equalText("é@y", sent[3].email.view())?;
+
+    let kinds = [
+        EventKind.UserCreated,
+        EventKind.LoggedIn,
+        EventKind.LoginFailed,
+        EventKind.LoginThrottled,
+        EventKind.LoggedOut,
+        EventKind.SessionsRevoked,
+        EventKind.PasswordChanged,
+        EventKind.PasswordResetRequested,
+        EventKind.PasswordReset,
+        EventKind.EmailVerified,
+        EventKind.UserDisabled,
+        EventKind.UserEnabled,
+        EventKind.UserDeleted,
+        EventKind.OrganizationCreated,
+        EventKind.OrganizationRenamed,
+        EventKind.OrganizationDeleted,
+        EventKind.MemberInvited,
+        EventKind.InvitationWithdrawn,
+        EventKind.MemberJoined,
+        EventKind.MemberRemoved,
+        EventKind.RoleChanged,
+    ];
+    let a = Id.fromU64(1);
+    for (i in 0..kinds.length) {
+        ok(await store.record(happened(truncate<i64>(i), kinds[i], Some(a), "")?))?;
+    }
+    let all = ok(await store.eventsOf(a, 100))?;
+    Check.equalU64(kinds.length as u64, all.length as u64)?;
+    for (i in 0..kinds.length) {
+        Check.isTrue(all[kinds.length - 1 - i].kind == kinds[i], "an event's kind is kept")?;
+    }
+    return Ok();
+}
+
+async fn oldEvents(store: borrow dyn AuthStore) -> Result<void, TestFailure> {
+    let a = await add(store, 1, "a@x")?;
+    for (at in [5i64, 9, 6, 10, 7]) {
+        ok(await store.record(happened(at, EventKind.LoggedIn, Some(a), "")?))?;
+    }
+    Check.equalU64(0, ok(await store.purge(1000000))?)?;
+    Check.equalU64(5, ok(await store.eventsOf(a, 100))?.length as u64)?;
+    Check.equalU64(3, ok(await store.purgeEvents(9))?)?;
+    let left = ok(await store.eventsOf(a, 100))?;
+    Check.equalU64(2, left.length as u64)?;
+    Check.isTrue(left[0].at == 10 && left[1].at == 9, "what is not older stays, in its order")?;
+    return Check.equalU64(0, ok(await store.purgeEvents(9))?);
 }
 
 /// What several callers do at once.

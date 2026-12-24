@@ -1,0 +1,278 @@
+// The store in files of its own.
+import ceeauth;
+import ceeauth_conformance;
+import sqlite.AsyncConnection;
+import sqlite.Connection;
+import sqlite.Params;
+import sqlite.SqliteValue;
+
+/// A directory that is removed, with what is in it, when its owner goes.
+struct Place {
+    path: String;
+    made: AtomicU32;
+
+    drop {
+        match (Directory.list(this.path.view())) {
+            Ok(names) => {
+                for (i in 0..names.length) {
+                    match (joined(this.path.view(), names[i].view())) {
+                        Ok(p) => { let _ = File.remove(p.view()); }
+                        Err(_) => {}
+                    }
+                }
+            }
+            Err(_) => {}
+        }
+        let _ = Directory.remove(this.path.view());
+    }
+}
+
+fn joined(directory: StringView, name: StringView) -> Result<String, AllocError> {
+    var p = String.from(directory)?;
+    p.append("/")?;
+    p.append(name)?;
+    return Ok(p);
+}
+
+fn memory(e: AllocError) -> TestFailure => TestFailure.create("out of memory");
+
+impl Place {
+    fn create() -> Result<Place, TestFailure> => Ok(Place {
+        path: Directory.temporary().mapErr((e) => TestFailure.create("no temporary directory"))?,
+        made: AtomicU32.create(0),
+    });
+
+    /// The path of a file that is not there yet.
+    async fn next(borrow this) -> Result<String, TestFailure> {
+        let number = this.made.fetchAdd(1);
+        let name = String.format($"{number}.db").mapErr(memory)?;
+        return joined(this.path.view(), name.view()).mapErr(memory);
+    }
+
+    /// The path of a file with the tables in it.
+    async fn migrated(borrow this) -> Result<String, TestFailure> {
+        let path = await this.next()?;
+        done(await SqliteStore.migrate(path.view()))?;
+        return Ok(path);
+    }
+}
+
+fn why(e: OpenError) -> TestFailure => match (e) {
+    OpenError.NoSchema => TestFailure.create("no schema"),
+    OpenError.OldSchema(_) => TestFailure.create("old schema"),
+    OpenError.NewSchema(_) => TestFailure.create("new schema"),
+    OpenError.Failed(text) => TestFailure.create(text.view()),
+    OpenError.OutOfMemory => TestFailure.create("out of memory"),
+};
+
+fn done<T>(r: Result<T, OpenError>) -> Result<T, TestFailure> => r.mapErr(why);
+
+fn ok<T>(r: Result<T, StoreError>) -> Result<T, TestFailure> => r.mapErr((e) => TestFailure.create(match (e) {
+    StoreError.Unavailable => "the store failed: Unavailable",
+    StoreError.Corrupt => "the store failed: Corrupt",
+    StoreError.OutOfMemory => "the store failed: OutOfMemory",
+}));
+
+/// Runs `sql` on the file at `path` from outside the store; whether SQLite did it.
+async fn meddle(path: StringView, sql: StringView) -> Result<bool, TestFailure> =>
+    await Async.blocking(() => meddled(path, sql));
+
+fn meddled(path: StringView, sql: StringView) -> Result<bool, TestFailure> {
+    var c = Connection.open(path).mapErr((e) => TestFailure.create("the file does not open"))?;
+    return Ok(c.executeScript(sql).isOk());
+}
+
+async fn number(path: StringView, sql: StringView) -> Result<i64, TestFailure> =>
+    await Async.blocking(() => numbered(path, sql));
+
+fn numbered(path: StringView, sql: StringView) -> Result<i64, TestFailure> {
+    var c = Connection.open(path).mapErr((e) => TestFailure.create("the file does not open"))?;
+    match (c.scalar(sql, borrow Params.create())) {
+        Ok(Some(SqliteValue.Integer(n))) => { return Ok(n); }
+        _ => { return Err(TestFailure.create("the statement gives a number")); }
+    }
+}
+
+struct Files {
+    place: Place;
+}
+
+impl StoreMaker for Files {
+    async fn empty(borrow this) -> Result<Box<dyn AuthStore + Send + Share>, TestFailure> {
+        let path = await this.place.migrated()?;
+        let store = done(await SqliteStore.open(path.view(), 3))?;
+        let boxed: Box<dyn AuthStore + Send + Share> = Box.create(store).mapErr(memory)?;
+        return Ok(boxed);
+    }
+}
+
+@test
+fn theSqliteStoreKeepsTheRules() -> Result<void, TestFailure> {
+    let files = Files { place: Place.create()? };
+    return Async.run(Conformance.run(borrow files));
+}
+
+@test
+fn alsoOnSeveralThreads() -> Result<void, TestFailure> {
+    let files = Files { place: Place.create()? };
+    for (round in 0..5u32) {
+        Async.runWorkers(4, Conformance.run(borrow files))?;
+    }
+    return Ok();
+}
+
+fn person(n: u64, email: StringView) -> Result<User, TestFailure> => Ok(User {
+    id: Id.fromU64(n),
+    email: String.from(email).mapErr(memory)?,
+    emailVerifiedAt: Some(1),
+    passwordHash: null,
+    disabled: false,
+    epoch: 0,
+    createdAt: 1,
+});
+
+@test
+fn aFileWithoutTheTablesIsNotOpened() -> Result<void, TestFailure> {
+    let place = Place.create()?;
+    return Async.run(aFileWithoutTheTablesIsNotOpenedIn(borrow place));
+}
+
+async fn aFileWithoutTheTablesIsNotOpenedIn(place: borrow Place) -> Result<void, TestFailure> {
+    let path = await place.next()?;
+    Check.isTrue((await SqliteStore.open(path.view(), 1)) is Err(OpenError.NoSchema), "a file that is not there")?;
+    Check.isTrue((await AsyncFiles.exists(path.view())) is Ok(false), "and it was not made")?;
+    Check.isTrue(await meddle(path.view(), "CREATE TABLE mine (n INTEGER); INSERT INTO mine VALUES (7)")?, "a table")?;
+    Check.isTrue((await SqliteStore.open(path.view(), 1)) is Err(OpenError.NoSchema), "a database without them")?;
+
+    done(await SqliteStore.migrate(path.view()))?;
+    let _ = done(await SqliteStore.open(path.view(), 1))?;
+    Check.equalI64(7, await number(path.view(), "SELECT n FROM mine")?)?;
+
+    Check.isTrue(await meddle(path.view(), "UPDATE ceeauth_schema SET version = 0")?, "an older version")?;
+    Check.isTrue((await SqliteStore.open(path.view(), 1)) is Err(OpenError.OldSchema(0)), "older tables")?;
+    Check.isTrue(await meddle(path.view(), "UPDATE ceeauth_schema SET version = 99")?, "a newer version")?;
+    Check.isTrue((await SqliteStore.open(path.view(), 1)) is Err(OpenError.NewSchema(99)), "newer tables")?;
+    Check.isTrue((await SqliteStore.migrate(path.view())) is Err(OpenError.NewSchema(99)), "nor are they migrated")?;
+    return Check.equalI64(99, await number(path.view(), "SELECT version FROM ceeauth_schema")?);
+}
+
+@test
+fn aMigrationIsWholeOrNothing() -> Result<void, TestFailure> {
+    let place = Place.create()?;
+    return Async.run(aMigrationIsWholeOrNothingIn(borrow place));
+}
+
+async fn aMigrationIsWholeOrNothingIn(place: borrow Place) -> Result<void, TestFailure> {
+    let path = await place.next()?;
+    // In the way of a table that is made late.
+    Check.isTrue(await meddle(path.view(), "CREATE TABLE ceeauth_events (n INTEGER)")?, "a table")?;
+    Check.isTrue((await SqliteStore.migrate(path.view())) is Err(OpenError.Failed(_)), "the migration fails")?;
+    Check.equalI64(1, await number(path.view(), "SELECT count(*) FROM sqlite_master WHERE type = 'table'")?)?;
+    Check.isTrue(await meddle(path.view(), "DROP TABLE ceeauth_events")?, "out of the way")?;
+    done(await SqliteStore.migrate(path.view()))?;
+    let _ = done(await SqliteStore.open(path.view(), 1))?;
+    return Ok();
+}
+
+@test
+fn migratingAgainChangesNothing() -> Result<void, TestFailure> {
+    let place = Place.create()?;
+    return Async.run(migratingAgainChangesNothingIn(borrow place));
+}
+
+async fn migratingAgainChangesNothingIn(place: borrow Place) -> Result<void, TestFailure> {
+    let path = await place.migrated()?;
+    {
+        let store = done(await SqliteStore.open(path.view(), 1))?;
+        Check.isTrue(ok(await store.createUser(person(1, "a@x")?))? == Created.Done, "a user")?;
+    }
+    done(await SqliteStore.migrate(path.view()))?;
+    let store = done(await SqliteStore.open(path.view(), 1))?;
+    let kept = ok(await store.userByEmail("a@x"))? ?? { return Check.fail("the user is there after opening again"); };
+    return Check.isTrue(kept.id == Id.fromU64(1), "the same user");
+}
+
+/// The tables refuse by themselves what the store never writes.
+@test
+fn theTablesRefuseNonsense() -> Result<void, TestFailure> {
+    let place = Place.create()?;
+    return Async.run(theTablesRefuseNonsenseIn(borrow place));
+}
+
+async fn theTablesRefuseNonsenseIn(place: borrow Place) -> Result<void, TestFailure> {
+    let path = await place.migrated()?;
+    let user = "INSERT INTO ceeauth_users VALUES (zeroblob(16), 'a@x', NULL, NULL, 0, 0, 0)";
+    Check.isTrue(await meddle(path.view(), user)?, "a user")?;
+    let refused = [
+        user,
+        "INSERT INTO ceeauth_users VALUES (randomblob(16), 'a@x', NULL, NULL, 0, 0, 0)",
+        "INSERT INTO ceeauth_users VALUES (randomblob(15), 'b@x', NULL, NULL, 0, 0, 0)",
+        "INSERT INTO ceeauth_users VALUES (randomblob(16), 'b@x', NULL, NULL, 2, 0, 0)",
+        "INSERT INTO ceeauth_users VALUES (randomblob(16), 'b@x', 'soon', NULL, 0, 0, 0)",
+        "INSERT INTO ceeauth_users VALUES (randomblob(16), x'00', NULL, NULL, 0, 0, 0)",
+        "INSERT INTO ceeauth_users VALUES ('sixteen letters.', 'b@x', NULL, NULL, 0, 0, 0)",
+        "INSERT INTO ceeauth_throttles VALUES (randomblob(32), 1.5)",
+        "INSERT INTO ceeauth_events (at, kind, by_id, address) VALUES (1, 1, 'me', '')",
+        "INSERT INTO ceeauth_sessions VALUES (randomblob(31), randomblob(16), zeroblob(16), '', 0, 0, 0, 0, 0)",
+        "PRAGMA foreign_keys = ON; INSERT INTO ceeauth_sessions VALUES (randomblob(32), randomblob(16), randomblob(16), '', 0, 0, 0, 0, 0)",
+        "PRAGMA foreign_keys = ON; INSERT INTO ceeauth_members VALUES (randomblob(16), zeroblob(16), 1, 0)",
+        "INSERT INTO ceeauth_tokens VALUES (randomblob(32), zeroblob(16), 1, 'a@x', 0), (randomblob(32), zeroblob(16), 1, 'a@x', 0)",
+        "INSERT INTO ceeauth_schema VALUES (2, 1)",
+    ];
+    for (i in 0..refused.length) {
+        Check.isFalse(await meddle(path.view(), refused[i])?, refused[i])?;
+    }
+    return Ok();
+}
+
+/// A value that the program does not know is an error, not the nearest one it does.
+@test
+fn unknownValuesAreCorrupt() -> Result<void, TestFailure> {
+    let place = Place.create()?;
+    return Async.run(unknownValuesAreCorruptIn(borrow place));
+}
+
+async fn unknownValuesAreCorruptIn(place: borrow Place) -> Result<void, TestFailure> {
+    let path = await place.migrated()?;
+    let store = done(await SqliteStore.open(path.view(), 1))?;
+    let a = Id.fromU64(1);
+    let org = Id.fromU64(5);
+    let _ = ok(await store.createUser(person(1, "a@x")?))?;
+    let made = Organization { id: org, name: String.from("X").mapErr(memory)?, createdAt: 1 };
+    Check.isTrue(ok(await store.createOrganization(made, a))?, "an organisation")?;
+    Check.isTrue(await meddle(path.view(), "UPDATE ceeauth_members SET role = 4")?, "a role of the future")?;
+    Check.isTrue((await store.member(org, a)) is Err(StoreError.Corrupt), "member")?;
+    Check.isTrue((await store.membersOf(org, null, 9)) is Err(StoreError.Corrupt), "membersOf")?;
+    Check.isTrue((await store.organizationsOf(a)) is Err(StoreError.Corrupt), "organizationsOf")?;
+    Check.isTrue((await store.setRole(org, a, Role.Admin, null)) is Err(StoreError.Corrupt), "setRole")?;
+
+    let event = "INSERT INTO ceeauth_events (at, kind, user_id, address) VALUES (1, 22, (SELECT id FROM ceeauth_users), '')";
+    Check.isTrue(await meddle(path.view(), event)?, "an event of the future")?;
+    Check.isTrue((await store.eventsOf(a, 9)) is Err(StoreError.Corrupt), "eventsOf")?;
+    Check.isTrue(await meddle(path.view(), "UPDATE ceeauth_events SET kind = 1, by_id = x'0102'")?, "an id that is short")?;
+    return Check.isTrue((await store.eventsOf(a, 9)) is Err(StoreError.Corrupt), "an id of two bytes");
+}
+
+/// While another process writes, reading goes on, and a write waits and then says that it could not.
+@test
+fn anotherWriterIsWaitedFor() -> Result<void, TestFailure> {
+    let place = Place.create()?;
+    return Async.run(anotherWriterIsWaitedForIn(borrow place));
+}
+
+async fn anotherWriterIsWaitedForIn(place: borrow Place) -> Result<void, TestFailure> {
+    let path = await place.migrated()?;
+    let store = done(await SqliteStore.open(path.view(), 1))?;
+    let _ = ok(await store.createUser(person(1, "a@x")?))?;
+    var other = (await AsyncConnection.open(path.view())).mapErr((e) => TestFailure.create("the file does not open"))?;
+    let begun = await other.executeScript("BEGIN IMMEDIATE; UPDATE ceeauth_users SET epoch = 7");
+    Check.isTrue(begun.isOk(), "another writes")?;
+    let before = ok(await store.userByEmail("a@x"))? ?? { return Check.fail("reading goes on"); };
+    Check.equalU64(0, before.epoch)?;
+    Check.isTrue((await store.createUser(person(2, "b@x")?)) is Err(StoreError.Unavailable), "a write gives up")?;
+    let ended = await other.commit();
+    Check.isTrue(ended.isOk(), "the other is done")?;
+    Check.isTrue(ok(await store.createUser(person(2, "b@x")?))? == Created.Done, "and writing goes on")?;
+    let after = ok(await store.userByEmail("a@x"))? ?? { return Check.fail("the user is there"); };
+    return Check.equalU64(7, after.epoch);
+}
