@@ -276,3 +276,40 @@ async fn anotherWriterIsWaitedForIn(place: borrow Place) -> Result<void, TestFai
     let after = ok(await store.userByEmail("a@x"))? ?? { return Check.fail("the user is there"); };
     return Check.equalU64(7, after.epoch);
 }
+
+/// For the sweeps, which run it once for each allocation that can fail and each wait that can be cancelled: a change that
+/// fails is not there, one that is reported is, and the store goes on after it.
+@test
+fn aChangeIsWholeOrReported() -> Result<void, TestFailure> {
+    let place = Place.create()?;
+    return Async.run(aChangeIsWholeOrReportedIn(borrow place));
+}
+
+async fn aChangeIsWholeOrReportedIn(place: borrow Place) -> Result<void, TestFailure> {
+    let path = await place.migrated()?;
+    let store = done(await SqliteStore.open(path.view(), 1))?;
+    let a = Id.fromU64(1);
+    ok(await store.createUser(person(1, "a@x")?))?;
+    let visit = Session {
+        token: Digest { bytes: [7u8; 32] },
+        id: Id.fromU64(2),
+        user: a,
+        device: String.create(),
+        createdAt: 1,
+        authenticatedAt: 1,
+        seenAt: 1,
+        idleUntil: 1000,
+        expiresAt: 1000,
+    };
+    Check.isTrue(ok(await store.createSession(visit, 0))?, "a session")?;
+    let changed = await store.setPassword(a, 0, "hash", null);
+    let user = ok(await store.userById(a))? ?? { return Check.fail("the user is there"); };
+    let sessions = ok(await store.sessionsOf(a, 1))?;
+    if (changed.isOk()) {
+        Check.isTrue(user.epoch == 1 && sessions.length == 0, "a change that is reported is whole")?;
+    } else {
+        Check.isTrue(user.epoch == 0 && sessions.length == 1, "a change that failed is not there")?;
+    }
+    ok(await store.endSessions(a, null))?;
+    return Ok();
+}

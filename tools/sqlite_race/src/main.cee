@@ -1,0 +1,145 @@
+// One of the processes that sqlite_race.py runs on one file. It says in lines on its standard output what it did.
+//
+//   sqlite_race migrate <file>
+//   sqlite_race prepare <file> <rounds>
+//   sqlite_race race <file> <rounds> <number of this process>
+//   sqlite_race write <file>              until it is killed
+import ceeauth;
+import ceeauth_sqlite;
+
+fn die(m: StringView) -> never {
+    Console.writeErrorLine(m);
+    Process.exit(1);
+}
+
+fn text(t: StringView) -> String => String.from(t)!;
+
+fn numbered(n: u64) -> String => String.format($"{n}")!;
+
+/// A digest that `kind` and `n` make.
+fn digest(kind: u8, n: u64) -> Digest {
+    var bytes = [0u8; 32];
+    bytes[0] = kind;
+    for (i in 0..8usize) {
+        bytes[1 + i] = truncate<u8>(n >> truncate<u32>(8 * i));
+    }
+    return Digest { bytes: bytes };
+}
+
+fn person(n: u64, email: String) -> User => User {
+    id: Id.fromU64(n),
+    email: email,
+    emailVerifiedAt: Some(1),
+    passwordHash: null,
+    disabled: false,
+    epoch: 0,
+    createdAt: 1,
+};
+
+fn visit(owner: Id, id: u64, token: Digest, device: String) -> Session => Session {
+    token: token,
+    id: Id.fromU64(id),
+    user: owner,
+    device: device,
+    createdAt: 1,
+    authenticatedAt: 1,
+    seenAt: 1,
+    idleUntil: 1000000,
+    expiresAt: 1000000,
+};
+
+async fn opened(path: StringView) -> SqliteStore {
+    match (await SqliteStore.open(path, 2)) {
+        Ok(store) => { return store; }
+        Err(_) => { Process.exit(2); }
+    }
+}
+
+/// What the races are about: a session and a token to reset a password for each round.
+async fn prepare(path: StringView, rounds: u64) -> Result<void, StoreError> {
+    let store = await opened(path);
+    for (r in 0..rounds) {
+        let who = Id.fromU64(1000000 + r);
+        let _ = await store.createUser(person(1000000 + r, String.format($"owner{r}@x")!))?;
+        let _ = await store.createSession(visit(who, r, digest(1, r), text("")), 0)?;
+        let _ = await store.putToken(OneTimeToken {
+            token: digest(2, r),
+            user: who,
+            purpose: Purpose.ResetPassword,
+            email: String.format($"owner{r}@x")!,
+            expiresAt: 1000,
+        })?;
+    }
+    return Ok();
+}
+
+/// Tries in every round what one process may do once, and says after each what it was the one to do. A round begins when
+/// a line comes in, which all the processes get at the same time.
+async fn race(path: StringView, rounds: u64, me: u64) -> Result<void, StoreError> {
+    let store = await opened(path);
+    for (r in 0..rounds) {
+        let _ = await Async.blocking(() => {
+            var line = String.create();
+            return Console.readLine(mut line);
+        });
+        let mine = 2000000 + me * 1000000 + r;
+        let created = await store.createUser(person(mine, String.format($"new{r}@x")!))? == Created.Done;
+        let renewed = await store.renewSession(digest(1, r), digest(3, mine), 2)?;
+        let reset = (await store.resetPassword(digest(2, r), "h", 2)?).isSome();
+        // A burst of 10 that never comes back.
+        let tried = await store.takeTry(digest(4, 0), Pace { burst: 10, intervalMs: 100000000 }, 2)? == 0;
+        await AsyncConsole.writeLine(String.format($"{created} {renewed} {reset} {tried}")!.view())!;
+    }
+    return Ok();
+}
+
+/// Changes a password again and again, each time with one new session, and says each time that it is done.
+async fn write(path: StringView) -> Result<void, StoreError> {
+    let store = await opened(path);
+    let who = Id.fromU64(1);
+    let _ = await store.createUser(person(1, text("w@x")))?;
+    var epoch = match (await store.userById(who)?) {
+        Some(u) => u.epoch,
+        null => 0,
+    };
+    while (true) {
+        if (!await store.setPassword(who, epoch, numbered(epoch + 1).view(), null)?) {
+            Process.exit(3);
+        }
+        epoch += 1;
+        let _ = await store.createSession(visit(who, epoch, digest(5, epoch), numbered(epoch)), epoch)?;
+        await AsyncConsole.writeLine(numbered(epoch).view())!;
+    }
+    return Ok();
+}
+
+fn said(r: Result<void, StoreError>) {
+    match (r) {
+        Ok() => {}
+        Err(StoreError.Unavailable) => { die("Unavailable"); }
+        Err(StoreError.Corrupt) => { die("Corrupt"); }
+        Err(StoreError.OutOfMemory) => { die("OutOfMemory"); }
+    }
+}
+
+fn main() {
+    let what = Process.argument(1) ?? { die("which?"); };
+    let path = Process.argument(2) ?? { die("which file?"); };
+    let rounds = (Process.argument(3) ?? "0").parseInt<u64>() ?? 0;
+    let me = (Process.argument(4) ?? "0").parseInt<u64>() ?? 0;
+    if (what == "migrate") {
+        match (Async.run(SqliteStore.migrate(path))) {
+            Ok() => {}
+            Err(OpenError.Failed(why)) => { die(why.view()); }
+            Err(_) => { die("not migrated"); }
+        }
+    } else if (what == "prepare") {
+        said(Async.run(prepare(path, rounds)));
+    } else if (what == "race") {
+        said(Async.run(race(path, rounds, me)));
+    } else if (what == "write") {
+        said(Async.run(write(path)));
+    } else {
+        die("which?");
+    }
+}

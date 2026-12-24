@@ -1,0 +1,20 @@
+# Written by ceesafec fetch (spec/tooling.md §4.3). Commit it with ceesafe.toml.
+
+[[package]]
+name = "ceeauth"
+source = "path+../.."
+
+[[package]]
+name = "ceeauth_conformance"
+source = "path+../../conformance"
+
+[[package]]
+name = "ceeauth_sqlite"
+source = "path+../../sqlite"
+
+[[package]]
+name = "sqlite"
+source = "git+https://github.com/CeeSafe/sqlite.git"
+commit = "24677c44e1d14399953b09a352e0d9e53416293f"
+hash = "sha256:0d5e11a6c3b5bb643f6693f33107777e298121632dde1fca4128320253addd5d"
+files = "sha256:a44a47c058c9a5ab6b3048440679070940842ba4585e36e5ce29232483540982"

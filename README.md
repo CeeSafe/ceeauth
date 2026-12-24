@@ -2,8 +2,8 @@
 
 Accounts, logins and sessions for [CeeSafe](https://ceesafe.github.io/CeeSafe/) applications.
 
-**Not ready to protect anything.** The login flows are there (phase 1). Of phase 2 there is the SQLite store, not yet
-tested with several processes or against crashes; HTTP is still missing. Nobody outside has reviewed it.
+**Not ready to protect anything.** The login flows are there (phase 1). Of phase 2 there is the SQLite store; HTTP is
+still missing. Nobody outside has reviewed it.
 
 | Package | What it has now |
 |---|---|
@@ -11,7 +11,7 @@ tested with several processes or against crashes; HTTP is still missing. Nobody 
 | [`conformance`](conformance) | the rules of `AuthStore` as checks for any store |
 | [`sqlite`](sqlite) | `SqliteStore`, which keeps it all in an SQLite file |
 | [`password`](password) | `Argon2Passwords`, the password hash for `Auth`; Argon2id (RFC 9106) |
-| [`tools`](tools) | `argon2_bench` times password hashing; `mutate.py` checks the tests |
+| [`tools`](tools) | `argon2_bench` times password hashing; `mutate.py` checks the tests; `sqlite_race.py` runs the SQLite store in several processes, and kills them |
 
 - [Threat model](docs/threat-model.md): what is defended, and what is not yet
 - [Decisions](docs/decisions/README.md): the plan, and why it is so
@@ -55,6 +55,7 @@ Each package is checked and tested in its own directory, with CeeSafe 0.95.121 o
 ```sh
 ceesafec check && ceesafec fmt --check && ceesafec test
 (cd conformance && ceesafec test --sweep alloc && ceesafec test --sweep cancel)
+python3 tools/sqlite_race.py
 python3 tools/mutate.py       # slow: builds the tests once for each mutation
 ```
 
