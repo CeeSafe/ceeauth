@@ -33,6 +33,33 @@ public enum Verified {
     Taken,
 }
 
+/// What a change to an account or an organisation did. When several hold, it is the first of them below.
+@derive(Equal)
+public enum Change {
+    Done,
+    /// What was to be changed is not there. An organisation is not there for somebody who is not a member of it, so
+    /// this does not tell them that it exists.
+    Missing,
+    /// The role of whoever asked does not allow it.
+    Forbidden,
+    /// An organisation would be left without an owner who is not disabled.
+    LastOwner,
+}
+
+/// What `acceptInvitation` did.
+@derive(Equal)
+public enum Accepted {
+    /// The user is now a member of this organisation.
+    Done(Id),
+    /// They were one already, and keep the role they had. The invitation is used up.
+    AlreadyMember(Id),
+    /// No such invitation, or it was used, replaced, withdrawn or is too old.
+    BadToken,
+    /// The invited address is not this user's, or they have not verified it, or they are disabled. The invitation is
+    /// still good.
+    WrongUser,
+}
+
 /// Storage for the library. The rules that every implementation keeps, and `ceeauth_conformance` checks:
 ///
 /// - **Each method is one transaction.** It happens whole or not at all, also when it fails, when its task is
@@ -40,6 +67,8 @@ public enum Verified {
 ///   gets something, two callers at once never both get it.
 /// - **A method decides by what is stored when it runs,** not by what its caller read before.
 /// - **What has expired is not there.** Expired rows may stay until `purge`, but no method acts on one.
+/// - **Who asks is checked with the change.** Where a method takes `by`, it is the user who asks: their role is read in
+///   the same transaction, and a disabled user has none. Null is the application itself, which may do everything.
 /// - **Text is compared by its bytes,** without a collation: `A@x` and `a@x` are two addresses here.
 ///
 /// The interface may gain methods until version 1.0.
@@ -68,11 +97,13 @@ public interface AuthStore {
     async fn upgradePasswordHash(borrow this, user: Id, old: StringView, new: StringView) -> Result<bool, StoreError>;
 
     /// Disables or enables `user`; false without such a user. Disabling raises the epoch and ends the user's sessions
-    /// and tokens.
+    /// and tokens, and the invitations they sent. They stay a member of their organisations, also as the last owner:
+    /// an account that was broken into can always be stopped.
     async fn setDisabled(borrow this, user: Id, disabled: bool) -> Result<bool, StoreError>;
 
-    /// Removes `user` with their sessions and tokens; false without such a user. Their events stay.
-    async fn deleteUser(borrow this, user: Id) -> Result<bool, StoreError>;
+    /// Removes `user` with their sessions, tokens and memberships, and the invitations they sent. Their events stay.
+    /// `LastOwner`, with nothing changed, if any organisation would be left without an owner.
+    async fn deleteUser(borrow this, user: Id) -> Result<Change, StoreError>;
 
     /// Opens `session` if its user exists, is not disabled, and still has the epoch `epoch`; false if not.
     async fn createSession(borrow this, session: Session, epoch: u64) -> Result<bool, StoreError>;
@@ -118,6 +149,60 @@ public interface AuthStore {
     /// changed, if the token is not good at `now`.
     async fn resetPassword(borrow this, token: Digest, passwordHash: StringView, now: i64) -> Result<Id?, StoreError>;
 
+    /// Adds `organization` with `owner` as its only member, from its `createdAt`; false if the id is taken, or if the
+    /// owner does not exist or is disabled.
+    async fn createOrganization(borrow this, organization: Organization, owner: Id) -> Result<bool, StoreError>;
+
+    /// The organisation named `id`. It does not say who may see it: `member` does.
+    async fn organization(borrow this, id: Id) -> Result<Organization?, StoreError>;
+
+    /// Gives the organisation another name. For its owners and admins.
+    async fn renameOrganization(borrow this, id: Id, name: StringView, by: Id?) -> Result<Change, StoreError>;
+
+    /// Removes the organisation with its memberships and invitations; its events stay. For its owners.
+    async fn deleteOrganization(borrow this, id: Id, by: Id?) -> Result<Change, StoreError>;
+
+    /// The membership of `user` in `organization`, null if there is none: what a request that names an organisation
+    /// has to ask before anything else.
+    async fn member(borrow this, organization: Id, user: Id) -> Result<Member?, StoreError>;
+
+    /// Up to `limit` members of `organization`, in the order of the bytes of their ids, from the first one after
+    /// `after`, or from the start.
+    async fn membersOf(borrow this, organization: Id, after: Id?, limit: u32) -> Result<Vector<Member>, StoreError>;
+
+    /// The memberships of `user`, in the order of the bytes of the organisations' ids.
+    async fn organizationsOf(borrow this, user: Id) -> Result<Vector<Member>, StoreError>;
+
+    /// Gives a member another role. For those who manage both the role they have and the new one (`Role.manages`). The
+    /// invitations they sent for roles that they no longer manage end.
+    async fn setRole(borrow this, organization: Id, user: Id, role: Role, by: Id?) -> Result<Change, StoreError>;
+
+    /// Ends a membership. For those who manage the member's role, and for the member. The invitations they sent there
+    /// end, and so does one to their own address, which would let them back in.
+    async fn removeMember(borrow this, organization: Id, user: Id, by: Id?) -> Result<Change, StoreError>;
+
+    /// Keeps `invitation` in place of the earlier one to the same address by the same organisation. For those who
+    /// manage the role it offers; who asks is its `invitedBy`.
+    async fn invite(borrow this, invitation: Invitation) -> Result<Change, StoreError>;
+
+    /// The invitation whose token has the digest `token`, if it is good at `now`. It stays good: this is to show it.
+    async fn invitation(borrow this, token: Digest, now: i64) -> Result<Invitation?, StoreError>;
+
+    /// The invitations of `organization` that are good at `now`, in the order of the bytes of their addresses.
+    async fn invitationsOf(borrow this, organization: Id, now: i64) -> Result<Vector<Invitation>, StoreError>;
+
+    /// Ends the invitation to `email`. For those who manage the role it offers.
+    async fn withdrawInvitation(
+        borrow this,
+        organization: Id,
+        email: StringView,
+        by: Id?,
+    ) -> Result<Change, StoreError>;
+
+    /// Uses up an invitation, and makes `user` a member from `now`. The invited address must be theirs and verified:
+    /// holding the token proves nothing about it, since whoever invites may have been shown the link.
+    async fn acceptInvitation(borrow this, token: Digest, user: Id, now: i64) -> Result<Accepted, StoreError>;
+
     /// Takes one try at `key` at `now`, at the pace `pace`: 0 if it may go ahead, else how many milliseconds until one
     /// may, and then nothing is taken.
     async fn takeTry(borrow this, key: Digest, pace: Pace, now: i64) -> Result<u64, StoreError>;
@@ -131,7 +216,10 @@ public interface AuthStore {
     /// The last `limit` events of `user`, the latest recorded first.
     async fn eventsOf(borrow this, user: Id, limit: u32) -> Result<Vector<Event>, StoreError>;
 
-    /// Removes the sessions, tokens and throttles that are over at `now`; how many.
+    /// The last `limit` events of `organization`, the latest recorded first.
+    async fn eventsOfOrganization(borrow this, organization: Id, limit: u32) -> Result<Vector<Event>, StoreError>;
+
+    /// Removes the sessions, tokens, invitations and throttles that are over at `now`; how many.
     async fn purge(borrow this, now: i64) -> Result<u64, StoreError>;
 }
 

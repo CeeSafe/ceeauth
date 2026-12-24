@@ -6,3 +6,4 @@ the alternatives, the consequences, how it is tested, and the questions the owne
 | # | Decision | Status |
 |---|---|---|
 | [0001](0001-foundations.md) | What ceeauth is, its packages and phases, the storage interface, and Argon2id | Accepted 2026-12-24; phase 0 built (§7) |
+| [0002](0002-organizations.md) | Organisations, their members and roles, and invitations | Accepted 2026-12-24; built (§7) |

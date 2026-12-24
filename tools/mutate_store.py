@@ -8,7 +8,8 @@ import pathlib, shutil, subprocess, sys, tempfile
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 
-# (name, the text in src/memory.cee, what replaces it, which occurrence of the text)
+# (name, the text in src/memory.cee, what replaces it, which occurrence of the text); or, for several changes at once,
+# a list of (text, replacement) in place of the text
 MUTATIONS = [
     ("an address may be taken twice", "|| t.emailAt(user.email.view()).isSome()", "", 0),
     ("an id may be taken twice", "t.userAt(user.id).isSome() || ", "", 0),
@@ -98,6 +99,73 @@ MUTATIONS = [
         var guard = await this.lock()?;
         let t = guard.data();
 """, 0),
+    ("org: an id may be taken twice", "t.organizationAt(organization.id).isSome() || ", "", 0),
+    ("org: a disabled user creates one", " || !t.enabled(owner)", "", 0),
+    ("org: outsiders are told it exists", "let i = this.memberAt(organization, who) ?? { return Change.Missing; };", "let i = this.memberAt(organization, who) ?? { return Change.Forbidden; };", 0),
+    ("org: a disabled user keeps their role", "if (!this.enabled(who)) {", "if (false) {", 0),
+    ("org: every member may do all", "return if (this.members[i].role.manages(role)) Change.Done else Change.Forbidden;", "return Change.Done;", 0),
+    ("org: a disabled owner is enough", " && this.enabled(m.user)", "", 0),
+    ("org: another's owner is enough", "m.organization == organization && m.role == Role.Owner && m.user != user", "m.role == Role.Owner && m.user != user", 0),
+    ("org: an admin is enough", "m.role == Role.Owner && m.user != user", "m.role != Role.Member && m.user != user", 0),
+    ("org: anyone renames it", "let may = t.may(id, by, Role.Member);", "let may = t.may(id, null, Role.Member);", 0),
+    ("org: an admin deletes it", "let may = t.may(id, by, Role.Owner);", "let may = t.may(id, by, Role.Member);", 0),
+    ("org: deleting leaves members", "if (t.members[i].organization == id) {", "if (false) {", 0),
+    ("org: deleting takes every member", "if (t.members[i].organization == id) {", "if (true) {", 0),
+    ("org: deleting leaves invitations", "if (t.invitations[i].organization == id) {", "if (false) {", 0),
+    ("org: deleting takes every invitation", "if (t.invitations[i].organization == id) {", "if (true) {", 0),
+    ("org: a deleted user stays a member", "if (t.members[k].user == user) {", "if (false) {", 0),
+    ("org: a deleted user was the last owner", "if (m.user == user && m.role == Role.Owner &&", "if (false &&", 0),
+    ("org: members are not ordered", "while (at > 0 && before(m.user, found[at - 1].user)) {", "while (at > 0) {", 0),
+    ("org: pages overlap", "Some(a) => before(a, m.user),", "Some(a) => !before(m.user, a),", 0),
+    ("org: pages have no limit", "if (found.length > limit as usize) {", "if (false) {", 0),
+    ("org: an admin makes admins", "let mayGive = t.may(organization, by, role);", "let mayGive = t.may(organization, by, Role.Member);", 0),
+    ("org: an admin lowers admins", "let mayTake = t.may(organization, by, had);", "let mayTake = Change.Done;", 0),
+    ("org: the last owner steps down", "if (had == Role.Owner && role != Role.Owner &&", "if (false &&", 0),
+    ("org: an owner cannot stay one", "if (had == Role.Owner && role != Role.Owner &&", "if (had == Role.Owner &&", 0),
+    ("org: lowering leaves invitations", "t.dropInvitationsBy(user, Some(organization), role);", "", 0),
+    ("org: lowering ends all invitations", "t.dropInvitationsBy(user, Some(organization), role);", "t.dropInvitationsBy(user, Some(organization), Role.Member);", 0),
+    ("org: nobody may leave", "if (by == Some(user) && t.enabled(user)) null else by", "by", 0),
+    ("org: anyone removes anyone", "let may = t.may(organization, asked, had);", "let may = Change.Done;", 0),
+    ("org: the last owner leaves", "if (had == Role.Owner && !t.ownedWithout(organization, user)) {", "if (false) {", 0),
+    ("org: removing leaves their invitations", "t.dropInvitationsBy(user, Some(organization), Role.Member);", "", 0),
+    ("org: removing leaves the way back in", "let _ = t.invitations.swapRemove(back);", "let _ = back;", 0),
+    ("org: disabling leaves their invitations", "t.dropInvitationsBy(user, null, Role.Member);", "", 0),
+    ("org: deleting a user leaves invitations", "t.dropInvitationsBy(user, null, Role.Member);", "", 1),
+    ("org: an admin invites an owner", "t.may(invitation.organization, invitation.invitedBy, invitation.role)", "t.may(invitation.organization, invitation.invitedBy, Role.Member)", 0),
+    ("org: an invitation replaces none", "Some(i) => { t.invitations[i] = invitation; }", "Some(i) => { t.invitations.push(invitation).mapErr(storeMemory)?; }", 0),
+    ("org: an invitation replaces another's", "this.invitations[i].organization == organization && this.invitations[i].email.view() == email", "this.invitations[i].email.view() == email", 0),
+    ("org: invitations never expire", "this.invitations[i].token == token && now < this.invitations[i].expiresAt", "this.invitations[i].token == token", 0),
+    ("org: the list has dead invitations", "t.invitations[i].organization == organization && now < t.invitations[i].expiresAt", "t.invitations[i].organization == organization", 0),
+    ("org: an admin withdraws an owner's", "let may = t.may(organization, by, t.invitations[i].role);", "let may = t.may(organization, by, Role.Member);", 0),
+    ("org: an unverified address accepts", "t.users[at].emailVerifiedAt.isSome() && t.users[at].email.view() == ", "t.users[at].email.view() == ", 0),
+    ("org: another address accepts", " && t.users[at].email.view() == t.invitations[i].email.view()", "", 0),
+    ("org: a disabled user accepts", "if (t.users[at].disabled || !proven) {", "if (!proven) {", 0),
+    ("org: an invitation is good twice", "let used = t.invitations.swapRemove(i);", "let used = t.invitations[i].copy().mapErr(storeMemory)?;", 0),
+    ("org: a member joins again", "if (t.memberAt(used.organization, user).isSome()) {", "if (false) {", 0),
+    ("org: events are everybody's", "if (t.events[i].organization == Some(organization)) {", "if (true) {", 0),
+    ("org: purge leaves invitations", "if (now < t.invitations[i].expiresAt) {", "if (true) {", 0),
+    ("race: owners look, then leave",
+     [("""user: Id, by: Id?) -> Result<Change, StoreError> {
+        var guard = await this.lock()?;
+        let t = guard.data();
+        // Whoever leaves""",
+       """user: Id, by: Id?) -> Result<Change, StoreError> {
+        if (by == Some(user) && await this.lastOwner(organization, user)?) {
+            return Ok(Change.LastOwner);
+        }
+        let _ = await Timer.sleep(5);
+        var guard = await this.lock()?;
+        let t = guard.data();
+        // Whoever leaves"""),
+      ("if (had == Role.Owner && !t.ownedWithout(organization, user)) {", "if (false) {"),
+      ("impl MemoryStore {", """impl MemoryStore {
+    async fn lastOwner(borrow this, organization: Id, user: Id) -> Result<bool, StoreError> {
+        var guard = await this.lock()?;
+        let t = guard.data();
+        let i = t.memberAt(organization, user) ?? { return Ok(false); };
+        return Ok(t.members[i].role == Role.Owner && !t.ownedWithout(organization, user));
+    }
+""")], None, 0),
     ("purge takes live throttles", "if (now < t.tries[i].until) {", "if (false) {", 0),
 ]
 
@@ -129,7 +197,10 @@ def main():
             if wanted not in name:
                 continue
             ran += 1
-            source.write_text(replaced(original, old, new, nth), encoding="utf-8", newline="\n")
+            changed = original
+            for a, b in old if isinstance(old, list) else [(old, new)]:
+                changed = replaced(changed, a, b, nth)
+            source.write_text(changed, encoding="utf-8", newline="\n")
             r = subprocess.run(["ceesafec", "test", "--filter", "theMemoryStoreKeepsTheRules"], cwd=copy / "conformance",
                                capture_output=True, text=True, encoding="utf-8", errors="replace")
             out = r.stdout + r.stderr

@@ -129,6 +129,73 @@ public struct OneTimeToken {
     public expiresAt: i64;
 }
 
+/// What a member may do in an organisation, as far as this library goes. What they may do with the application's own
+/// things is the application's to say.
+@derive(Equal)
+public enum Role {
+    /// Manages everybody, and may delete the organisation.
+    Owner,
+    /// Manages those whose role is `Member`, and may rename the organisation.
+    Admin,
+    Member,
+}
+
+impl Role {
+    /// Whether somebody with this role may invite, remove or change somebody whose role is, or is to be, `other`.
+    public fn manages(this, other: Role) -> bool => match (this) {
+        Role.Owner => true,
+        Role.Admin => other == Role.Member,
+        Role.Member => false,
+    };
+}
+
+/// A group of users who share something: a company, a team, a tenant.
+public struct Organization {
+    public id: Id;
+    /// What it is called. Two may have the same name.
+    public name: String;
+    public createdAt: i64;
+}
+
+impl Organization {
+    /// A copy.
+    public fn copy(borrow this) -> Result<Organization, AllocError> =>
+        Ok(Organization { id: this.id, name: this.name.clone()?, createdAt: this.createdAt });
+}
+
+/// That a user belongs to an organisation.
+@derive(Equal)
+public struct Member {
+    public organization: Id;
+    public user: Id;
+    public role: Role;
+    public joinedAt: i64;
+}
+
+/// An offer to join an organisation, mailed to an address that need not have an account yet.
+public struct Invitation {
+    public token: Digest;
+    public organization: Id;
+    /// The address, as the core normalised it. Only a user who has proved that it is theirs can accept.
+    public email: String;
+    public role: Role;
+    /// Who sent it; null: the application itself.
+    public invitedBy: Id?;
+    public expiresAt: i64;
+}
+
+impl Invitation {
+    /// A copy.
+    public fn copy(borrow this) -> Result<Invitation, AllocError> => Ok(Invitation {
+        token: this.token,
+        organization: this.organization,
+        email: this.email.clone()?,
+        role: this.role,
+        invitedBy: this.invitedBy,
+        expiresAt: this.expiresAt,
+    });
+}
+
 /// How fast something may be tried: `burst` times at once, and then once every `intervalMs`.
 public struct Pace {
     /// From 1.
@@ -153,14 +220,26 @@ public enum EventKind {
     UserDisabled,
     UserEnabled,
     UserDeleted,
+    OrganizationCreated,
+    OrganizationRenamed,
+    OrganizationDeleted,
+    MemberInvited,
+    InvitationWithdrawn,
+    MemberJoined,
+    MemberRemoved,
+    RoleChanged,
 }
 
 /// A line of the audit log. It must hold no secret: no password, no token, not even one that was refused.
 public struct Event {
     public at: i64;
     public kind: EventKind;
-    /// Null when no account is known, as for a login to an address nobody has.
+    /// Whose account it is about; null when none is known, as for a login to an address nobody has.
     public user: Id?;
+    /// Who did it, when that is somebody else, such as the admin who removed a member.
+    public by: Id?;
+    /// The organisation it happened in, if it did in one.
+    public organization: Id?;
     /// The client's network address, or empty.
     public address: String;
 }
@@ -168,5 +247,12 @@ public struct Event {
 impl Event {
     /// A copy.
     public fn copy(borrow this) -> Result<Event, AllocError> =>
-        Ok(Event { at: this.at, kind: this.kind, user: this.user, address: this.address.clone()? });
+        Ok(Event {
+            at: this.at,
+            kind: this.kind,
+            user: this.user,
+            by: this.by,
+            organization: this.organization,
+            address: this.address.clone()?,
+        });
 }

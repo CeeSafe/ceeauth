@@ -6,7 +6,7 @@ Accounts, logins and sessions for [CeeSafe](https://ceesafe.github.io/CeeSafe/) 
 
 | Package | What it has now |
 |---|---|
-| `ceeauth` (this directory) | `User`, `Session`, `OneTimeToken`, `Event`; the storage interface `AuthStore`; `MemoryStore`, for tests and development |
+| `ceeauth` (this directory) | `User`, `Session`, `OneTimeToken`, `Event`; `Organization`, `Member`, `Invitation`; the storage interface `AuthStore`; `MemoryStore`, for tests and development |
 | [`conformance`](conformance) | the rules of `AuthStore` as checks for any store |
 | [`password`](password) | Argon2id (RFC 9106) |
 | [`tools`](tools) | `argon2_bench` times password hashing; `mutate_store.py` checks the conformance suite |

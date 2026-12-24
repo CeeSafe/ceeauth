@@ -10,6 +10,9 @@ struct Tables {
     users: Vector<User>;
     sessions: Vector<Session>;
     tokens: Vector<OneTimeToken>;
+    organizations: Vector<Organization>;
+    members: Vector<Member>;
+    invitations: Vector<Invitation>;
     tries: Vector<Tries>;
     events: Vector<Event>;
 }
@@ -27,6 +30,9 @@ impl MemoryStore {
             users: Vector<User>.create(),
             sessions: Vector<Session>.create(),
             tokens: Vector<OneTimeToken>.create(),
+            organizations: Vector<Organization>.create(),
+            members: Vector<Member>.create(),
+            invitations: Vector<Invitation>.create(),
             tries: Vector<Tries>.create(),
             events: Vector<Event>.create(),
         })?,
@@ -45,6 +51,16 @@ impl MemoryStore {
             Err(_) => { return Err(StoreError.Unavailable); }
         }
     }
+}
+
+/// Whether the bytes of `a` come before those of `b`.
+fn before(a: Id, b: Id) -> bool {
+    for (i in 0..16usize) {
+        if (a.bytes[i] != b.bytes[i]) {
+            return a.bytes[i] < b.bytes[i];
+        }
+    }
+    return false;
 }
 
 // Each change below allocates what it needs before it writes anything, so running out of memory changes nothing.
@@ -104,6 +120,86 @@ impl Tables {
             }
         }
         return ended;
+    }
+
+    fn organizationAt(borrow this, id: Id) -> usize? {
+        for (i in 0..this.organizations.length) {
+            if (this.organizations[i].id == id) {
+                return Some(i);
+            }
+        }
+        return null;
+    }
+
+    fn memberAt(borrow this, organization: Id, user: Id) -> usize? {
+        for (i in 0..this.members.length) {
+            if (this.members[i].organization == organization && this.members[i].user == user) {
+                return Some(i);
+            }
+        }
+        return null;
+    }
+
+    fn invitationAt(borrow this, token: Digest, now: i64) -> usize? {
+        for (i in 0..this.invitations.length) {
+            if (this.invitations[i].token == token && now < this.invitations[i].expiresAt) {
+                return Some(i);
+            }
+        }
+        return null;
+    }
+
+    fn enabled(borrow this, user: Id) -> bool {
+        let i = this.userAt(user) ?? { return false; };
+        return !this.users[i].disabled;
+    }
+
+    /// Whether `by` may manage `role` in `organization`: `Done` if so.
+    fn may(borrow this, organization: Id, by: Id?, role: Role) -> Change {
+        if (this.organizationAt(organization).isNull()) {
+            return Change.Missing;
+        }
+        let who = by ?? { return Change.Done; };
+        let i = this.memberAt(organization, who) ?? { return Change.Missing; };
+        if (!this.enabled(who)) {
+            return Change.Missing;
+        }
+        return if (this.members[i].role.manages(role)) Change.Done else Change.Forbidden;
+    }
+
+    /// Whether `organization` has an owner who is not disabled, `user` left aside.
+    fn ownedWithout(borrow this, organization: Id, user: Id) -> bool {
+        for (i in 0..this.members.length) {
+            let m = this.members[i];
+            if (m.organization == organization && m.role == Role.Owner && m.user != user && this.enabled(m.user)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /// Ends the invitations that `user` sent, in `organization` or, when it is null, everywhere, but for those to roles
+    /// that somebody whose role is `role` manages.
+    fn dropInvitationsBy(borrow mut this, user: Id, organization: Id?, role: Role) {
+        var i: usize = 0;
+        while (i < this.invitations.length) {
+            let there = organization.isNull() || Some(this.invitations[i].organization) == organization;
+            if (there && this.invitations[i].invitedBy == Some(user) && !role.manages(this.invitations[i].role)) {
+                let _ = this.invitations.swapRemove(i);
+            } else {
+                i += 1;
+            }
+        }
+    }
+
+    /// The invitation of `organization` to `email`, also one that has expired: there is one at most.
+    fn invitationTo(borrow this, organization: Id, email: StringView) -> usize? {
+        for (i in 0..this.invitations.length) {
+            if (this.invitations[i].organization == organization && this.invitations[i].email.view() == email) {
+                return Some(i);
+            }
+        }
+        return null;
     }
 
     /// Ends `user`'s tokens for `purpose`, or for every purpose when it is null.
@@ -190,18 +286,34 @@ impl AuthStore for MemoryStore {
             t.users[i].epoch += 1;
             let _ = t.dropSessions(user, null);
             t.dropTokens(user, null);
+            t.dropInvitationsBy(user, null, Role.Member);
         }
         return Ok(true);
     }
 
-    async fn deleteUser(borrow this, user: Id) -> Result<bool, StoreError> {
+    async fn deleteUser(borrow this, user: Id) -> Result<Change, StoreError> {
         var guard = await this.lock()?;
         let t = guard.data();
-        let i = t.userAt(user) ?? { return Ok(false); };
+        let i = t.userAt(user) ?? { return Ok(Change.Missing); };
+        for (k in 0..t.members.length) {
+            let m = t.members[k];
+            if (m.user == user && m.role == Role.Owner && !t.ownedWithout(m.organization, user)) {
+                return Ok(Change.LastOwner);
+            }
+        }
         let _ = t.users.swapRemove(i);
         let _ = t.dropSessions(user, null);
         t.dropTokens(user, null);
-        return Ok(true);
+        t.dropInvitationsBy(user, null, Role.Member);
+        var k: usize = 0;
+        while (k < t.members.length) {
+            if (t.members[k].user == user) {
+                let _ = t.members.swapRemove(k);
+            } else {
+                k += 1;
+            }
+        }
+        return Ok(Change.Done);
     }
 
     async fn createSession(borrow this, session: Session, epoch: u64) -> Result<bool, StoreError> {
@@ -348,6 +460,239 @@ impl AuthStore for MemoryStore {
         return Ok(Some(user));
     }
 
+    async fn createOrganization(borrow this, organization: Organization, owner: Id) -> Result<bool, StoreError> {
+        var guard = await this.lock()?;
+        let t = guard.data();
+        if (t.organizationAt(organization.id).isSome() || !t.enabled(owner)) {
+            return Ok(false);
+        }
+        t.members.reserve(1).mapErr(storeMemory)?;
+        let first = Member {
+            organization: organization.id,
+            user: owner,
+            role: Role.Owner,
+            joinedAt: organization.createdAt,
+        };
+        t.organizations.push(organization).mapErr(storeMemory)?;
+        t.members.push(first).mapErr(storeMemory)?;
+        return Ok(true);
+    }
+
+    async fn organization(borrow this, id: Id) -> Result<Organization?, StoreError> {
+        var guard = await this.lock()?;
+        let t = guard.data();
+        let i = t.organizationAt(id) ?? { return Ok(null); };
+        return Ok(Some(t.organizations[i].copy().mapErr(storeMemory)?));
+    }
+
+    async fn renameOrganization(borrow this, id: Id, name: StringView, by: Id?) -> Result<Change, StoreError> {
+        let kept = String.from(name).mapErr(storeMemory)?;
+        var guard = await this.lock()?;
+        let t = guard.data();
+        let may = t.may(id, by, Role.Member);
+        if (may != Change.Done) {
+            return Ok(may);
+        }
+        let i = t.organizationAt(id) ?? { return Ok(Change.Missing); };
+        t.organizations[i].name = kept;
+        return Ok(Change.Done);
+    }
+
+    async fn deleteOrganization(borrow this, id: Id, by: Id?) -> Result<Change, StoreError> {
+        var guard = await this.lock()?;
+        let t = guard.data();
+        let may = t.may(id, by, Role.Owner);
+        if (may != Change.Done) {
+            return Ok(may);
+        }
+        let at = t.organizationAt(id) ?? { return Ok(Change.Missing); };
+        let _ = t.organizations.swapRemove(at);
+        var i: usize = 0;
+        while (i < t.members.length) {
+            if (t.members[i].organization == id) {
+                let _ = t.members.swapRemove(i);
+            } else {
+                i += 1;
+            }
+        }
+        i = 0;
+        while (i < t.invitations.length) {
+            if (t.invitations[i].organization == id) {
+                let _ = t.invitations.swapRemove(i);
+            } else {
+                i += 1;
+            }
+        }
+        return Ok(Change.Done);
+    }
+
+    async fn member(borrow this, organization: Id, user: Id) -> Result<Member?, StoreError> {
+        var guard = await this.lock()?;
+        let t = guard.data();
+        let i = t.memberAt(organization, user) ?? { return Ok(null); };
+        return Ok(Some(t.members[i]));
+    }
+
+    async fn membersOf(borrow this, organization: Id, after: Id?, limit: u32) -> Result<Vector<Member>, StoreError> {
+        var guard = await this.lock()?;
+        let t = guard.data();
+        var found = Vector<Member>.create();
+        for (i in 0..t.members.length) {
+            let m = t.members[i];
+            let later = match (after) {
+                Some(a) => before(a, m.user),
+                null => true,
+            };
+            if (m.organization == organization && later) {
+                var at = found.length;
+                while (at > 0 && before(m.user, found[at - 1].user)) {
+                    at -= 1;
+                }
+                found.insert(at, m).mapErr(storeMemory)?;
+            }
+        }
+        if (found.length > limit as usize) {
+            found.truncate(limit as usize);
+        }
+        return Ok(found);
+    }
+
+    async fn organizationsOf(borrow this, user: Id) -> Result<Vector<Member>, StoreError> {
+        var guard = await this.lock()?;
+        let t = guard.data();
+        var found = Vector<Member>.create();
+        for (i in 0..t.members.length) {
+            let m = t.members[i];
+            if (m.user == user) {
+                var at = found.length;
+                while (at > 0 && before(m.organization, found[at - 1].organization)) {
+                    at -= 1;
+                }
+                found.insert(at, m).mapErr(storeMemory)?;
+            }
+        }
+        return Ok(found);
+    }
+
+    async fn setRole(borrow this, organization: Id, user: Id, role: Role, by: Id?) -> Result<Change, StoreError> {
+        var guard = await this.lock()?;
+        let t = guard.data();
+        let i = t.memberAt(organization, user) ?? { return Ok(Change.Missing); };
+        let mayGive = t.may(organization, by, role);
+        if (mayGive != Change.Done) {
+            return Ok(mayGive);
+        }
+        let had = t.members[i].role;
+        let mayTake = t.may(organization, by, had);
+        if (mayTake != Change.Done) {
+            return Ok(mayTake);
+        }
+        if (had == Role.Owner && role != Role.Owner && !t.ownedWithout(organization, user)) {
+            return Ok(Change.LastOwner);
+        }
+        t.members[i].role = role;
+        t.dropInvitationsBy(user, Some(organization), role);
+        return Ok(Change.Done);
+    }
+
+    async fn removeMember(borrow this, organization: Id, user: Id, by: Id?) -> Result<Change, StoreError> {
+        var guard = await this.lock()?;
+        let t = guard.data();
+        // Whoever leaves needs no right to, but must be somebody.
+        let asked = if (by == Some(user) && t.enabled(user)) null else by;
+        let i = t.memberAt(organization, user) ?? { return Ok(Change.Missing); };
+        let had = t.members[i].role;
+        let may = t.may(organization, asked, had);
+        if (may != Change.Done) {
+            return Ok(may);
+        }
+        if (had == Role.Owner && !t.ownedWithout(organization, user)) {
+            return Ok(Change.LastOwner);
+        }
+        let _ = t.members.swapRemove(i);
+        t.dropInvitationsBy(user, Some(organization), Role.Member);
+        let at = t.userAt(user) ?? { return Ok(Change.Done); };
+        let back = t.invitationTo(organization, t.users[at].email.view()) ?? { return Ok(Change.Done); };
+        let _ = t.invitations.swapRemove(back);
+        return Ok(Change.Done);
+    }
+
+    async fn invite(borrow this, invitation: Invitation) -> Result<Change, StoreError> {
+        var guard = await this.lock()?;
+        let t = guard.data();
+        let may = t.may(invitation.organization, invitation.invitedBy, invitation.role);
+        if (may != Change.Done) {
+            return Ok(may);
+        }
+        match (t.invitationTo(invitation.organization, invitation.email.view())) {
+            Some(i) => { t.invitations[i] = invitation; }
+            null => { t.invitations.push(invitation).mapErr(storeMemory)?; }
+        }
+        return Ok(Change.Done);
+    }
+
+    async fn invitation(borrow this, token: Digest, now: i64) -> Result<Invitation?, StoreError> {
+        var guard = await this.lock()?;
+        let t = guard.data();
+        let i = t.invitationAt(token, now) ?? { return Ok(null); };
+        return Ok(Some(t.invitations[i].copy().mapErr(storeMemory)?));
+    }
+
+    async fn invitationsOf(borrow this, organization: Id, now: i64) -> Result<Vector<Invitation>, StoreError> {
+        var guard = await this.lock()?;
+        let t = guard.data();
+        var found = Vector<Invitation>.create();
+        for (i in 0..t.invitations.length) {
+            if (t.invitations[i].organization == organization && now < t.invitations[i].expiresAt) {
+                var at = found.length;
+                while (at > 0 && t.invitations[i].email.view().compare(found[at - 1].email.view()) < 0) {
+                    at -= 1;
+                }
+                found.insert(at, t.invitations[i].copy().mapErr(storeMemory)?).mapErr(storeMemory)?;
+            }
+        }
+        return Ok(found);
+    }
+
+    async fn withdrawInvitation(
+        borrow this,
+        organization: Id,
+        email: StringView,
+        by: Id?,
+    ) -> Result<Change, StoreError> {
+        var guard = await this.lock()?;
+        let t = guard.data();
+        let i = t.invitationTo(organization, email) ?? { return Ok(Change.Missing); };
+        let may = t.may(organization, by, t.invitations[i].role);
+        if (may == Change.Done) {
+            let _ = t.invitations.swapRemove(i);
+        }
+        return Ok(may);
+    }
+
+    async fn acceptInvitation(borrow this, token: Digest, user: Id, now: i64) -> Result<Accepted, StoreError> {
+        var guard = await this.lock()?;
+        let t = guard.data();
+        let i = t.invitationAt(token, now) ?? { return Ok(Accepted.BadToken); };
+        let at = t.userAt(user) ?? { return Ok(Accepted.WrongUser); };
+        let proven = t.users[at].emailVerifiedAt.isSome() && t.users[at].email.view() == t.invitations[i].email.view();
+        if (t.users[at].disabled || !proven) {
+            return Ok(Accepted.WrongUser);
+        }
+        t.members.reserve(1).mapErr(storeMemory)?;
+        let used = t.invitations.swapRemove(i);
+        if (t.memberAt(used.organization, user).isSome()) {
+            return Ok(Accepted.AlreadyMember(used.organization));
+        }
+        t.members.push(Member {
+            organization: used.organization,
+            user: user,
+            role: used.role,
+            joinedAt: now,
+        }).mapErr(storeMemory)?;
+        return Ok(Accepted.Done(used.organization));
+    }
+
     async fn takeTry(borrow this, key: Digest, pace: Pace, now: i64) -> Result<u64, StoreError> {
         var guard = await this.lock()?;
         let t = guard.data();
@@ -405,6 +750,20 @@ impl AuthStore for MemoryStore {
         return Ok(found);
     }
 
+    async fn eventsOfOrganization(borrow this, organization: Id, limit: u32) -> Result<Vector<Event>, StoreError> {
+        var guard = await this.lock()?;
+        let t = guard.data();
+        var found = Vector<Event>.create();
+        var i = t.events.length;
+        while (i > 0 && found.length < limit as usize) {
+            i -= 1;
+            if (t.events[i].organization == Some(organization)) {
+                found.push(t.events[i].copy().mapErr(storeMemory)?).mapErr(storeMemory)?;
+            }
+        }
+        return Ok(found);
+    }
+
     async fn purge(borrow this, now: i64) -> Result<u64, StoreError> {
         var guard = await this.lock()?;
         let t = guard.data();
@@ -424,6 +783,15 @@ impl AuthStore for MemoryStore {
                 i += 1;
             } else {
                 let _ = t.tokens.swapRemove(i);
+                gone += 1;
+            }
+        }
+        i = 0;
+        while (i < t.invitations.length) {
+            if (now < t.invitations[i].expiresAt) {
+                i += 1;
+            } else {
+                let _ = t.invitations.swapRemove(i);
                 gone += 1;
             }
         }

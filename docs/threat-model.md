@@ -18,6 +18,7 @@ one-time tokens, and whether a person has an account at all.
 | Another site the user visits | make the browser send requests | read the replies |
 | Somebody with a stolen cookie | act as that session | |
 | Somebody who reads an old mailbox | use links that are sent there | |
+| A member of one organisation, or somebody who was removed from it | send any request with their own session | |
 
 Not defended against: whoever runs code in the server's process or can write to its database, malware on the user's
 device, and a mailbox that the attacker reads at the time of a reset (a second factor, phase 3, will help there).
@@ -35,6 +36,11 @@ device, and a mailbox that the attacker reads at the time of a reset (a second f
 | Token for one purpose used for another | the purpose is part of the lookup | built |
 | Session that never ends | idle and absolute limits; use does not move the absolute one | built |
 | Another user's session ended by guessing its name | `endSessionOf` takes the user too | built |
+| A member raising their own role, or acting after losing it | the role of whoever asks is read in the transaction of the change | built |
+| A removed member coming back | their invitations end, and any to their address | built |
+| Joining with an address that is not theirs | an invitation needs the address verified before, and verifies nothing | built |
+| An organisation left without an owner, also by two leaving at once | refused in the transaction | built |
+| One organisation's data shown to another | `AuthStore.member` says who belongs; **naming the organisation in every query is the application's part** | lookup built; middleware is phase 2 |
 | Session fixation | a new token at login | store built; phase 1 |
 | Password guessing, credential stuffing | throttles by account and by address, in the store that all processes share | arithmetic and store built; phase 1 |
 | Locking somebody out on purpose | throttles slow down and never lock | phase 1 |

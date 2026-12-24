@@ -11,7 +11,7 @@ public interface StoreMaker {
 /// The checks.
 public struct Conformance {
     /// How many rules there are.
-    public fn count() -> u32 => 17;
+    public fn count() -> u32 => 24;
 
     /// Checks every rule, each on a store of its own; fails at the first one broken, with its name.
     public async fn run(maker: borrow dyn StoreMaker) -> Result<void, TestFailure> {
@@ -45,6 +45,13 @@ public struct Conformance {
             14 => { return await events(store); }
             15 => { return await purges(store); }
             16 => { return await races(store); }
+            17 => { return await organizations(store); }
+            18 => { return await roles(store); }
+            19 => { return await leaving(store); }
+            20 => { return await invitations(store); }
+            21 => { return await acceptedInvitations(store); }
+            22 => { return await organizationEvents(store); }
+            23 => { return await organizationRaces(store); }
             _ => { return Check.fail("no such rule"); }
         }
     }
@@ -68,6 +75,13 @@ fn ruleName(n: u32) -> StringView => match (n) {
     14 => "events",
     15 => "purges",
     16 => "races",
+    17 => "organizations",
+    18 => "roles",
+    19 => "leaving",
+    20 => "invitations",
+    21 => "acceptedInvitations",
+    22 => "organizationEvents",
+    23 => "organizationRaces",
     _ => "?",
 };
 
@@ -217,8 +231,8 @@ async fn deletedUsers(store: borrow dyn AuthStore) -> Result<void, TestFailure> 
     await open(store, a, 1, 0)?;
     await open(store, b, 2, 0)?;
     Check.isTrue(await give(store, a, 3, Purpose.ResetPassword, "a@x")?, "a token is kept")?;
-    Check.isTrue(ok(await store.deleteUser(a))?, "a user is deleted")?;
-    Check.isFalse(ok(await store.deleteUser(a))?, "a user is deleted once")?;
+    Check.isTrue(ok(await store.deleteUser(a))? == Change.Done, "a user is deleted")?;
+    Check.isTrue(ok(await store.deleteUser(a))? == Change.Missing, "a user is deleted once")?;
     Check.isTrue(ok(await store.userById(a))?.isNull(), "a deleted user is gone")?;
     Check.isFalse(await live(store, 1, 1000)?, "a deleted user's session ends")?;
     Check.isFalse(await good(store, 3, Purpose.ResetPassword, 1000)?, "a deleted user's token ends")?;
@@ -526,19 +540,23 @@ async fn throttles(store: borrow dyn AuthStore) -> Result<void, TestFailure> {
     return Check.equalU64(1000, ok(await store.takeTry(digest(1), pace, 11000))?);
 }
 
+/// An event outside any organisation.
+fn happened(at: i64, kind: EventKind, whose: Id?, address: StringView) -> Result<Event, TestFailure> =>
+    Ok(Event { at: at, kind: kind, user: whose, by: null, organization: null, address: text(address)? });
+
 async fn events(store: borrow dyn AuthStore) -> Result<void, TestFailure> {
     let a = await add(store, 1, "a@x")?;
-    ok(await store.record(Event { at: 5, kind: EventKind.UserCreated, user: Some(a), address: text("192.0.2.1")? }))?;
-    ok(await store.record(Event { at: 6, kind: EventKind.LoginFailed, user: null, address: text("::1")? }))?;
-    ok(await store.record(Event { at: 7, kind: EventKind.LoggedIn, user: Some(Id.fromU64(2)), address: text("")? }))?;
+    ok(await store.record(happened(5, EventKind.UserCreated, Some(a), "192.0.2.1")?))?;
+    ok(await store.record(happened(6, EventKind.LoginFailed, null, "::1")?))?;
+    ok(await store.record(happened(7, EventKind.LoggedIn, Some(Id.fromU64(2)), "")?))?;
     // At the same millisecond as the next one: the order is that of recording.
-    ok(await store.record(Event { at: 8, kind: EventKind.LoggedIn, user: Some(a), address: text("")? }))?;
-    ok(await store.record(Event { at: 8, kind: EventKind.LoggedOut, user: Some(a), address: text("")? }))?;
+    ok(await store.record(happened(8, EventKind.LoggedIn, Some(a), "")?))?;
+    ok(await store.record(happened(8, EventKind.LoggedOut, Some(a), "")?))?;
     let last = ok(await store.eventsOf(a, 2))?;
     Check.equalU64(2, last.length as u64)?;
     Check.isTrue(last[0].kind == EventKind.LoggedOut, "the last recorded comes first")?;
     Check.isTrue(last[1].kind == EventKind.LoggedIn, "then the one before it")?;
-    Check.isTrue(ok(await store.deleteUser(a))?, "the user is deleted")?;
+    Check.isTrue(ok(await store.deleteUser(a))? == Change.Done, "the user is deleted")?;
     let all = ok(await store.eventsOf(a, 100))?;
     Check.equalU64(3, all.length as u64)?;
     Check.isTrue(all[2].kind == EventKind.UserCreated, "a deleted user's events stay")?;

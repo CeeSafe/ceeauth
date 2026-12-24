@@ -1,0 +1,434 @@
+// The rules of organisations, their members and their invitations.
+import ceeauth;
+
+/// The organisation named `n`.
+fn company(n: u64) -> Result<Organization, TestFailure> =>
+    Ok(Organization { id: Id.fromU64(n), name: text("Zoë & \"Sons\"")?, createdAt: 1000 });
+
+/// Creates `company(n)`, whose owner is `owner`.
+async fn found(store: borrow dyn AuthStore, n: u64, owner: Id) -> Result<Id, TestFailure> {
+    Check.isTrue(ok(await store.createOrganization(company(n)?, owner))?, "an organisation is created")?;
+    return Ok(Id.fromU64(n));
+}
+
+/// Adds the user `n`, whose address, `email`, is verified.
+async fn proven(store: borrow dyn AuthStore, n: u64, email: StringView) -> Result<Id, TestFailure> {
+    var u = person(n, email)?;
+    u.emailVerifiedAt = Some(1000);
+    Check.isTrue(ok(await store.createUser(u))? == Created.Done, "a user is created")?;
+    return Ok(Id.fromU64(n));
+}
+
+/// An invitation with the token `n`, good until 5000.
+fn offer(org: Id, n: u8, email: StringView, role: Role, by: Id?) -> Result<Invitation, TestFailure> => Ok(Invitation {
+    token: digest(n),
+    organization: org,
+    email: text(email)?,
+    role: role,
+    invitedBy: by,
+    expiresAt: 5000,
+});
+
+/// Adds the verified user `n` to `org` with `role`, by an invitation of the application's.
+async fn join(
+    store: borrow dyn AuthStore,
+    org: Id,
+    n: u64,
+    email: StringView,
+    role: Role,
+) -> Result<Id, TestFailure> {
+    let who = await proven(store, n, email)?;
+    Check.isTrue(ok(await store.invite(offer(org, 250, email, role, null)?))? == Change.Done, "an invitation is kept")?;
+    let done = ok(await store.acceptInvitation(digest(250), who, 1100))?;
+    Check.isTrue(done == Accepted.Done(org), "the invitation is accepted")?;
+    return Ok(who);
+}
+
+/// Checks that `user` is a member of `org` with `role`.
+async fn holds(
+    store: borrow dyn AuthStore,
+    org: Id,
+    user: Id,
+    role: Role,
+    what: StringView,
+) -> Result<void, TestFailure> {
+    let m = ok(await store.member(org, user))? ?? { return Check.fail(what); };
+    return Check.isTrue(m.role == role, what);
+}
+
+/// Whether `user` is a member of `org`.
+async fn belongs(store: borrow dyn AuthStore, org: Id, user: Id) -> Result<bool, TestFailure> =>
+    Ok(ok(await store.member(org, user))?.isSome());
+
+/// Whether the invitation with the token `n` is good at `now`.
+async fn offered(store: borrow dyn AuthStore, n: u8, now: i64) -> Result<bool, TestFailure> =>
+    Ok(ok(await store.invitation(digest(n), now))?.isSome());
+
+/// Checks what a change did.
+fn did(wanted: Change, r: Result<Change, StoreError>, what: StringView) -> Result<void, TestFailure> =>
+    Check.isTrue(ok(r)? == wanted, what);
+
+async fn organizations(store: borrow dyn AuthStore) -> Result<void, TestFailure> {
+    let a = await proven(store, 1, "a@x")?;
+    let off = await proven(store, 2, "off@x")?;
+    Check.isTrue(ok(await store.setDisabled(off, true))?, "a user is disabled")?;
+    Check.isFalse(ok(await store.createOrganization(company(10)?, Id.fromU64(9)))?, "nobody owns nothing")?;
+    Check.isFalse(ok(await store.createOrganization(company(10)?, off))?, "a disabled user owns nothing new")?;
+    Check.isTrue(ok(await store.organization(Id.fromU64(10)))?.isNull(), "a refused organisation is not there")?;
+    let x = await found(store, 10, a)?;
+    let y = await found(store, 11, a)?;
+    Check.isFalse(ok(await store.createOrganization(company(10)?, a))?, "an id is taken once")?;
+    let kept = ok(await store.organization(x))? ?? { return Check.fail("the organisation is there"); };
+    Check.isTrue(kept.id == x, "id is kept")?;
+    Check.equalText("Zoë & \"Sons\"", kept.name.view())?;
+    Check.equalI64(1000, kept.createdAt)?;
+    let owner = ok(await store.member(x, a))? ?? { return Check.fail("the owner is a member"); };
+    Check.isTrue(
+        owner == Member { organization: x, user: a, role: Role.Owner, joinedAt: 1000 },
+        "the creator is the owner",
+    )?;
+
+    let boss = await join(store, x, 3, "boss@x", Role.Admin)?;
+    let hand = await join(store, x, 4, "hand@x", Role.Member)?;
+    let other = await proven(store, 5, "other@x")?;
+    did(Change.Missing, await store.renameOrganization(Id.fromU64(99), "new", null), "none is there to rename")?;
+    did(Change.Missing, await store.renameOrganization(x, "new", Some(other)), "it is not there for others")?;
+    did(Change.Forbidden, await store.renameOrganization(x, "new", Some(hand)), "a member does not rename it")?;
+    let same = ok(await store.organization(x))? ?? { return Check.fail("the organisation is there"); };
+    Check.equalText("Zoë & \"Sons\"", same.name.view())?;
+    did(Change.Done, await store.renameOrganization(x, "new", Some(boss)), "an admin renames it")?;
+    let named = ok(await store.organization(x))? ?? { return Check.fail("the organisation is there"); };
+    Check.equalText("new", named.name.view())?;
+    let twin = ok(await store.organization(y))? ?? { return Check.fail("the other organisation is there"); };
+    Check.equalText("Zoë & \"Sons\"", twin.name.view())?;
+
+    did(Change.Done, await store.invite(offer(x, 1, "n@x", Role.Member, null)?), "an invitation is kept")?;
+    did(Change.Done, await store.invite(offer(y, 2, "n@x", Role.Member, null)?), "an invitation is kept")?;
+    did(Change.Missing, await store.deleteOrganization(x, Some(other)), "it is not there for others")?;
+    did(Change.Forbidden, await store.deleteOrganization(x, Some(hand)), "a member does not delete it")?;
+    did(Change.Forbidden, await store.deleteOrganization(x, Some(boss)), "an admin does not delete it")?;
+    did(Change.Done, await store.deleteOrganization(x, Some(a)), "an owner deletes it")?;
+    did(Change.Missing, await store.deleteOrganization(x, null), "it is deleted once")?;
+    Check.isTrue(ok(await store.organization(x))?.isNull(), "it is gone")?;
+    Check.isFalse(await belongs(store, x, a)?, "its memberships end")?;
+    Check.isFalse(await offered(store, 1, 1000)?, "its invitations end")?;
+    Check.isTrue(await belongs(store, y, a)?, "another organisation's memberships stay")?;
+    Check.isTrue(await offered(store, 2, 1000)?, "another organisation's invitations stay")?;
+    return Check.isTrue(ok(await store.userById(hand))?.isSome(), "its members keep their accounts");
+}
+
+async fn roles(store: borrow dyn AuthStore) -> Result<void, TestFailure> {
+    let a = await proven(store, 1, "a@x")?;
+    let x = await found(store, 10, a)?;
+    let boss = await join(store, x, 2, "boss@x", Role.Admin)?;
+    let peer = await join(store, x, 3, "peer@x", Role.Admin)?;
+    let hand = await join(store, x, 4, "hand@x", Role.Member)?;
+    let mate = await join(store, x, 5, "mate@x", Role.Member)?;
+    // An owner of another organisation is nobody in this one.
+    let other = await proven(store, 6, "other@x")?;
+    let y = await found(store, 11, other)?;
+
+    did(Change.Missing, await store.setRole(x, hand, Role.Admin, Some(other)), "another's owner changes nobody")?;
+    did(Change.Missing, await store.setRole(x, other, Role.Admin, Some(a)), "who is not a member gets no role")?;
+    did(Change.Forbidden, await store.setRole(x, mate, Role.Member, Some(hand)), "a member changes nobody")?;
+    did(Change.Forbidden, await store.setRole(x, hand, Role.Admin, Some(hand)), "a member does not raise themself")?;
+    did(Change.Forbidden, await store.setRole(x, boss, Role.Owner, Some(boss)), "an admin does not raise themself")?;
+    did(Change.Forbidden, await store.setRole(x, hand, Role.Admin, Some(boss)), "an admin makes no admin")?;
+    did(Change.Forbidden, await store.setRole(x, peer, Role.Member, Some(boss)), "an admin does not lower another")?;
+    did(Change.Forbidden, await store.setRole(x, a, Role.Member, Some(boss)), "an admin does not lower an owner")?;
+    await holds(store, x, hand, Role.Member, "a refused change changes nothing")?;
+    await holds(store, x, peer, Role.Admin, "a refused change changes nothing")?;
+    await holds(store, x, a, Role.Owner, "a refused change changes nothing")?;
+    did(Change.Done, await store.setRole(x, hand, Role.Admin, Some(a)), "an owner makes an admin")?;
+    await holds(store, x, hand, Role.Admin, "the role is kept")?;
+    await holds(store, x, mate, Role.Member, "another's role stays")?;
+
+    did(Change.LastOwner, await store.setRole(x, a, Role.Admin, Some(a)), "the last owner stays one")?;
+    did(Change.LastOwner, await store.setRole(x, a, Role.Admin, null), "also for the application")?;
+    did(Change.Done, await store.setRole(x, a, Role.Owner, Some(a)), "an owner who stays one is no change")?;
+    did(Change.Done, await store.setRole(x, boss, Role.Owner, Some(a)), "an owner makes an owner")?;
+    Check.isTrue(ok(await store.setDisabled(boss, true))?, "a user is disabled")?;
+    did(Change.LastOwner, await store.setRole(x, a, Role.Admin, Some(a)), "a disabled owner is not enough")?;
+    did(Change.Missing, await store.setRole(x, mate, Role.Admin, Some(boss)), "a disabled owner changes nobody")?;
+    Check.isTrue(ok(await store.setDisabled(boss, false))?, "a user is enabled")?;
+    await holds(store, x, boss, Role.Owner, "being disabled ends no membership")?;
+    did(Change.Done, await store.setRole(x, a, Role.Member, Some(a)), "one of two owners steps down")?;
+    await holds(store, x, a, Role.Member, "the role is kept")?;
+
+    // The list, by pages, and each user's own.
+    let first = ok(await store.membersOf(x, null, 3))?;
+    Check.equalU64(3, first.length as u64)?;
+    Check.isTrue(first[0].user == a && first[1].user == boss && first[2].user == peer, "members are in order")?;
+    Check.isTrue(first[1].role == Role.Owner && first[1].joinedAt == 1100, "with their roles and times")?;
+    let rest = ok(await store.membersOf(x, Some(peer), 3))?;
+    Check.equalU64(2, rest.length as u64)?;
+    Check.isTrue(rest[0].user == hand && rest[1].user == mate, "the next page goes on after the last")?;
+    Check.equalU64(0, ok(await store.membersOf(x, Some(mate), 3))?.length as u64)?;
+    did(Change.Done, await store.invite(offer(y, 1, "a@x", Role.Admin, null)?), "an invitation is kept")?;
+    let also = ok(await store.acceptInvitation(digest(1), a, 1200))?;
+    Check.isTrue(also == Accepted.Done(y), "a user joins a second organisation")?;
+    let both = ok(await store.organizationsOf(a))?;
+    Check.equalU64(2, both.length as u64)?;
+    Check.isTrue(both[0].organization == x && both[0].role == Role.Member, "the first membership")?;
+    return Check.isTrue(both[1].organization == y && both[1].role == Role.Admin, "the second, with its own role");
+}
+
+async fn leaving(store: borrow dyn AuthStore) -> Result<void, TestFailure> {
+    let a = await proven(store, 1, "a@x")?;
+    let x = await found(store, 10, a)?;
+    let boss = await join(store, x, 2, "boss@x", Role.Admin)?;
+    let peer = await join(store, x, 3, "peer@x", Role.Admin)?;
+    let hand = await join(store, x, 4, "hand@x", Role.Member)?;
+    let mate = await join(store, x, 5, "mate@x", Role.Member)?;
+    let other = await proven(store, 6, "other@x")?;
+    let y = await found(store, 11, other)?;
+
+    did(Change.Missing, await store.removeMember(x, hand, Some(other)), "another's owner removes nobody")?;
+    did(Change.Missing, await store.removeMember(x, other, Some(a)), "who is not a member is not removed")?;
+    did(Change.Forbidden, await store.removeMember(x, mate, Some(hand)), "a member removes nobody")?;
+    did(Change.Forbidden, await store.removeMember(x, peer, Some(boss)), "an admin does not remove another")?;
+    did(Change.Forbidden, await store.removeMember(x, a, Some(boss)), "an admin does not remove an owner")?;
+    did(Change.LastOwner, await store.removeMember(x, a, Some(a)), "the last owner does not leave")?;
+    did(Change.LastOwner, await store.deleteUser(a), "the last owner's account stays")?;
+    Check.isTrue(ok(await store.userById(a))?.isSome(), "a refused deletion deletes nothing")?;
+    await holds(store, x, a, Role.Owner, "a refused removal removes nobody")?;
+
+    // An invitation to their own address would let a removed member back in.
+    did(Change.Done, await store.invite(offer(x, 1, "hand@x", Role.Member, Some(a))?), "an invitation is kept")?;
+    did(Change.Done, await store.invite(offer(y, 2, "hand@x", Role.Member, null)?), "an invitation is kept")?;
+    did(Change.Done, await store.removeMember(x, hand, Some(boss)), "an admin removes a member")?;
+    Check.isFalse(await belongs(store, x, hand)?, "the removed member is gone")?;
+    Check.isFalse(await offered(store, 1, 1000)?, "an invitation does not let them back in")?;
+    Check.isTrue(await offered(store, 2, 1000)?, "another organisation's invitation stays")?;
+    did(Change.Done, await store.removeMember(x, mate, Some(mate)), "a member leaves")?;
+    Check.isFalse(await belongs(store, x, mate)?, "who left is gone")?;
+    did(Change.Missing, await store.removeMember(x, mate, Some(mate)), "a member leaves once")?;
+
+    // What a member sent goes with their right to send it.
+    did(Change.Done, await store.invite(offer(x, 3, "c@x", Role.Member, Some(boss))?), "an admin invites")?;
+    did(Change.Done, await store.invite(offer(x, 4, "d@x", Role.Member, Some(peer))?), "an admin invites")?;
+    did(Change.Done, await store.removeMember(x, boss, Some(a)), "an owner removes an admin")?;
+    Check.isFalse(await offered(store, 3, 1000)?, "a removed member's invitations end")?;
+    Check.isTrue(await offered(store, 4, 1000)?, "another's stay")?;
+    did(Change.Done, await store.setRole(x, peer, Role.Member, Some(a)), "an admin is lowered")?;
+    Check.isFalse(await offered(store, 4, 1000)?, "so end those who may no longer invite sent")?;
+    did(Change.Done, await store.setRole(x, peer, Role.Owner, Some(a)), "a member is raised")?;
+    did(Change.Done, await store.invite(offer(x, 5, "e@x", Role.Admin, Some(peer))?), "an owner invites an admin")?;
+    did(Change.Done, await store.invite(offer(x, 6, "f@x", Role.Member, Some(peer))?), "an owner invites")?;
+    did(Change.Done, await store.setRole(x, peer, Role.Admin, Some(a)), "an owner is lowered")?;
+    Check.isFalse(await offered(store, 5, 1000)?, "an admin's invitation of an admin ends")?;
+    Check.isTrue(await offered(store, 6, 1000)?, "and what an admin may send stays")?;
+    Check.isTrue(ok(await store.setDisabled(peer, true))?, "a user is disabled")?;
+    Check.isFalse(await offered(store, 6, 1000)?, "a disabled user's invitations end")?;
+    Check.isTrue(ok(await store.setDisabled(peer, false))?, "a user is enabled")?;
+
+    did(Change.Done, await store.setRole(x, peer, Role.Owner, Some(a)), "a second owner")?;
+    did(Change.Done, await store.invite(offer(x, 7, "g@x", Role.Member, Some(a))?), "an owner invites")?;
+    did(Change.Done, await store.deleteUser(a), "one of two owners is deleted")?;
+    Check.isFalse(await belongs(store, x, a)?, "their membership ends")?;
+    Check.isFalse(await offered(store, 7, 1000)?, "their invitations end")?;
+    return await holds(store, x, peer, Role.Owner, "the other owner stays");
+}
+
+async fn invitations(store: borrow dyn AuthStore) -> Result<void, TestFailure> {
+    let a = await proven(store, 1, "a@x")?;
+    let x = await found(store, 10, a)?;
+    let y = await found(store, 11, a)?;
+    let boss = await join(store, x, 2, "boss@x", Role.Admin)?;
+    let hand = await join(store, x, 3, "hand@x", Role.Member)?;
+    let other = await proven(store, 4, "other@x")?;
+
+    did(
+        Change.Missing,
+        await store.invite(offer(Id.fromU64(99), 1, "c@x", Role.Member, null)?),
+        "none is there to invite to",
+    )?;
+    did(Change.Missing, await store.invite(offer(x, 1, "c@x", Role.Member, Some(other))?), "others invite nobody")?;
+    did(Change.Forbidden, await store.invite(offer(x, 1, "c@x", Role.Member, Some(hand))?), "a member invites nobody")?;
+    did(
+        Change.Forbidden,
+        await store.invite(offer(x, 1, "c@x", Role.Admin, Some(boss))?),
+        "an admin invites no admin",
+    )?;
+    did(Change.Forbidden, await store.invite(offer(x, 1, "c@x", Role.Owner, Some(boss))?), "nor an owner")?;
+    Check.isFalse(await offered(store, 1, 1000)?, "a refused invitation is not there")?;
+
+    did(Change.Done, await store.invite(offer(x, 1, "c@x", Role.Member, Some(boss))?), "an admin invites")?;
+    let kept = ok(await store.invitation(digest(1), 4999))? ?? { return Check.fail("the invitation is there"); };
+    Check.isTrue(kept.token == digest(1), "token is kept")?;
+    Check.isTrue(kept.organization == x, "organization is kept")?;
+    Check.equalText("c@x", kept.email.view())?;
+    Check.isTrue(kept.role == Role.Member, "role is kept")?;
+    Check.isTrue(kept.invitedBy == Some(boss), "invitedBy is kept")?;
+    Check.equalI64(5000, kept.expiresAt)?;
+    Check.isFalse(await offered(store, 1, 5000)?, "an invitation is over at expiresAt")?;
+
+    did(Change.Done, await store.invite(offer(y, 2, "c@x", Role.Member, null)?), "another organisation invites")?;
+    did(Change.Done, await store.invite(offer(x, 3, "c@x", Role.Owner, Some(a))?), "a second invitation is kept")?;
+    Check.isFalse(await offered(store, 1, 1000)?, "it replaces the first")?;
+    Check.isTrue(await offered(store, 2, 1000)?, "another organisation's stays")?;
+    did(Change.Done, await store.invite(offer(x, 4, "b@x", Role.Member, Some(boss))?), "an admin invites")?;
+    let listed = ok(await store.invitationsOf(x, 4999))?;
+    Check.equalU64(2, listed.length as u64)?;
+    Check.equalText("b@x", listed[0].email.view())?;
+    Check.equalText("c@x", listed[1].email.view())?;
+    Check.equalU64(0, ok(await store.invitationsOf(x, 5000))?.length as u64)?;
+
+    did(Change.Missing, await store.withdrawInvitation(x, "z@x", Some(a)), "none is there to withdraw")?;
+    did(Change.Missing, await store.withdrawInvitation(x, "b@x", Some(other)), "others withdraw nothing")?;
+    did(Change.Forbidden, await store.withdrawInvitation(x, "b@x", Some(hand)), "a member withdraws nothing")?;
+    did(Change.Forbidden, await store.withdrawInvitation(x, "c@x", Some(boss)), "an admin withdraws no owner's")?;
+    Check.isTrue(await offered(store, 3, 1000)?, "it is still there")?;
+    did(Change.Done, await store.withdrawInvitation(x, "c@x", Some(a)), "an owner withdraws it")?;
+    Check.isFalse(await offered(store, 3, 1000)?, "it is over")?;
+    Check.isTrue(await offered(store, 2, 1000)?, "another organisation's stays")?;
+    let before = ok(await store.purge(4999))?;
+    Check.equalU64(0, before)?;
+    return Check.equalU64(2, ok(await store.purge(5000))?);
+}
+
+async fn acceptedInvitations(store: borrow dyn AuthStore) -> Result<void, TestFailure> {
+    let a = await proven(store, 1, "a@x")?;
+    let x = await found(store, 10, a)?;
+    let b = await proven(store, 2, "b@x")?;
+    let c = await proven(store, 3, "c@x")?;
+    did(Change.Done, await store.invite(offer(x, 1, "b@x", Role.Admin, Some(a))?), "an owner invites")?;
+    let late = ok(await store.acceptInvitation(digest(1), b, 5000))?;
+    Check.isTrue(late == Accepted.BadToken, "an invitation that is over is refused")?;
+    let unknown = ok(await store.acceptInvitation(digest(9), b, 1000))?;
+    Check.isTrue(unknown == Accepted.BadToken, "an unknown invitation is refused")?;
+    let wrong = ok(await store.acceptInvitation(digest(1), c, 1000))?;
+    Check.isTrue(wrong == Accepted.WrongUser, "an invitation is for the address it names")?;
+    let nobody = ok(await store.acceptInvitation(digest(1), Id.fromU64(99), 1000))?;
+    Check.isTrue(nobody == Accepted.WrongUser, "nobody accepts nothing")?;
+    Check.isFalse(await belongs(store, x, c)?, "who was refused is no member")?;
+    let done = ok(await store.acceptInvitation(digest(1), b, 1500))?;
+    Check.isTrue(done == Accepted.Done(x), "the invitation is accepted")?;
+    let joined = ok(await store.member(x, b))? ?? { return Check.fail("the user is a member"); };
+    Check.isTrue(
+        joined == Member { organization: x, user: b, role: Role.Admin, joinedAt: 1500 },
+        "with the role that was offered",
+    )?;
+    let again = ok(await store.acceptInvitation(digest(1), b, 1500))?;
+    Check.isTrue(again == Accepted.BadToken, "an invitation is good once")?;
+
+    // An address that is not verified: the invitation is good, and proves nothing about it.
+    let d = await add(store, 4, "d@x")?;
+    did(Change.Done, await store.invite(offer(x, 2, "d@x", Role.Member, Some(a))?), "an owner invites")?;
+    let early = ok(await store.acceptInvitation(digest(2), d, 1000))?;
+    Check.isTrue(early == Accepted.WrongUser, "an address must be verified first")?;
+    Check.isTrue((await user(store, d)?).emailVerifiedAt.isNull(), "an invitation verifies nothing")?;
+    Check.isTrue(await give(store, d, 3, Purpose.VerifyEmail, "d@x")?, "a token is kept")?;
+    let verified = ok(await store.verifyEmail(digest(3), 1000))?;
+    Check.isTrue(verified == Verified.Done(d), "the address is verified")?;
+    let now = ok(await store.acceptInvitation(digest(2), d, 1000))?;
+    Check.isTrue(now == Accepted.Done(x), "then the invitation is accepted")?;
+
+    // An invitation does not change the role of somebody who is a member.
+    did(Change.Done, await store.invite(offer(x, 4, "d@x", Role.Owner, Some(a))?), "an owner invites")?;
+    let already = ok(await store.acceptInvitation(digest(4), d, 1000))?;
+    Check.isTrue(already == Accepted.AlreadyMember(x), "a member is one already")?;
+    await holds(store, x, d, Role.Member, "a member keeps their role")?;
+    Check.isFalse(await offered(store, 4, 1000)?, "the invitation is used up")?;
+
+    did(Change.Done, await store.invite(offer(x, 5, "c@x", Role.Member, Some(a))?), "an owner invites")?;
+    Check.isTrue(ok(await store.setDisabled(c, true))?, "a user is disabled")?;
+    let off = ok(await store.acceptInvitation(digest(5), c, 1000))?;
+    return Check.isTrue(off == Accepted.WrongUser, "a disabled user joins nothing");
+}
+
+async fn organizationEvents(store: borrow dyn AuthStore) -> Result<void, TestFailure> {
+    let a = await proven(store, 1, "a@x")?;
+    let x = await found(store, 10, a)?;
+    let b = Id.fromU64(2);
+    ok(await store.record(happened(5, EventKind.LoggedIn, Some(a), "")?))?;
+    var removed = happened(6, EventKind.MemberRemoved, Some(b), "192.0.2.1")?;
+    removed.by = Some(a);
+    removed.organization = Some(x);
+    ok(await store.record(removed))?;
+    var elsewhere = happened(7, EventKind.MemberJoined, Some(b), "")?;
+    elsewhere.organization = Some(Id.fromU64(11));
+    ok(await store.record(elsewhere))?;
+    var deleted = happened(8, EventKind.OrganizationDeleted, Some(a), "")?;
+    deleted.organization = Some(x);
+    did(Change.Done, await store.deleteOrganization(x, Some(a)), "the organisation is deleted")?;
+    ok(await store.record(deleted))?;
+    let all = ok(await store.eventsOfOrganization(x, 100))?;
+    Check.equalU64(2, all.length as u64)?;
+    Check.isTrue(all[0].kind == EventKind.OrganizationDeleted, "the last recorded comes first")?;
+    Check.isTrue(all[1].user == Some(b), "whom it was about is kept")?;
+    Check.isTrue(all[1].by == Some(a), "who did it is kept")?;
+    Check.isTrue(all[1].organization == Some(x), "where is kept")?;
+    return Check.equalU64(1, ok(await store.eventsOfOrganization(x, 1))?.length as u64);
+}
+
+/// How two owners try to go.
+enum Exit {
+    Leave,
+    StepDown,
+    Delete,
+}
+
+/// The two owners of `org` go at the same moment; how many do.
+async fn exits(
+    store: borrow Box<dyn AuthStore + Send + Share>,
+    org: Id,
+    owners: [Id; 2],
+    how: Exit,
+) -> Result<u64, TestFailure> {
+    let gone = AtomicU64.create(0);
+    let count = borrow gone;
+    await Async.scope(TestFailure.create("out of memory"), (s) => {
+        for (n in 0..2usize) {
+            s.spawnSend(async move () => {
+                let who = owners[n];
+                let done = ok(match (how) {
+                    Exit.Leave => await store.removeMember(org, who, Some(who)),
+                    Exit.StepDown => await store.setRole(org, who, Role.Member, Some(who)),
+                    Exit.Delete => await store.deleteUser(who),
+                })?;
+                if (done == Change.Done) {
+                    let _ = count.fetchAdd(1);
+                } else {
+                    Check.isTrue(done == Change.LastOwner, "who does not go is the last owner")?;
+                }
+                return Ok();
+            });
+        }
+    })?;
+    return Ok(gone.load());
+}
+
+async fn organizationRaces(store: borrow Box<dyn AuthStore + Send + Share>) -> Result<void, TestFailure> {
+    // Each sees the other as the owner who stays: a store that only looks at rows lets both go.
+    let a = await proven(store, 1, "a@x")?;
+    let x = await found(store, 10, a)?;
+    let b = await join(store, x, 2, "b@x", Role.Owner)?;
+    Check.equalU64(1, await exits(store, x, [a, b], Exit.Leave)?)?;
+    let c = await proven(store, 3, "c@x")?;
+    let y = await found(store, 11, c)?;
+    let d = await join(store, y, 4, "d@x", Role.Owner)?;
+    Check.equalU64(1, await exits(store, y, [c, d], Exit.StepDown)?)?;
+    let e = await proven(store, 5, "e@x")?;
+    let z = await found(store, 12, e)?;
+    let f = await join(store, z, 6, "f@x", Role.Owner)?;
+    Check.equalU64(1, await exits(store, z, [e, f], Exit.Delete)?)?;
+
+    // One invitation, eight times at once.
+    let g = await proven(store, 7, "g@x")?;
+    did(Change.Done, await store.invite(offer(z, 1, "g@x", Role.Member, null)?), "an invitation is kept")?;
+    let won = AtomicU64.create(0);
+    let count = borrow won;
+    await Async.scope(TestFailure.create("out of memory"), (s) => {
+        for (n in 0..8u8) {
+            s.spawnSend(async move () => {
+                if (ok(await store.acceptInvitation(digest(1), g, 1000))? == Accepted.Done(z)) {
+                    let _ = count.fetchAdd(1);
+                }
+                return Ok();
+            });
+        }
+    })?;
+    Check.equalU64(1, won.load())?;
+    return Check.equalU64(1, ok(await store.organizationsOf(g))?.length as u64);
+}
