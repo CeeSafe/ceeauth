@@ -1,0 +1,210 @@
+// Accounts with a page for every flow, on httpserver, in an SQLite file.
+//
+//   ceesafec build && out/example accounts.db        then open http://localhost:8080
+//   out/example accounts.db https://app.example.org  behind a proxy of this machine that serves that origin
+//
+// It sends no mail: it writes each one on the terminal, link and all. That is for trying it out. A link logs its holder
+// in, so a real `Mailer` hands it to a mail server and writes it nowhere else.
+import web_core;
+import web_transport;
+import web_http;
+import httpserver;
+import ceeauth;
+import ceeauth_http;
+import ceeauth_password;
+import ceeauth_sqlite;
+
+const LOCAL: StringView = "http://localhost:8080";
+const PORT: u16 = 8080;
+
+/// How long the audit log keeps an event, which has a network address in it: 90 days.
+const EVENTS_MS: i64 = 7776000000;
+
+struct Shown {
+    origin: String;
+}
+
+impl Mailer for Shown {
+    async fn send(borrow this, mail: Mail) {
+        let path = match (mail.kind) {
+            MailKind.ChoosePassword => "/choose-password",
+            MailKind.ResetPassword => "/choose-password",
+            MailKind.VerifyEmail => "/confirm-email",
+            _ => "/",
+        };
+        let what = match (mail.kind) {
+            MailKind.ChoosePassword => "Choose a password for your new account:",
+            MailKind.AccountExists => "Somebody signed up with your address. You have an account:",
+            MailKind.ResetPassword => "Choose a new password:",
+            MailKind.VerifyEmail => "Confirm that this is your address:",
+            MailKind.PasswordChanged => "Your password was changed. If it was not you, reset it:",
+            MailKind.EmailChanged => "Your account has another address now. If it was not you, write to us:",
+        };
+        let token = match (borrow mail.token) {
+            Some(t) => t.view(),
+            null => "",
+        };
+        let to = mail.to.view();
+        if (AuthSite.link(this.origin.view(), path, token) is Ok(link)) {
+            if (String.format($"\nMail to {to}\n  {what}\n  {link}") is Ok(text)) {
+                let _ = await AsyncConsole.writeLine(text.view());
+            }
+        }
+    }
+}
+
+struct St {}
+
+/// Answers with a file that is in the program.
+enum Fixed {
+    Page,
+    Script,
+    Style,
+}
+
+impl Handler<St> for Fixed {
+    async fn handle(
+        borrow this,
+        ctx: borrow mut Context<St>,
+        request: borrow Request,
+        exchange: borrow mut Exchange,
+    ) -> Result<void, HandlerError> => match (this) {
+        Fixed.Page => await Reply.bytes(exchange, Status.ok(), "text/html; charset=utf-8", PAGE.bytes()),
+        Fixed.Script => await Reply.bytes(exchange, Status.ok(), "text/javascript; charset=utf-8", SCRIPT.bytes()),
+        Fixed.Style => await Reply.bytes(exchange, Status.ok(), "text/css; charset=utf-8", STYLE.bytes()),
+    };
+}
+
+/// Something of the application's own that only a user may see. The middleware has let nobody else come here.
+struct Secret {}
+
+impl Handler<St> for Secret {
+    async fn handle(
+        borrow this,
+        ctx: borrow mut Context<St>,
+        request: borrow Request,
+        exchange: borrow mut Exchange,
+    ) -> Result<void, HandlerError> {
+        let who = SignedIn.of(ctx) ?? { return Err(HandlerError.Internal); };
+        let id = who.user.text().mapErr((e) => HandlerError.Internal)?;
+        return await Reply.text(exchange, Status.ok(), id.view());
+    }
+}
+
+/// Removes what is over, once an hour.
+struct Sweep {
+    site: Arc<AuthSite>;
+}
+
+impl Job for Sweep {
+    async fn run(borrow this, at: i64) -> Result<void, JobError> {
+        let now = Clock.unixMillis();
+        let store = this.site.get().auth().store();
+        let _ = (await store.purge(now)).mapErr((e) => JobError.Failed)?;
+        let _ = (await store.purgeEvents(now - EVENTS_MS)).mapErr((e) => JobError.Failed)?;
+        return Ok();
+    }
+}
+
+fn die(m: StringView) -> never {
+    Console.writeErrorLine(m);
+    Process.exit(1);
+}
+
+async fn opened(path: StringView) -> Result<SqliteStore, OpenError> {
+    // A program with several processes does this once, before it starts them.
+    await SqliteStore.migrate(path)?;
+    return await SqliteStore.open(path, 4);
+}
+
+fn site(path: StringView, origin: StringView) -> Arc<AuthSite> {
+    let accounts = match (Async.run(opened(path))) {
+        Ok(s) => s,
+        Err(OpenError.NewSchema(_)) => { die("example: the file is of a newer version"); },
+        Err(OpenError.Failed(why)) => { die(why.view()); },
+        Err(_) => { die("example: the file does not open"); },
+    };
+    let store: Box<dyn AuthStore + Send + Share> = Box.create(accounts)!;
+    let passwords: Box<dyn PasswordHasher + Send + Share> = Box.create(Argon2Passwords.defaults()!)!;
+    let mailer: Box<dyn Mailer + Send + Share> = Box.create(Shown { origin: String.from(origin)! })!;
+    let auth = Auth.create(store, passwords, mailer, AuthSettings.defaults())!;
+    let made = match (AuthSite.create(auth, origin)) {
+        Ok(s) => s,
+        Err(SiteError.NotSecure) => { die("example: a site that is not on this machine has to be https"); },
+        Err(_) => { die("example: that is no origin; https://app.example.org is one"); },
+    };
+    return Arc<AuthSite>.create(if (origin == LOCAL) made else made.behindProxy())!;
+}
+
+fn boxed<H: Handler<St> + Send + Share>(handler: H) -> Result<Box<dyn Handler<St> + Send + Share>, RouteError> {
+    let b: Box<dyn Handler<St> + Send + Share> = Box.create(handler).mapErr((e) => RouteError.OutOfMemory)?;
+    return Ok(b);
+}
+
+fn application(site: borrow Arc<AuthSite>) -> Result<App<St>, RouteError> {
+    var app = App<St>.create(St {}, Limits.defaults())?;
+    // A script from elsewhere could do with a user's session whatever the user can.
+    var headers = SecurityHeaders.defaults().mapErr((e) => RouteError.OutOfMemory)?;
+    headers.set(
+        "content-security-policy",
+        "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'",
+    ).mapErr((e) => RouteError.OutOfMemory)?;
+    let fixed: Box<dyn Middleware<St> + Send + Share> = Box.create(headers).mapErr((e) => RouteError.OutOfMemory)?;
+    app.use(fixed)?;
+
+    // Every page is the same file, whose script shows the part that the path names.
+    for (path in ["/", "/sign-up", "/log-in", "/forgot", "/choose-password", "/confirm-email", "/account"]) {
+        app.get(path, boxed(Fixed.Page)?)?;
+    }
+    app.get("/app.js", boxed(Fixed.Script)?)?;
+    app.get("/app.css", boxed(Fixed.Style)?)?;
+
+    AuthRoutes.mount<St>(mut app, "/auth", site.clone())?;
+
+    let users = app.group("/api")?;
+    let login: Box<dyn Middleware<St> + Send + Share> =
+        Box.create(RequireLogin.create(site.clone())).mapErr((e) => RouteError.OutOfMemory)?;
+    app.useIn(users, login)?;
+    app.routeIn(users, Method.Get, "/secret", boxed(Secret {})?)?;
+
+    app.timeout(15000); // a hash may have to wait for its turn
+    return Ok(app);
+}
+
+async fn serve(app: App<St>, site: Arc<AuthSite>, listener: borrow Listener) -> Result<ServerReport, NetError> {
+    let drain = Drain.create()?;
+    var jobs = Scheduler.create(Zone.Utc);
+    let sweep: Box<dyn Job + Send + Share> = Box.create(Sweep { site: site }).mapErr((e) => NetError.OutOfMemory)?;
+    let _ = jobs.every(3600, sweep).mapErr((e) => NetError.OutOfMemory)?;
+    let acceptor: Box<dyn Acceptor + Send + Share> =
+        Box.create(PlainAcceptor {}).mapErr((e) => NetError.OutOfMemory)?;
+    let running = borrow mut jobs;
+    let draining = borrow drain;
+    let limits = ConnectionLimits.defaults();
+    let first = await Async.race(
+        async move () => await app.run(listener, acceptor, limits, draining),
+        async move () => await running.run<ServerReport>(draining),
+    )?;
+    return Ok(first.value);
+}
+
+fn main() {
+    let path = Process.argument(1) ?? { die("usage: example <file for the accounts> [origin]"); };
+    let origin = Process.argument(2) ?? LOCAL;
+    let accounts = site(path, origin);
+    let app = match (application(borrow accounts)) {
+        Ok(a) => a,
+        Err(_) => { die("example: could not build the routes"); },
+    };
+    let options = ListenOptions { backlog: 0, reuseAddress: true, reusePort: false, v6Only: false };
+    let listener = match (Listener.bindWith(SocketAddresses.v4Loopback(PORT), options)) {
+        Ok(l) => l,
+        Err(e) => { die(NetErrors.describe(e)); },
+    };
+    Console.writeLine($"example: open {origin}");
+    Console.flush();
+    match (Async.run(serve(app, accounts, listener))) {
+        Ok(_) => {}
+        Err(e) => { die(NetErrors.describe(e)); }
+    }
+}

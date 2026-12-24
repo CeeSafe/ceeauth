@@ -27,3 +27,29 @@ fn whatIsNoAddressIsRefused() -> Result<void, TestFailure> {
     }
     return isNone("01234567890123456789012345678901234567890123456789012345678901234@x");
 }
+
+@test
+fn anIdHasOneSpelling() -> Result<void, TestFailure> {
+    var bytes = [0u8; 16];
+    for (i in 0..16usize) {
+        bytes[i] = truncate<u8>(i * 17);
+    }
+    let id = Id { bytes: bytes };
+    let text = id.text().mapErr((e) => TestFailure.create("out of memory"))?;
+    Check.equalText("00112233445566778899aabbccddeeff", text.view())?;
+    Check.isTrue(Id.parse(text.view()) == Some(id), "an id is read back")?;
+    let others = [
+        "",
+        "00112233445566778899AABBCCDDEEFF",
+        "00112233445566778899aabbccddeef",
+        "00112233445566778899aabbccddeeff0",
+        "0011223344556677 899aabbccddeeff",
+        "00112233445566778899aabbccddeefg",
+        "00112233445566778899aabbccddee:/",
+        "00112233445566778899aabbccddee`@",
+    ];
+    for (t in others) {
+        Check.isTrue(Id.parse(t).isNull(), t)?;
+    }
+    return Ok();
+}

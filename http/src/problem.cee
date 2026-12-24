@@ -1,0 +1,59 @@
+// Answers that say what went wrong.
+import web_http;
+import json;
+import ceeauth;
+
+/// Answers `status` with a problem (RFC 9457) whose `code` a program can compare; `detail` is for whoever reads the log
+/// of a program that is being written, and not for users.
+async fn refuse(
+    exchange: borrow mut Exchange,
+    status: u16,
+    code: StringView,
+    detail: StringView,
+) -> Result<void, HandlerError> {
+    let answer = StatusCode.of(status) ?? { return Err(HandlerError.Internal); };
+    var w = JsonWriter.compact();
+    problem(mut w, answer, code, detail).mapErr(unwritten)?;
+    exchange.header("content-type", "application/problem+json".bytes())?;
+    return await exchange.send(answer, w.written());
+}
+
+fn problem(
+    w: borrow mut JsonWriter,
+    status: StatusCode,
+    code: StringView,
+    detail: StringView,
+) -> Result<void, JsonWriteError> {
+    w.beginObject()?;
+    w.key("type")?;
+    w.string("about:blank")?;
+    w.key("title")?;
+    w.string(status.reason())?;
+    w.key("status")?;
+    w.u64(status.code() as u64)?;
+    w.key("code")?;
+    w.string(code)?;
+    w.key("detail")?;
+    w.string(detail)?;
+    return w.endObject();
+}
+
+fn unwritten(e: JsonWriteError) -> HandlerError => HandlerError.Internal;
+
+fn noMemory(e: AllocError) -> HandlerError => HandlerError.Internal;
+
+/// Answers that the request may be another site's.
+async fn refuseSuspect(exchange: borrow mut Exchange) -> Result<void, HandlerError> =>
+    await refuse(exchange, 403, "cross-site", "the request does not come from a page of this site");
+
+/// Answers that nobody is logged in. The cookie stays, also when it opens nothing: another answer on its way to the same
+/// browser may just have given it a new one.
+async fn refuseStranger(exchange: borrow mut Exchange) -> Result<void, HandlerError> =>
+    await refuse(exchange, 401, "log-in", "log in first");
+
+/// Answers a failure that is not the client's fault.
+async fn refuseFailure(exchange: borrow mut Exchange, e: AuthError) -> Result<void, HandlerError> => match (e) {
+    AuthError.Unavailable => await refuse(exchange, 503, "unavailable", "the accounts cannot be reached"),
+    AuthError.Busy => await refuse(exchange, 503, "busy", "too many passwords are being checked"),
+    _ => await refuse(exchange, 500, "failed", "the server failed"),
+};

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Checks the tests themselves: each mutation below breaks one rule in a copy of the sources, and the tests must fail on
 every one of them. STORE breaks the in-memory store, and the conformance suite must notice; AUTH breaks the login flows,
-and PASSWORD the hasher, and the tests of their packages must.
+PASSWORD the hasher, SQLITE the SQLite store and HTTP the middleware and routes, and the tests of their packages must.
 
 usage: python3 tools/mutate.py [TEXT]     only the mutations whose name contains TEXT
 """
@@ -226,11 +226,165 @@ PHC = [
 ]
 
 # (mutations, the file they change, the package whose tests must notice, further arguments of `ceesafec test`)
+
+# The same rules in the SQLite store.
+SQLITE_ACCOUNTS = [
+    ("sqlite: a taken address fails otherwise", "WHERE id = ?1 OR email = ?2", "WHERE id = ?1 AND ?2 = ?2", 0),
+    ("sqlite: a taken id fails otherwise", "WHERE id = ?1 OR email = ?2", "WHERE ?1 = ?1 AND email = ?2", 0),
+    ("sqlite: any email is a pattern", "FROM ceeauth_users WHERE email = ?1", "FROM ceeauth_users WHERE email LIKE ?1", 0),
+    ("sqlite: setPassword ignores the epoch", "WHERE id = ?1 AND epoch = ?2", "WHERE id = ?1 AND ?2 = ?2", 0),
+    ("sqlite: setPassword leaves the epoch", "password_hash = ?3, epoch = ?4 WHERE", "password_hash = ?3, epoch = ?4 - 1 WHERE", 0),
+    ("sqlite: setPassword keeps no session", "dropSessions(c, user, keep)?;", "dropSessions(c, user, null)?;", 0),
+    ("sqlite: setPassword keeps every session", "let _ = dropSessions(c, user, keep)?;", "", 0),
+    ("sqlite: setPassword leaves reset tokens", "dropToken(c, user, Purpose.ResetPassword)?;", "", 0),
+    ("sqlite: disabling leaves the epoch", "disabled = 1, epoch = epoch + 1", "disabled = 1", 0),
+    ("sqlite: disabling leaves sessions", "let _ = dropSessions(c, user, null)?;", "", 0),
+    ("sqlite: disabling leaves tokens", "dropTokens(c, user)?;", "", 0),
+    ("sqlite: disabling leaves invitations", "dropInvitationsBy(c, user, null, Role.Member)?;", "", 0),
+    ("sqlite: deleting ignores the last owner", "if (m.role == Role.Owner && !ownedWithout", "if (false && !ownedWithout", 0),
+    ("sqlite: deleting leaves sessions", "let _ = dropSessions(c, user, null)?;", "", 1),
+    ("sqlite: deleting leaves tokens", "dropTokens(c, user)?;", "", 1),
+    ("sqlite: deleting leaves invitations", "dropInvitationsBy(c, user, null, Role.Member)?;", "", 1),
+    ("sqlite: a disabled user logs in", "user.disabled || user.epoch != epoch", "user.epoch != epoch", 0),
+    ("sqlite: a login from before a change opens", "user.disabled || user.epoch != epoch", "user.disabled", 0),
+    ("sqlite: a session idles for ever", "WHERE token = ?1 AND ?2 < idle_until AND ?2 < expires_at", "WHERE token = ?1 AND ?2 < expires_at", 0),
+    ("sqlite: a session lives for ever", "WHERE token = ?1 AND ?2 < idle_until AND ?2 < expires_at", "WHERE token = ?1 AND ?2 < idle_until", 0),
+    ("sqlite: the list has dead sessions", "WHERE user_id = ?1 AND ?2 < idle_until AND ?2 < expires_at", "WHERE user_id = ?1 AND ?2 = ?2", 0),
+    ("sqlite: the list is the wrong way round", "ORDER BY seen_at DESC, rowid", "ORDER BY seen_at, rowid", 0),
+    ("sqlite: a disabled user gets a token", "if (user.disabled) {", "if (false) {", 0),
+    ("sqlite: a reset token for an old address", "t.email.view() != user.email.view()", "false", 0),
+    ("sqlite: an old token stays", "dropToken(c, t.user, t.purpose)?;", "", 0),
+    ("sqlite: a token is good for anything", "AND purpose = ?2 AND ?3 < expires_at", "AND ?2 = ?2 AND ?3 < expires_at", 0),
+    ("sqlite: a token is good for ever", "AND purpose = ?2 AND ?3 < expires_at", "AND purpose = ?2 AND ?3 = ?3", 0),
+    ("sqlite: verifying does not use the token", "dropToken(c, user, Purpose.VerifyEmail)?;", "", 0),
+    ("sqlite: verifying takes an address", "if (holder.id != user) {", "if (false) {", 0),
+    ("sqlite: a new address leaves reset tokens", "dropToken(c, user, Purpose.ResetPassword)?;", "", 1),
+    ("sqlite: resetting leaves the epoch", "password_hash = ?2, epoch = epoch + 1,", "password_hash = ?2,", 0),
+    ("sqlite: resetting verifies again", "coalesce(email_verified_at, ?3)", "?3", 0),
+    ("sqlite: resetting leaves sessions", "let _ = dropSessions(c, user, null)?;", "", 2),
+    ("sqlite: resetting does not use the token", "dropToken(c, user, Purpose.ResetPassword)?;", "", 2),
+    ("sqlite: a try is not counted", "DO UPDATE SET until = excluded.until", "DO UPDATE SET until = until", 0),
+    ("sqlite: purge leaves idle sessions", "WHERE idle_until <= ?1 OR expires_at <= ?1", "WHERE expires_at <= ?1", 0),
+    ("sqlite: purge leaves old sessions", "WHERE idle_until <= ?1 OR expires_at <= ?1", "WHERE idle_until <= ?1", 0),
+    ("sqlite: purge takes live tokens", "ceeauth_tokens WHERE expires_at <= ?1", "ceeauth_tokens WHERE ?1 = ?1", 0),
+    ("sqlite: purge takes live invitations", "ceeauth_invitations WHERE expires_at <= ?1", "ceeauth_invitations WHERE ?1 = ?1", 0),
+    ("sqlite: purge takes live throttles", "ceeauth_throttles WHERE until <= ?1", "ceeauth_throttles WHERE ?1 = ?1", 0),
+]
+SQLITE_ORGANIZATIONS = [
+    ("sqlite: a page begins with the last", "AND user_id > ?2 ORDER BY", "AND user_id >= ?2 ORDER BY", 0),
+    ("sqlite: members in no order", "ORDER BY user_id LIMIT ?3", "ORDER BY user_id DESC LIMIT ?3", 0),
+    ("sqlite: a disabled member manages", "if (!enabled(c, who)?) {", "if (false) {", 0),
+    ("sqlite: everyone manages", "if (m.role.manages(role)) Change.Done else Change.Forbidden", "Change.Done", 0),
+    ("sqlite: any member is an owner", "AND m.role = ?3 AND m.user_id <> ?2", "AND ?3 = ?3 AND m.user_id <> ?2", 0),
+    ("sqlite: a disabled owner counts", "AND u.disabled = 0 LIMIT 1", "LIMIT 1", 0),
+    ("sqlite: the one who leaves counts", "AND m.role = ?3 AND m.user_id <> ?2", "AND m.role = ?3 AND ?2 = ?2", 0),
+    ("sqlite: every invitation goes", "if (role.manages(offered)) {", "if (false) {", 0),
+    ("sqlite: invitations go everywhere", "(?3 IS NULL OR organization_id = ?3)", "(?3 IS NULL OR ?3 = ?3)", 0),
+    ("sqlite: a disabled user founds", "|| !enabled(c, owner)?", "", 0),
+    ("sqlite: anyone deletes an organisation", "may(c, id, by, Role.Owner)?", "may(c, id, by, Role.Member)?", 0),
+    ("sqlite: anyone gives any role", "let mayGive = may(c, organization, by, role)?;", "let mayGive = Change.Done;", 0),
+    ("sqlite: anyone takes any role", "let mayTake = may(c, organization, by, m.role)?;", "let mayTake = Change.Done;", 0),
+    ("sqlite: the last owner steps down", "role != Role.Owner && !ownedWithout(c, organization, user)?", "false", 0),
+    ("sqlite: a new role keeps invitations", "dropInvitationsBy(c, user, Some(organization), role)?;", "", 0),
+    ("sqlite: a disabled user leaves", "by == Some(user) && enabled(c, user)?", "by == Some(user)", 0),
+    ("sqlite: nobody leaves", "by == Some(user) && enabled(c, user)?", "false", 0),
+    ("sqlite: the last owner leaves", "if (m.role == Role.Owner && !ownedWithout", "if (false && !ownedWithout", 0),
+    ("sqlite: who leaves keeps invitations", "dropInvitationsBy(c, user, Some(organization), Role.Member)?;", "", 0),
+    ("sqlite: who leaves can come back", "AND email = (SELECT email FROM ceeauth_users WHERE id = ?2)", "AND ?2 IS NULL", 0),
+    ("sqlite: an old invitation is good", "WHERE token = ?1 AND ?2 < expires_at", "WHERE token = ?1 AND ?2 = ?2", 0),
+    ("sqlite: the list has old invitations", "WHERE organization_id = ?1 AND ?2 < expires_at", "WHERE organization_id = ?1 AND ?2 = ?2", 0),
+    ("sqlite: invitations in no order", "ORDER BY email", "ORDER BY email COLLATE NOCASE", 0),
+    ("sqlite: an address not verified joins", "u.disabled || u.emailVerifiedAt.isNull()", "u.disabled", 0),
+    ("sqlite: a disabled user joins", "u.disabled || u.emailVerifiedAt.isNull()", "u.emailVerifiedAt.isNull()", 0),
+    ("sqlite: anyone uses an invitation", " || u.email.view() != i.email.view()", "", 0),
+    ("sqlite: an invitation is used twice", "dropInvitation(c, i.organization, i.email.view())?;", "", 1),
+]
+SQLITE_STORE = [
+    ("sqlite: plain BEGIN", '"BEGIN IMMEDIATE"', '"BEGIN"', 0),
+    ("sqlite: a failure is committed", "if (result.isOk()) {", "if (true) {", 0),
+    ("sqlite: foreign keys are off", "; PRAGMA foreign_keys = ON", "", 0),
+    ("sqlite: a missing file is made", "if (File.kind(name.view()) is Ok(null)) {", "if (false) {", 0),
+    ("sqlite: open takes any tables", "known(mut c)?;", "", 0),
+    ("sqlite: upgrade replaces any hash", "WHERE id = ?1 AND password_hash = ?2", "WHERE id = ?1 AND ?2 = ?2", 0),
+    ("sqlite: touch takes seenAt back", "seen_at = max(seen_at, ?2)", "seen_at = ?2", 0),
+    ("sqlite: touch takes idleUntil back", "idle_until = max(idle_until, ?3)", "idle_until = ?3", 0),
+    ("sqlite: touch wakes a dead session", "WHERE token = ?1 AND ?2 < idle_until AND ?2 < expires_at", "WHERE token = ?1", 0),
+    ("sqlite: renewing leaves authenticatedAt", "SET token = ?2, authenticated_at = ?3 WHERE", "SET token = ?2 WHERE", 0),
+    ("sqlite: renewing wakes a dead session", "WHERE token = ?1 AND ?3 < idle_until AND ?3 < expires_at", "WHERE token = ?1", 0),
+    ("sqlite: anyone ends a session", "WHERE id = ?1 AND user_id = ?2", "WHERE id = ?1 AND ?2 = ?2", 0),
+    ("sqlite: events in the wrong order", "WHERE user_id = ?1 ORDER BY id DESC", "WHERE user_id = ?1 ORDER BY id", 0),
+    ("sqlite: purgeEvents takes one too many", "WHERE at < ?1", "WHERE at <= ?1", 0),
+]
+SQLITE_SCHEMA = [
+    ("sqlite: a migration without a transaction", 'c.executeScript("BEGIN IMMEDIATE").mapErr(unopened)?;', "", 0),
+    ("sqlite: newer tables are migrated", "if (from > ours) {", "if (false) {", 0),
+    ("sqlite: newer tables are opened", "return if (version > ours) Err(OpenError.NewSchema(version)) else Ok();", "return Ok();", 0),
+    ("sqlite: older tables are opened", "if (version < ours) {", "if (false) {", 0),
+]
+
+# The middleware and the routes.
+HTTP_SITE = [
+    ("http: any http origin is good", "if (!secure && !isLocal(place)) {", "if (false) {", 0),
+    ("http: localhost.example.org is local", "(place.startsWith(host) && place.byteAt(host.length) == 58)", "place.startsWith(host)", 0),
+    ("http: the usual port in an origin", " || text == usual) {", ") {", 0),
+    ("http: a client behind a proxy is the proxy", "if (this.proxied) ClientAddress.behindProxy(peer, request) else peer", "peer", 0),
+    ("http: any client says who it is", "if (this.proxied) ClientAddress.behindProxy(peer, request) else peer", "ClientAddress.behindProxy(peer, request)", 0),
+    ("http: the cookie without __Host-", '"__Host-session"', '"session"', 0),
+    ("http: the cookie without Secure", "cookie = cookie.withSecure();", "", 0),
+    ("http: the cookie ends with the browser", ".withMaxAge(seconds)", "", 0),
+    ("http: a WebSocket from anywhere", 'if (reads && !fields.hasToken(HeaderName.Upgrade, "websocket")) {', "if (reads) {", 0),
+    ("http: writes from anywhere", 'if (reads && !fields.hasToken(HeaderName.Upgrade, "websocket")) {', "if (true) {", 0),
+    ("http: a sibling subdomain passes", 'return site != "same-origin".bytes() && site != "none".bytes();', 'return site == "cross-site".bytes();', 0),
+    ("http: a user's own request is refused", ' && site != "none".bytes()', "", 0),
+    ("http: any origin passes", "return origin != this.origin.view().bytes();", "return false;", 0),
+    ("http: an origin that begins alike passes", "return origin != this.origin.view().bytes();", "return !origin.startsWith(this.origin.view().bytes());", 0),
+    ("http: neither field and a cookie", "return Cookies.get(request, this.cookieName()).isSome();", "return false;", 0),
+    ("http: neither field and no cookie", "return Cookies.get(request, this.cookieName()).isSome();", "return true;", 0),
+    ("http: IPv4 clients in IPv6 are one", "if (isMapped(b[..])) {", "if (false) {", 0),
+    ("http: an IPv6 client has many addresses", "for (i in 0..4usize) {", "for (i in 0..8usize) {", 0),
+]
+HTTP_GUARD = [
+    ("http: middleware lets caches keep", 'exchange.header("cache-control", "no-store".bytes())?;', "", 0),
+    ("http: middleware does not look where from", "if (site.suspect(request)) {", "if (false) {", 0),
+    ("http: a store that fails is nobody", "await refuseFailure(exchange, e)?;\n            return Ok(Entry.Answered);", "return Ok(Entry.Nobody);", 0),
+    ("http: every login is recent", "if (!who.recent) {", "if (false) {", 0),
+    ("http: any role will do", "if (rank(m.role) < rank(this.least)) {", "if (false) {", 0),
+    ("http: a role has to be the one", "if (rank(m.role) < rank(this.least)) {", "if (m.role != this.least) {", 0),
+    ("http: strangers are told of an organisation", 'Ok(null) => { await refuse(exchange, 404, "not-found", "there is no such organisation")?; }', 'Ok(null) => { await refuse(exchange, 403, "role-too-low", "")?; }', 0),
+    ("http: owners are admins", "3 => Role.Owner,", "3 => Role.Admin,", 0),
+]
+HTTP_ROUTES = [
+    ("http: routes let caches keep", 'exchange.header("cache-control", "no-store".bytes())?;', "", 0),
+    ("http: routes do not look where from", "if (site.suspect(request)) {", "if (false) {", 0),
+    ("http: a form is taken for JSON", "if (!isJson(request)) {", "if (false) {", 0),
+    ("http: a body of any length", "const BODY_MOST: usize = 8192;", "const BODY_MOST: usize = 1048576;", 0),
+    ("http: a body of 4 KiB", "const BODY_MOST: usize = 8192;", "const BODY_MOST: usize = 4096;", 0),
+    ("http: logging in leaves the session before", "let _ = await this.site.auth().logout(this.token, this.client);", "", 0),
+    ("http: logging out leaves the cookie", 'this.site.setCookie(exchange, "", 0)?;', "", 0),
+    ("http: a token in a body", 'writeId(w, "session", session)?;\n    return', 'writeId(w, "session", session)?;\n    w.key("token")?;\n    w.string(login)?;\n    return', 0),
+    ("http: a wait of no seconds", "let seconds = ms / 1000 + 1;", "let seconds = ms / 1000 * 0;", 0),
+    ("http: any session is the current one", "w.bool(all[i].id == mine)?;", "w.bool(true)?;", 0),
+    ("http: a bad address is told of", '"bad-address"', '"refused"', 0),
+]
+# This one passes the token on, for the mutation above.
+HTTP_ROUTES = [m if m[0] != "http: a token in a body" else (m[0], [
+    (m[1], m[2]),
+    ("fn named(w: borrow mut JsonWriter, user: Id, session: Id)", "fn named(w: borrow mut JsonWriter, user: Id, session: Id, login: StringView)"),
+    ("named(mut w, login.session.user, login.session.id)", "named(mut w, login.session.user, login.session.id, login.token.view())"),
+], None, 0) for m in HTTP_ROUTES]
+
 SETS = [
     (STORE, "src/memory.cee", "conformance", ["--filter", "theMemoryStoreKeepsTheRules"]),
     (AUTH, "src/auth.cee", ".", []),
     (PASSWORD, "password/src/hasher.cee", "password", []),
     (PHC, "password/src/phc.cee", "password", []),
+    (SQLITE_ACCOUNTS, "sqlite/src/accounts.cee", "sqlite", ["--filter", "theSqliteStoreKeepsTheRules"]),
+    (SQLITE_ORGANIZATIONS, "sqlite/src/organizations.cee", "sqlite", ["--filter", "theSqliteStoreKeepsTheRules"]),
+    (SQLITE_STORE, "sqlite/src/store.cee", "sqlite", []),
+    (SQLITE_SCHEMA, "sqlite/src/schema.cee", "sqlite", []),
+    (HTTP_SITE, "http/src/site.cee", "http", []),
+    (HTTP_GUARD, "http/src/guard.cee", "http", []),
+    (HTTP_ROUTES, "http/src/routes.cee", "http", []),
 ]
 
 
@@ -251,7 +405,7 @@ def reason(out):
 
 def main():
     wanted = sys.argv[1] if len(sys.argv) > 1 else ""
-    survived, broken, ran = [], [], 0
+    survived, broken, ran, skipped = [], [], 0, 0
     with tempfile.TemporaryDirectory() as tmp:
         copy = pathlib.Path(tmp) / "ceeauth"
         shutil.copytree(ROOT, copy, ignore=shutil.ignore_patterns(".git", "out"))
@@ -260,6 +414,9 @@ def main():
             original = source.read_text(encoding="utf-8")
             for name, old, new, nth in mutations:
                 if wanted not in name:
+                    continue
+                if package == "http" and sys.platform == "win32":
+                    skipped += 1
                     continue
                 ran += 1
                 changed = original
@@ -279,6 +436,8 @@ def main():
                     verdict = "DID NOT BUILD\n" + out[-800:]
                 print(f"{name:46} {verdict}", flush=True)
             source.write_text(original, encoding="utf-8", newline="\n")
+    if skipped:
+        print(f"{skipped} NOT RUN: httpserver does not build on Windows")
     print(f"{ran} mutations, {len(survived)} survived, {len(broken)} did not build")
     sys.exit(1 if survived or broken else 0)
 

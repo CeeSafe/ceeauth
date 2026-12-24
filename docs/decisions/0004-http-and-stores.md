@@ -1,6 +1,7 @@
 # ceeauth ADR 0004 — HTTP, and stores that keep things
 
-- Status: accepted by the owner 2026-12-24, with the first answer to each question in §6. Not built yet.
+- Status: accepted by the owner 2026-12-24, with the first answer to each question in §6. Built, as §7 says, but for
+  PostgreSQL.
 - Scope: phase 2 of decision 0001: `ceeauth_http`, `ceeauth_sqlite`, `ceeauth_postgres`.
 
 ## 1 Context
@@ -196,3 +197,40 @@ The first answer to each is what §2 describes. The owner accepted all four on 2
 2. Cross-site requests refused by origin (§2.4), which changes rule 8 of decision 0001, or by tokens as it says now?
 3. Ready JSON routes (§2.5), or middleware only?
 4. May httpserver get the small change of §2.6?
+
+## 7 As built
+
+`ceeauth_sqlite`, `ceeauth_http`, the example and `purgeEvents` are there. `ceeauth_postgres` is not.
+
+**What is not as §2 has it:**
+
+- **SQLite's writers of one process wait in line** for one connection (an `AsyncMutex`), and only those of other
+  processes meet SQLite's own lock, where they sleep and try again. That answers the first consequence of §4 for a
+  single process. A store gives up after 5 seconds of another process's writing, with `Unavailable`.
+- **The engine reads `STRICT` and does not keep to it**: it puts text in an `INTEGER` column. So every column also has a
+  `CHECK` of its type. The original SQLite would refuse such a value by itself.
+- `AuthSite.link` takes the origin and needs no site, because a `Mailer` is made before there is one.
+- `/confirm-login` and `/change-password` answer a wrong password with 403 and not 401: the user is logged in, and a page
+  that takes 401 for the end of the session would be wrong.
+- `/login` and `/password` end the session that the browser had before, which nobody could use or end any more.
+- A cookie that opens nothing is left as it is with the 401. Taking it away could hit the new one that another answer,
+  on its way at the same time, has just set.
+- `Membership.of(ctx)` gives a handler behind `RequireRole` the organisation and the role.
+- `Id` got a text form, `text` and `parse`, with one spelling for each id.
+
+**Tested:**
+
+| What | How |
+|---|---|
+| Both rules of §2.7 that a database can get wrong | two rules more in `ceeauth_conformance`, 26 in all |
+| `SqliteStore` | the suite, one task and four threads; the tables' own checks; older, newer and half-made schemas; a writer that does not finish; one test with every allocation failing in turn (200 of them) and every wait cancelled |
+| Several processes | `tools/sqlite_race.py`: six processes, 200 rounds, one winner of each address, session and token; 100 writers killed; the files then read by the original SQLite |
+| `ceeauth_http` | every row of the tables in §2.3 to §2.5, over a mock connection |
+| A real browser | `tools/browser.mjs`: Chrome without a window goes through every flow of the example over HTTPS, and pages of a sibling subdomain and of another site try forms, scripts, WebSockets and setting the cookie |
+| The tests | `tools/mutate.py` breaks each of these too |
+
+httpserver builds on Linux and macOS only, so `ceeauth_http` and the example were tested on Ubuntu; `ceeauth_sqlite` on
+Ubuntu and Windows, but `sqlite_race.py` and the failing allocations on Windows only. **Not tested:** macOS; browsers
+other than Chrome; a power cut.
+
+`ceeauth_http` depends on the commit of httpserver's pull request 7, which has `ClientAddress`.

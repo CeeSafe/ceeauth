@@ -1,0 +1,466 @@
+// The flows as JSON routes.
+import web_http;
+import httpserver;
+import json;
+import ceeauth;
+
+/// Every flow of `Auth` as a route, for pages with a script and for programs. They are here because turning a result into
+/// an answer is where a careful flow can still tell who has an account.
+///
+/// | Route | Takes | Answers when it worked |
+/// |---|---|---|
+/// | `POST /sign-up`, `/password-reset` | `email` | 202, whether there is an account or not |
+/// | `POST /password/check` | `token` | 200 `{"good": …}` |
+/// | `POST /password` | `token`, `password` | 200 and the cookie of a new session |
+/// | `POST /login` | `email`, `password` | 200 and the cookie of a new session |
+/// | `POST /logout` | | 204, and the cookie is gone |
+/// | `GET /session` | | 200: who is logged in |
+/// | `GET /sessions` | | 200: where they are logged in |
+/// | `DELETE /sessions/{id}`, `/sessions` | | 204; the second ends all but this one |
+/// | `POST /confirm-login` | `password` | 200 and a new cookie |
+/// | `POST /change-password` | `present`, `password` | 200 and a new cookie |
+/// | `POST /change-email` | `email` | 202, whether the address is somebody else's or not |
+/// | `POST /confirm-email` | `token` | 204 |
+///
+/// What did not work is an `application/problem+json` whose `code` a program can compare: `log-in`, `login-again`,
+/// `refused`, `bad-link`, `bad-address`, `too-short`, `too-long`, `taken`, `too-many` (with `Retry-After`), `not-found`,
+/// `cross-site`, `bad-request`, `busy`, `unavailable`, `failed`.
+public struct AuthRoutes {
+    /// Adds the routes under `prefix` (`/auth`). A hash may have to wait for its turn, so `app.timeout` should leave them
+    /// 10 seconds or more.
+    public fn mount<S: Send + Share>(
+        app: borrow mut App<S>,
+        prefix: StringView,
+        site: Arc<AuthSite>,
+    ) -> Result<void, RouteError> {
+        let group = app.group(prefix)?;
+        let posts = [
+            Which.SignUp,
+            Which.PasswordReset,
+            Which.CheckLink,
+            Which.ChoosePassword,
+            Which.Login,
+            Which.Logout,
+            Which.ConfirmLogin,
+            Which.ChangePassword,
+            Which.ChangeEmail,
+            Which.ConfirmEmail,
+        ];
+        for (which in posts) {
+            app.routeIn(group, Method.Post, pathOf(which), handler<S>(site.clone(), which)?)?;
+        }
+        app.routeIn(group, Method.Get, "/session", handler<S>(site.clone(), Which.Session)?)?;
+        app.routeIn(group, Method.Get, "/sessions", handler<S>(site.clone(), Which.Sessions)?)?;
+        app.routeIn(group, Method.Delete, "/sessions", handler<S>(site.clone(), Which.EndOthers)?)?;
+        return app.routeIn(group, Method.Delete, "/sessions/{id}", handler<S>(site.clone(), Which.EndSession)?);
+    }
+}
+
+/// The most bytes of a body. The longest password, with every byte escaped, fits.
+const BODY_MOST: usize = 8192;
+
+@derive(Equal)
+enum Which {
+    SignUp,
+    PasswordReset,
+    CheckLink,
+    ChoosePassword,
+    Login,
+    Logout,
+    Session,
+    Sessions,
+    EndSession,
+    EndOthers,
+    ConfirmLogin,
+    ChangePassword,
+    ChangeEmail,
+    ConfirmEmail,
+}
+
+fn pathOf(which: Which) -> StringView => match (which) {
+    Which.SignUp => "/sign-up",
+    Which.PasswordReset => "/password-reset",
+    Which.CheckLink => "/password/check",
+    Which.ChoosePassword => "/password",
+    Which.Login => "/login",
+    Which.Logout => "/logout",
+    Which.Session => "/session",
+    Which.Sessions => "/sessions",
+    Which.EndSession => "/sessions/{id}",
+    Which.EndOthers => "/sessions",
+    Which.ConfirmLogin => "/confirm-login",
+    Which.ChangePassword => "/change-password",
+    Which.ChangeEmail => "/change-email",
+    Which.ConfirmEmail => "/confirm-email",
+};
+
+/// Whether a route needs a session, which is looked at before the body is.
+fn needsUser(which: Which) -> bool => match (which) {
+    Which.SignUp => false,
+    Which.PasswordReset => false,
+    Which.CheckLink => false,
+    Which.ChoosePassword => false,
+    Which.Login => false,
+    Which.Logout => false,
+    _ => true,
+};
+
+fn needsBody(which: Which) -> bool => match (which) {
+    Which.Logout => false,
+    Which.Session => false,
+    Which.Sessions => false,
+    Which.EndSession => false,
+    Which.EndOthers => false,
+    _ => true,
+};
+
+struct FlowRoute {
+    site: Arc<AuthSite>;
+    which: Which;
+}
+
+fn handler<S: Send + Share>(
+    site: Arc<AuthSite>,
+    which: Which,
+) -> Result<Box<dyn Handler<S> + Send + Share>, RouteError> {
+    let boxed: Box<dyn Handler<S> + Send + Share> =
+        Box.create(FlowRoute { site: site, which: which }).mapErr((e) => RouteError.OutOfMemory)?;
+    return Ok(boxed);
+}
+
+impl<S: Send + Share> Handler<S> for FlowRoute {
+    async fn handle(
+        borrow this,
+        ctx: borrow mut Context<S>,
+        request: borrow Request,
+        exchange: borrow mut Exchange,
+    ) -> Result<void, HandlerError> {
+        let site = this.site.get();
+        var user: SignedIn? = null;
+        if (needsUser(this.which)) {
+            user = await enterAsUser<S>(site, ctx, request, exchange)?;
+            if (user.isNull()) {
+                return Ok();
+            }
+        } else {
+            exchange.header("cache-control", "no-store".bytes())?;
+            if (site.suspect(request)) {
+                return await refuseSuspect(exchange);
+            }
+        }
+        var body = JsonValue.Null;
+        if (needsBody(this.which)) {
+            if (!isJson(request)) {
+                return await refuse(exchange, 415, "bad-request", "the body has to be application/json");
+            }
+            match (await Body.load(ctx, exchange, BODY_MOST)) {
+                Ok() => {}
+                Err(HandlerError.Status(_)) => {
+                    return await refuse(exchange, 413, "bad-request", "the body is too long");
+                }
+                Err(e) => { return Err(e); }
+            }
+            match (Json.parse(ctx.body() ?? "".bytes())) {
+                Ok(v) => { body = v; }
+                Err(_) => { return await refuse(exchange, 400, "bad-request", "the body is not JSON"); }
+            }
+        }
+        let client = site.client(ctx.connection(), request).mapErr(noMemory)?;
+        let call = Call { site: site, token: site.token(request), body: borrow body, client: borrow client };
+        return match (this.which) {
+            Which.SignUp => await call.signUp(exchange),
+            Which.PasswordReset => await call.passwordReset(exchange),
+            Which.CheckLink => await call.checkLink(exchange),
+            Which.ChoosePassword => await call.choosePassword(exchange),
+            Which.Login => await call.login(exchange),
+            Which.Logout => await call.logout(exchange),
+            Which.Session => await call.session(user, exchange),
+            Which.Sessions => await call.sessions(user, exchange),
+            Which.EndSession => await call.endSession(Id.parse(ctx.param("id") ?? ""), exchange),
+            Which.EndOthers => await call.endOthers(exchange),
+            Which.ConfirmLogin => await call.confirmLogin(exchange),
+            Which.ChangePassword => await call.changePassword(exchange),
+            Which.ChangeEmail => await call.changeEmail(exchange),
+            Which.ConfirmEmail => await call.confirmEmail(exchange),
+        };
+    }
+}
+
+/// Whether the request says that its body is JSON. A form of another site cannot say so.
+fn isJson(request: borrow Request) -> bool {
+    let sent = request.headers().get(HeaderName.ContentType) ?? { return false; };
+    var end: usize = 0;
+    while (end < sent.length && sent[end] != 59) {
+        end += 1;
+    }
+    return Ascii.equalsIgnoringCase(trimWhitespace(sent[0..end]), "application/json");
+}
+
+/// One request, with what every flow needs of it.
+struct Call<region r> {
+    site: borrow(r) AuthSite;
+    token: StringView<r>;
+    body: borrow(r) JsonValue;
+    client: borrow(r) Client;
+}
+
+impl<region r> Call<r> {
+    /// A text of the body's object, or null.
+    fn text(borrow this, name: StringView) -> StringView? {
+        let value = this.body.get(name) ?? { return null; };
+        return value.asStr();
+    }
+
+    async fn signUp(borrow this, exchange: borrow mut Exchange) -> Result<void, HandlerError> {
+        let email = this.text("email") ?? { return await lacks(exchange, "email"); };
+        return await mailed(exchange, await this.site.auth().signUp(email, this.client));
+    }
+
+    async fn passwordReset(borrow this, exchange: borrow mut Exchange) -> Result<void, HandlerError> {
+        let email = this.text("email") ?? { return await lacks(exchange, "email"); };
+        return await mailed(exchange, await this.site.auth().requestPasswordReset(email, this.client));
+    }
+
+    async fn changeEmail(borrow this, exchange: borrow mut Exchange) -> Result<void, HandlerError> {
+        let email = this.text("email") ?? { return await lacks(exchange, "email"); };
+        return await mailed(exchange, await this.site.auth().changeEmail(this.token, email, this.client));
+    }
+
+    async fn checkLink(borrow this, exchange: borrow mut Exchange) -> Result<void, HandlerError> {
+        let link = this.text("token") ?? { return await lacks(exchange, "token"); };
+        match (await this.site.auth().canChoosePassword(link)) {
+            Ok(good) => {
+                return await Reply.json(
+                    exchange,
+                    Status.ok(),
+                    (if (good) "{\"good\":true}" else "{\"good\":false}").bytes(),
+                );
+            }
+            Err(e) => { return await refuseFailure(exchange, e); }
+        }
+    }
+
+    async fn choosePassword(borrow this, exchange: borrow mut Exchange) -> Result<void, HandlerError> {
+        let link = this.text("token") ?? { return await lacks(exchange, "token"); };
+        let password = this.text("password") ?? { return await lacks(exchange, "password"); };
+        match (await this.site.auth().choosePassword(link, password, this.client)) {
+            Ok(PasswordResult.Done(login)) => {
+                await this.leave();
+                return await admitted(this.site, exchange, borrow login);
+            }
+            Ok(PasswordResult.Refused) => { return await refuse(exchange, 400, "bad-link", "the link is used or old"); }
+            Ok(r) => { return await unchanged(exchange, borrow r); }
+            Err(e) => { return await refuseFailure(exchange, e); }
+        }
+    }
+
+    async fn login(borrow this, exchange: borrow mut Exchange) -> Result<void, HandlerError> {
+        let email = this.text("email") ?? { return await lacks(exchange, "email"); };
+        let password = this.text("password") ?? { return await lacks(exchange, "password"); };
+        match (await this.site.auth().login(email, password, this.client)) {
+            Ok(LoginResult.Done(login)) => {
+                await this.leave();
+                return await admitted(this.site, exchange, borrow login);
+            }
+            Ok(LoginResult.Refused) => {
+                return await refuse(exchange, 401, "refused", "the address or the password is wrong");
+            }
+            Ok(LoginResult.Wait(ms)) => { return await tooMany(exchange, ms); }
+            Err(e) => { return await refuseFailure(exchange, e); }
+        }
+    }
+
+    /// Ends the session that the browser had before the one it gets now, which nobody could use any more. If it cannot, it
+    /// ends by itself.
+    async fn leave(borrow this) {
+        let _ = await this.site.auth().logout(this.token, this.client);
+    }
+
+    async fn logout(borrow this, exchange: borrow mut Exchange) -> Result<void, HandlerError> {
+        match (await this.site.auth().logout(this.token, this.client)) {
+            Ok() => {
+                this.site.setCookie(exchange, "", 0)?;
+                return await Reply.empty(exchange, Status.noContent());
+            }
+            // The cookie stays: without it the user could not try again, and the session would live on.
+            Err(e) => { return await refuseFailure(exchange, e); }
+        }
+    }
+
+    async fn confirmLogin(borrow this, exchange: borrow mut Exchange) -> Result<void, HandlerError> {
+        let password = this.text("password") ?? { return await lacks(exchange, "password"); };
+        match (await this.site.auth().confirmLogin(this.token, password, this.client)) {
+            Ok(LoginResult.Done(login)) => { return await admitted(this.site, exchange, borrow login); }
+            // Not 401: the user is logged in, and a page that takes a 401 for the end of the session would be wrong.
+            Ok(LoginResult.Refused) => { return await refuse(exchange, 403, "refused", "the password is wrong"); }
+            Ok(LoginResult.Wait(ms)) => { return await tooMany(exchange, ms); }
+            Err(e) => { return await refuseFailure(exchange, e); }
+        }
+    }
+
+    async fn changePassword(borrow this, exchange: borrow mut Exchange) -> Result<void, HandlerError> {
+        let present = this.text("present") ?? { return await lacks(exchange, "present"); };
+        let password = this.text("password") ?? { return await lacks(exchange, "password"); };
+        match (await this.site.auth().changePassword(this.token, present, password, this.client)) {
+            Ok(PasswordResult.Done(login)) => { return await admitted(this.site, exchange, borrow login); }
+            Ok(r) => { return await unchanged(exchange, borrow r); }
+            Err(e) => { return await refuseFailure(exchange, e); }
+        }
+    }
+
+    async fn confirmEmail(borrow this, exchange: borrow mut Exchange) -> Result<void, HandlerError> {
+        let link = this.text("token") ?? { return await lacks(exchange, "token"); };
+        match (await this.site.auth().confirmEmail(this.token, link, this.client)) {
+            Ok(EmailResult.Done) => { return await Reply.empty(exchange, Status.noContent()); }
+            Ok(EmailResult.Refused) => {
+                return await refuse(exchange, 400, "bad-link", "the link is used, old, or another user's");
+            }
+            Ok(EmailResult.Taken) => {
+                return await refuse(exchange, 409, "taken", "another user has the address now");
+            }
+            Ok(EmailResult.NoSession) => { return await refuseStranger(exchange); }
+            Err(e) => { return await refuseFailure(exchange, e); }
+        }
+    }
+
+    async fn session(borrow this, who: SignedIn?, exchange: borrow mut Exchange) -> Result<void, HandlerError> {
+        let me = who ?? { return await refuseStranger(exchange); };
+        match (await this.site.auth().store().userById(me.user)) {
+            Ok(Some(user)) => {
+                var w = JsonWriter.compact();
+                describe(mut w, borrow user, me).mapErr(unwritten)?;
+                return await Reply.json(exchange, Status.ok(), w.written());
+            }
+            Ok(null) => { return await refuseStranger(exchange); }
+            Err(_) => { return await refuseFailure(exchange, AuthError.Unavailable); }
+        }
+    }
+
+    async fn sessions(borrow this, who: SignedIn?, exchange: borrow mut Exchange) -> Result<void, HandlerError> {
+        let me = who ?? { return await refuseStranger(exchange); };
+        match (await this.site.auth().sessions(this.token)) {
+            Ok(all) => {
+                var w = JsonWriter.compact();
+                list(mut w, all.view(), me.session).mapErr(unwritten)?;
+                return await Reply.json(exchange, Status.ok(), w.written());
+            }
+            Err(e) => { return await refuseFailure(exchange, e); }
+        }
+    }
+
+    async fn endSession(borrow this, id: Id?, exchange: borrow mut Exchange) -> Result<void, HandlerError> {
+        let named = id ?? { return await noSession(exchange); };
+        match (await this.site.auth().endSession(this.token, named, this.client)) {
+            Ok(true) => { return await Reply.empty(exchange, Status.noContent()); }
+            Ok(false) => { return await noSession(exchange); }
+            Err(e) => { return await refuseFailure(exchange, e); }
+        }
+    }
+
+    async fn endOthers(borrow this, exchange: borrow mut Exchange) -> Result<void, HandlerError> {
+        match (await this.site.auth().endOtherSessions(this.token, this.client)) {
+            Ok(true) => { return await Reply.empty(exchange, Status.noContent()); }
+            Ok(false) => { return await refuseStranger(exchange); }
+            Err(e) => { return await refuseFailure(exchange, e); }
+        }
+    }
+}
+
+async fn noSession(exchange: borrow mut Exchange) -> Result<void, HandlerError> =>
+    await refuse(exchange, 404, "not-found", "there is no such session");
+
+async fn lacks(exchange: borrow mut Exchange, name: StringView) -> Result<void, HandlerError> {
+    let detail = String.format($"the body has no text '{name}'").mapErr(noMemory)?;
+    return await refuse(exchange, 400, "bad-request", detail.view());
+}
+
+/// Whole seconds, and never too few.
+async fn tooMany(exchange: borrow mut Exchange, ms: u64) -> Result<void, HandlerError> {
+    let seconds = ms / 1000 + 1;
+    let text = String.format($"{seconds}").mapErr(noMemory)?;
+    exchange.header("retry-after", text.view().bytes())?;
+    return await refuse(exchange, 429, "too-many", "too many tries");
+}
+
+/// The answer to a request for a mail. It is the same when there was none to send.
+async fn mailed(exchange: borrow mut Exchange, result: Result<MailResult, AuthError>) -> Result<void, HandlerError> {
+    match (result) {
+        Ok(MailResult.Sent) => {
+            let accepted = StatusCode.of(202) ?? { return Err(HandlerError.Internal); };
+            return await Reply.empty(exchange, accepted);
+        }
+        Ok(MailResult.BadAddress) => { return await refuse(exchange, 400, "bad-address", "this cannot be an address"); }
+        Ok(MailResult.Wait(ms)) => { return await tooMany(exchange, ms); }
+        Ok(MailResult.NoSession) => { return await refuseStranger(exchange); }
+        Ok(MailResult.LoginAgain) => { return await refuse(exchange, 403, "login-again", "confirm the login first"); }
+        Err(e) => { return await refuseFailure(exchange, e); }
+    }
+}
+
+/// The answer to a password that is not the user's now.
+async fn unchanged(exchange: borrow mut Exchange, why: borrow PasswordResult) -> Result<void, HandlerError> =>
+    match (why) {
+        PasswordResult.Refused => await refuse(exchange, 403, "refused", "the present password is wrong"),
+        PasswordResult.TooShort => await refuse(exchange, 400, "too-short", "the password is too short"),
+        PasswordResult.TooLong => await refuse(exchange, 400, "too-long", "the password is too long"),
+        PasswordResult.Wait(ms) => await tooMany(exchange, ms),
+        PasswordResult.NoSession => await refuseStranger(exchange),
+        PasswordResult.Done(_) => Err(HandlerError.Internal),
+    };
+
+/// Sets the cookie of `login` and answers whose session it is. The token is in the cookie only, where scripts cannot read
+/// it.
+async fn admitted(
+    site: borrow AuthSite,
+    exchange: borrow mut Exchange,
+    login: borrow Login,
+) -> Result<void, HandlerError> {
+    var w = JsonWriter.compact();
+    named(mut w, login.session.user, login.session.id).mapErr(unwritten)?;
+    site.admit(exchange, login)?;
+    return await Reply.json(exchange, Status.ok(), w.written());
+}
+
+fn named(w: borrow mut JsonWriter, user: Id, session: Id) -> Result<void, JsonWriteError> {
+    w.beginObject()?;
+    writeId(w, "user", user)?;
+    writeId(w, "session", session)?;
+    return w.endObject();
+}
+
+fn writeId(w: borrow mut JsonWriter, name: StringView, id: Id) -> Result<void, JsonWriteError> {
+    w.key(name)?;
+    let text = id.text().mapErr((e) => JsonWriteError.OutOfMemory)?;
+    return w.string(text.view());
+}
+
+fn describe(w: borrow mut JsonWriter, user: borrow User, me: SignedIn) -> Result<void, JsonWriteError> {
+    w.beginObject()?;
+    writeId(w, "user", user.id)?;
+    w.key("email")?;
+    w.string(user.email.view())?;
+    w.key("emailVerified")?;
+    w.bool(user.emailVerifiedAt.isSome())?;
+    writeId(w, "session", me.session)?;
+    w.key("recent")?;
+    w.bool(me.recent)?;
+    return w.endObject();
+}
+
+fn list(w: borrow mut JsonWriter, all: Slice<Session>, mine: Id) -> Result<void, JsonWriteError> {
+    w.beginArray()?;
+    for (i in 0..all.length) {
+        w.beginObject()?;
+        writeId(w, "session", all[i].id)?;
+        w.key("current")?;
+        w.bool(all[i].id == mine)?;
+        w.key("device")?;
+        w.string(all[i].device.view())?;
+        w.key("createdAt")?;
+        w.i64(all[i].createdAt)?;
+        w.key("seenAt")?;
+        w.i64(all[i].seenAt)?;
+        w.endObject()?;
+    }
+    return w.endArray();
+}

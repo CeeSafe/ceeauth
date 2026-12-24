@@ -1,0 +1,251 @@
+// Middleware: who a request is from, and whether they may.
+import web_http;
+import httpserver;
+import ceeauth;
+
+/// The user that a request is from, as the middleware found them.
+@derive(Equal)
+public struct SignedIn {
+    public user: Id;
+    public session: Id;
+    /// Whether they proved who they are lately (`AuthSettings.recentMs`).
+    public recent: bool;
+}
+
+const SIGNED_IN: StringView = "ceeauth.session";
+const MEMBER: StringView = "ceeauth.member";
+
+impl SignedIn {
+    /// Who the request is from; null if nobody is logged in, and when none of ceeauth's middleware ran for the route.
+    public fn of<S: Send + Share>(ctx: borrow Context<S>) -> SignedIn? {
+        let kept = ctx.value(SIGNED_IN) ?? { return null; };
+        if (kept.length != 33) {
+            return null;
+        }
+        return Some(SignedIn { user: idIn(kept, 0), session: idIn(kept, 16), recent: kept[32] == 1 });
+    }
+}
+
+/// The organisation that a route names, and the user's role in it, as `RequireRole` found them.
+@derive(Equal)
+public struct Membership {
+    public organization: Id;
+    public role: Role;
+}
+
+impl Membership {
+    /// The membership; null when `RequireRole` did not run for the route.
+    public fn of<S: Send + Share>(ctx: borrow Context<S>) -> Membership? {
+        let kept = ctx.value(MEMBER) ?? { return null; };
+        if (kept.length != 17) {
+            return null;
+        }
+        let role = match (kept[16]) {
+            3 => Role.Owner,
+            2 => Role.Admin,
+            1 => Role.Member,
+            _ => { return null; },
+        };
+        return Some(Membership { organization: idIn(kept, 0), role: role });
+    }
+}
+
+fn idIn(bytes: Slice<u8>, at: usize) -> Id {
+    var id = [0u8; 16];
+    for (i in 0..16usize) {
+        id[i] = bytes[at + i];
+    }
+    return Id { bytes: id };
+}
+
+/// How much a role may; more is more.
+fn rank(role: Role) -> u8 => match (role) {
+    Role.Owner => 3,
+    Role.Admin => 2,
+    Role.Member => 1,
+};
+
+/// What the middleware found at the door.
+enum Entry {
+    In(SignedIn),
+    Nobody,
+    /// The request has its answer.
+    Answered,
+}
+
+/// Finds out who `request` is from and notes it, unless it may be another site's or the store fails: then it is answered.
+async fn enter<S: Send + Share>(
+    site: borrow AuthSite,
+    ctx: borrow mut Context<S>,
+    request: borrow Request,
+    exchange: borrow mut Exchange,
+) -> Result<Entry, HandlerError> {
+    // Middleware of a group and of a group in it: the first has done it all.
+    if (SignedIn.of(ctx) is Some(who)) {
+        return Ok(Entry.In(who));
+    }
+    exchange.header("cache-control", "no-store".bytes())?;
+    if (site.suspect(request)) {
+        await refuseSuspect(exchange)?;
+        return Ok(Entry.Answered);
+    }
+    match (await site.auth().session(site.token(request))) {
+        Ok(Some(s)) => {
+            let who = SignedIn { user: s.user, session: s.id, recent: site.auth().isRecent(borrow s) };
+            var kept = [0u8; 33];
+            for (i in 0..16usize) {
+                kept[i] = who.user.bytes[i];
+                kept[16 + i] = who.session.bytes[i];
+            }
+            kept[32] = if (who.recent) 1 else 0;
+            if (!ctx.put(SIGNED_IN, kept[..])) {
+                return Err(HandlerError.Internal);
+            }
+            return Ok(Entry.In(who));
+        }
+        Ok(null) => { return Ok(Entry.Nobody); }
+        Err(e) => {
+            await refuseFailure(exchange, e)?;
+            return Ok(Entry.Answered);
+        }
+    }
+}
+
+/// `enter` for what needs a user: null when the request has its answer.
+async fn enterAsUser<S: Send + Share>(
+    site: borrow AuthSite,
+    ctx: borrow mut Context<S>,
+    request: borrow Request,
+    exchange: borrow mut Exchange,
+) -> Result<SignedIn?, HandlerError> {
+    match (await enter<S>(site, ctx, request, exchange)?) {
+        Entry.In(who) => { return Ok(Some(who)); }
+        Entry.Nobody => {
+            await refuseStranger(exchange)?;
+            return Ok(null);
+        }
+        Entry.Answered => { return Ok(null); }
+    }
+}
+
+/// Lets everybody through, and notes who it is, if anybody (`SignedIn.of`). Like all of these it refuses what another
+/// site may have made a browser send, sets `Cache-Control: no-store`, and answers 503 when the store fails.
+public struct LoadSession {
+    private site: Arc<AuthSite>;
+
+    public fn create(site: Arc<AuthSite>) -> LoadSession => LoadSession { site: site };
+}
+
+/// Lets through who is logged in. Others are answered 401.
+public struct RequireLogin {
+    private site: Arc<AuthSite>;
+
+    public fn create(site: Arc<AuthSite>) -> RequireLogin => RequireLogin { site: site };
+}
+
+/// Lets through who proved who they are lately. Others who are logged in are answered 403 with the code `login-again`,
+/// for the page to ask for the password (`POST /confirm-login`).
+public struct RequireRecent {
+    private site: Arc<AuthSite>;
+
+    public fn create(site: Arc<AuthSite>) -> RequireRecent => RequireRecent { site: site };
+}
+
+/// Lets through the members, with at least the role `least`, of the organisation whose id (`Id.text`) is the route's
+/// parameter `parameter`. A member whose role is too low is answered 403. Everybody else who is logged in is answered 404,
+/// the same whether there is such an organisation or not.
+public struct RequireRole {
+    private site: Arc<AuthSite>;
+    private parameter: String;
+    private least: Role;
+
+    public fn create(site: Arc<AuthSite>, parameter: StringView, least: Role) -> Result<RequireRole, AllocError> =>
+        Ok(RequireRole { site: site, parameter: String.from(parameter)?, least: least });
+}
+
+impl<S: Send + Share> Middleware<S> for LoadSession {
+    async fn before(
+        borrow this,
+        ctx: borrow mut Context<S>,
+        request: borrow Request,
+        exchange: borrow mut Exchange,
+    ) -> Result<Flow, HandlerError> => match (await enter<S>(this.site.get(), ctx, request, exchange)?) {
+        Entry.Answered => Ok(Flow.Responded),
+        _ => Ok(Flow.Continue),
+    };
+
+    async fn after(borrow this, request: borrow Request, head: borrow mut ResponseHead) -> Result<void, HandlerError> =>
+        Ok();
+}
+
+impl<S: Send + Share> Middleware<S> for RequireLogin {
+    async fn before(
+        borrow this,
+        ctx: borrow mut Context<S>,
+        request: borrow Request,
+        exchange: borrow mut Exchange,
+    ) -> Result<Flow, HandlerError> {
+        let who = await enterAsUser<S>(this.site.get(), ctx, request, exchange)?;
+        return Ok(if (who.isSome()) Flow.Continue else Flow.Responded);
+    }
+
+    async fn after(borrow this, request: borrow Request, head: borrow mut ResponseHead) -> Result<void, HandlerError> =>
+        Ok();
+}
+
+impl<S: Send + Share> Middleware<S> for RequireRecent {
+    async fn before(
+        borrow this,
+        ctx: borrow mut Context<S>,
+        request: borrow Request,
+        exchange: borrow mut Exchange,
+    ) -> Result<Flow, HandlerError> {
+        let who = await enterAsUser<S>(this.site.get(), ctx, request, exchange)? ?? { return Ok(Flow.Responded); };
+        if (!who.recent) {
+            await refuse(exchange, 403, "login-again", "confirm the login first")?;
+            return Ok(Flow.Responded);
+        }
+        return Ok(Flow.Continue);
+    }
+
+    async fn after(borrow this, request: borrow Request, head: borrow mut ResponseHead) -> Result<void, HandlerError> =>
+        Ok();
+}
+
+impl<S: Send + Share> Middleware<S> for RequireRole {
+    async fn before(
+        borrow this,
+        ctx: borrow mut Context<S>,
+        request: borrow Request,
+        exchange: borrow mut Exchange,
+    ) -> Result<Flow, HandlerError> {
+        let who = await enterAsUser<S>(this.site.get(), ctx, request, exchange)? ?? { return Ok(Flow.Responded); };
+        let named = Id.parse(ctx.param(this.parameter.view()) ?? "") ?? {
+            await refuse(exchange, 404, "not-found", "there is no such organisation")?;
+            return Ok(Flow.Responded);
+        };
+        match (await this.site.get().auth().store().member(named, who.user)) {
+            Ok(Some(m)) => {
+                if (rank(m.role) < rank(this.least)) {
+                    await refuse(exchange, 403, "role-too-low", "this needs another role in the organisation")?;
+                    return Ok(Flow.Responded);
+                }
+                var kept = [0u8; 17];
+                for (i in 0..16usize) {
+                    kept[i] = named.bytes[i];
+                }
+                kept[16] = rank(m.role);
+                if (!ctx.put(MEMBER, kept[..])) {
+                    return Err(HandlerError.Internal);
+                }
+                return Ok(Flow.Continue);
+            }
+            Ok(null) => { await refuse(exchange, 404, "not-found", "there is no such organisation")?; }
+            Err(_) => { await refuseFailure(exchange, AuthError.Unavailable)?; }
+        }
+        return Ok(Flow.Responded);
+    }
+
+    async fn after(borrow this, request: borrow Request, head: borrow mut ResponseHead) -> Result<void, HandlerError> =>
+        Ok();
+}

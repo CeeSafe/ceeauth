@@ -40,7 +40,7 @@ device, and a mailbox that the attacker reads at the time of a reset (a second f
 | A removed member coming back | their invitations end, and any to their address | built |
 | Joining with an address that is not theirs | an invitation needs the address verified before, and verifies nothing | built |
 | An organisation left without an owner, also by two leaving at once | refused in the transaction | built |
-| One organisation's data shown to another | `AuthStore.member` says who belongs; **naming the organisation in every query is the application's part** | lookup built; middleware is phase 2 |
+| One organisation's data shown to another | `AuthStore.member` says who belongs; **naming the organisation in every query is the application's part** | lookup and middleware (`RequireRole`) built |
 | Session fixation | a new token at login, and when the user proves who they are again | built |
 | Password guessing, credential stuffing | throttles by account and by address, in the store that all processes share | built |
 | Locking somebody out on purpose | throttles slow down and never lock; a link by mail is a way in that they do not close | built |
@@ -49,8 +49,12 @@ device, and a mailbox that the attacker reads at the time of a reset (a second f
 | Account made in advance with the victim's address | a password is only chosen by a link from the mailbox | built |
 | Link to a mistyped address opened by a stranger | it needs a session of the user who asked for it | built |
 | Guessing the password with a stolen session | counted with the tries at logging in | built |
-| CSRF, also of the login itself | requests from another origin are refused (0004 §2.4), `SameSite` cookies | phase 2 |
-| Cookie read by script or over plain HTTP | `HttpOnly`, `Secure`, `__Host-` | phase 2 |
+| CSRF, also of the login itself | requests from another origin are refused, also those of a sibling subdomain (0004 §2.4); `SameSite` cookies | built |
+| Cookie read by script or over plain HTTP, or set by a subdomain | `HttpOnly`, `Secure`, `__Host-` | built |
+| A token of a link in a log or a `Referer` | it comes after a `#`, which browsers send to nobody (`AuthSite.link`) | built; the page is the application's |
+| A store that fails taken for "nobody is logged in", or for a login | 503, and nothing passes | built |
+| Many clients behind a proxy throttled as one, or a client that makes up its address | the proxy of the same machine is believed, and only when the application says that there is one | built |
+| A session or a password brought back by a power cut | SQLite with `synchronous=FULL` | built; tested with killed processes, not with a power cut |
 | Stolen password | TOTP, then passkeys | phases 3 and 4 |
 | Taking an account through another provider | never joined by an unverified address | phase 5 |
 
@@ -65,5 +69,11 @@ device, and a mailbox that the attacker reads at the time of a reset (a second f
   serves HTTPS with it has that risk as well.
 - Somebody who keeps trying an account from many addresses keeps password logins to it waiting (decision 0003 §4).
 - How long the answer to a login takes shows a little of the store's work, and of hashes that were made at another cost.
+- A script that runs in one of the site's own pages can do what the user can. ceeauth cannot see that; the application
+  sends a `Content-Security-Policy`, as the example does.
+- `SqliteStore` is built on an SQLite engine in CeeSafe that is young. Its files are checked with the original SQLite in
+  `tools/sqlite_race.py`.
+- **A backup that is restored brings back what had ended since:** sessions, links, old passwords. After a restore, end
+  every session and token.
 - `MemoryStore` is for tests and development: worker processes do not share it, so neither sessions nor throttles hold
   across them.

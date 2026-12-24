@@ -1,0 +1,105 @@
+// A store that fails, for the answers to a failure.
+import ceeauth;
+
+/// Every method fails, but for `session`: any token is the user 1's, unless `down`.
+struct Failing {
+    down: bool;
+}
+
+impl AuthStore for Failing {
+    async fn createUser(borrow this, user: User) -> Result<Created, StoreError> => Err(StoreError.Unavailable);
+
+    async fn userById(borrow this, id: Id) -> Result<User?, StoreError> => Err(StoreError.Unavailable);
+
+    async fn userByEmail(borrow this, email: StringView) -> Result<User?, StoreError> => Err(StoreError.Unavailable);
+
+    async fn setPassword(borrow this, user: Id, epoch: u64, passwordHash: StringView, keep: Digest?) -> Result<bool, StoreError> => Err(StoreError.Unavailable);
+
+    async fn upgradePasswordHash(borrow this, user: Id, old: StringView, new: StringView) -> Result<bool, StoreError> => Err(StoreError.Unavailable);
+
+    async fn setDisabled(borrow this, user: Id, disabled: bool) -> Result<bool, StoreError> => Err(StoreError.Unavailable);
+
+    async fn deleteUser(borrow this, user: Id) -> Result<Change, StoreError> => Err(StoreError.Unavailable);
+
+    async fn createSession(borrow this, session: Session, epoch: u64) -> Result<bool, StoreError> => Err(StoreError.Unavailable);
+
+    async fn session(borrow this, token: Digest, now: i64) -> Result<Session?, StoreError> {
+        if (this.down) {
+            return Err(StoreError.Unavailable);
+        }
+        return Ok(Some(Session {
+            token: token,
+            id: Id.fromU64(2),
+            user: Id.fromU64(1),
+            device: String.create(),
+            createdAt: now,
+            authenticatedAt: now,
+            seenAt: now,
+            idleUntil: now + 1000000,
+            expiresAt: now + 1000000,
+        }));
+    }
+
+    async fn touchSession(borrow this, token: Digest, now: i64, idleUntil: i64) -> Result<bool, StoreError> => Err(StoreError.Unavailable);
+
+    async fn renewSession(borrow this, token: Digest, next: Digest, now: i64) -> Result<bool, StoreError> => Err(StoreError.Unavailable);
+
+    async fn endSession(borrow this, token: Digest) -> Result<bool, StoreError> => Err(StoreError.Unavailable);
+
+    async fn endSessionOf(borrow this, user: Id, session: Id) -> Result<bool, StoreError> => Err(StoreError.Unavailable);
+
+    async fn endSessions(borrow this, user: Id, keep: Digest?) -> Result<u64, StoreError> => Err(StoreError.Unavailable);
+
+    async fn sessionsOf(borrow this, user: Id, now: i64) -> Result<Vector<Session>, StoreError> => Err(StoreError.Unavailable);
+
+    async fn putToken(borrow this, token: OneTimeToken) -> Result<bool, StoreError> => Err(StoreError.Unavailable);
+
+    async fn tokenOwner(borrow this, token: Digest, purpose: Purpose, now: i64) -> Result<Id?, StoreError> => Err(StoreError.Unavailable);
+
+    async fn verifyEmail(borrow this, token: Digest, now: i64) -> Result<Verified, StoreError> => Err(StoreError.Unavailable);
+
+    async fn resetPassword(borrow this, token: Digest, passwordHash: StringView, now: i64) -> Result<Id?, StoreError> => Err(StoreError.Unavailable);
+
+    async fn createOrganization(borrow this, organization: Organization, owner: Id) -> Result<bool, StoreError> => Err(StoreError.Unavailable);
+
+    async fn organization(borrow this, id: Id) -> Result<Organization?, StoreError> => Err(StoreError.Unavailable);
+
+    async fn renameOrganization(borrow this, id: Id, name: StringView, by: Id?) -> Result<Change, StoreError> => Err(StoreError.Unavailable);
+
+    async fn deleteOrganization(borrow this, id: Id, by: Id?) -> Result<Change, StoreError> => Err(StoreError.Unavailable);
+
+    async fn member(borrow this, organization: Id, user: Id) -> Result<Member?, StoreError> => Err(StoreError.Unavailable);
+
+    async fn membersOf(borrow this, organization: Id, after: Id?, limit: u32) -> Result<Vector<Member>, StoreError> => Err(StoreError.Unavailable);
+
+    async fn organizationsOf(borrow this, user: Id) -> Result<Vector<Member>, StoreError> => Err(StoreError.Unavailable);
+
+    async fn setRole(borrow this, organization: Id, user: Id, role: Role, by: Id?) -> Result<Change, StoreError> => Err(StoreError.Unavailable);
+
+    async fn removeMember(borrow this, organization: Id, user: Id, by: Id?) -> Result<Change, StoreError> => Err(StoreError.Unavailable);
+
+    async fn invite(borrow this, invitation: Invitation) -> Result<Change, StoreError> => Err(StoreError.Unavailable);
+
+    async fn invitation(borrow this, token: Digest, now: i64) -> Result<Invitation?, StoreError> => Err(StoreError.Unavailable);
+
+    async fn invitationsOf(borrow this, organization: Id, now: i64) -> Result<Vector<Invitation>, StoreError> => Err(StoreError.Unavailable);
+
+    async fn withdrawInvitation(borrow this, organization: Id, email: StringView, by: Id?) -> Result<Change, StoreError> => Err(StoreError.Unavailable);
+
+    async fn acceptInvitation(borrow this, token: Digest, user: Id, now: i64) -> Result<Accepted, StoreError> => Err(StoreError.Unavailable);
+
+    async fn takeTry(borrow this, key: Digest, pace: Pace, now: i64) -> Result<u64, StoreError> => Err(StoreError.Unavailable);
+
+    async fn forgetTries(borrow this, key: Digest) -> Result<void, StoreError> => Err(StoreError.Unavailable);
+
+    async fn record(borrow this, event: Event) -> Result<void, StoreError> => Err(StoreError.Unavailable);
+
+    async fn eventsOf(borrow this, user: Id, limit: u32) -> Result<Vector<Event>, StoreError> => Err(StoreError.Unavailable);
+
+    async fn eventsOfOrganization(borrow this, organization: Id, limit: u32) -> Result<Vector<Event>, StoreError> => Err(StoreError.Unavailable);
+
+    async fn purge(borrow this, now: i64) -> Result<u64, StoreError> => Err(StoreError.Unavailable);
+
+    async fn purgeEvents(borrow this, before: i64) -> Result<u64, StoreError> => Err(StoreError.Unavailable);
+
+}

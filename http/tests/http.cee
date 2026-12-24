@@ -1,0 +1,780 @@
+// The middleware and the routes, over a mock connection and the store in memory.
+import web_core;
+import web_transport;
+import web_http;
+import web_http1;
+import httpserver;
+import ceeauth;
+
+/// A "hash" is the password itself.
+struct FakeHasher {}
+
+impl PasswordHasher for FakeHasher {
+    async fn hash(borrow this, password: StringView) -> Result<String, HashError> =>
+        String.from(password).mapErr((e) => HashError.OutOfMemory);
+
+    async fn verify(borrow this, password: StringView, stored: StringView) -> Result<Checked, HashError> =>
+        Ok(if (password == stored) Checked.Right else Checked.Wrong);
+
+    async fn pretend(borrow this, password: StringView) -> Result<void, HashError> => Ok();
+}
+
+struct Mailbox {
+    mails: Arc<AsyncMutex<Vector<Mail>>>;
+}
+
+impl Mailer for Mailbox {
+    async fn send(borrow this, mail: Mail) {
+        if (await this.mails.get().lock() is Ok(guard)) {
+            var g = guard;
+            let _ = g.data().push(mail);
+        }
+    }
+}
+
+/// The system's clock, and what the test adds to it.
+struct TestTime {
+    ahead: Arc<AtomicU64>;
+}
+
+impl TimeSource for TestTime {
+    @effects()
+    fn now(borrow this) -> i64 => Clock.unixMillis() + truncate<i64>(this.ahead.get().load());
+}
+
+struct St {}
+
+/// Answers who the request is from.
+struct Who {}
+
+impl Handler<St> for Who {
+    async fn handle(
+        borrow this,
+        ctx: borrow mut Context<St>,
+        request: borrow Request,
+        exchange: borrow mut Exchange,
+    ) -> Result<void, HandlerError> {
+        var said = String.create();
+        match (SignedIn.of(ctx)) {
+            Some(who) => { said.append(if (who.recent) "recent" else "in").mapErr((e) => HandlerError.Internal)?; }
+            null => { said.append("nobody").mapErr((e) => HandlerError.Internal)?; }
+        }
+        match (Membership.of(ctx)) {
+            Some(m) => {
+                said.append(match (m.role) {
+                    Role.Owner => " owner",
+                    Role.Admin => " admin",
+                    Role.Member => " member",
+                }).mapErr((e) => HandlerError.Internal)?;
+            }
+            null => {}
+        }
+        return await Reply.text(exchange, Status.ok(), said.view());
+    }
+}
+
+struct World {
+    site: Arc<AuthSite>;
+    app: App<St>;
+    mails: Arc<AsyncMutex<Vector<Mail>>>;
+    ahead: Arc<AtomicU64>;
+    /// The other end of each connection.
+    peer: SocketAddress?;
+}
+
+/// An answer, taken apart.
+struct Answer {
+    status: u32;
+    all: String;
+}
+
+const SITE: StringView = "https://app.example.org";
+const LONG: StringView = "correct horse battery";
+const OTHER: StringView = "another long password";
+
+fn memory(e: AllocError) -> TestFailure => TestFailure.create("out of memory");
+
+fn routed<T>(r: Result<T, RouteError>) -> Result<T, TestFailure> => r.mapErr((e) => TestFailure.create("a route"));
+
+fn kept<T>(r: Result<T, StoreError>) -> Result<T, TestFailure> => r.mapErr((e) => TestFailure.create("the store failed"));
+
+fn guarded(
+    app: borrow mut App<St>,
+    path: StringView,
+    guard: Box<dyn Middleware<St> + Send + Share>,
+) -> Result<void, TestFailure> {
+    let group = routed(app.group(path))?;
+    routed(app.useIn(group, guard))?;
+    for (method in [Method.Get, Method.Post]) {
+        let who: Box<dyn Handler<St> + Send + Share> = Box.create(Who {}).mapErr(memory)?;
+        routed(app.routeIn(group, method, "/{org}", who))?;
+    }
+    return Ok();
+}
+
+fn worldOn(origin: StringView, store: Box<dyn AuthStore + Send + Share>) -> Result<World, TestFailure> =>
+    worldWith(origin, store, "192.0.2.1:4000", false);
+
+fn worldWith(
+    origin: StringView,
+    store: Box<dyn AuthStore + Send + Share>,
+    peer: StringView,
+    proxied: bool,
+) -> Result<World, TestFailure> {
+    let mails = Arc<AsyncMutex<Vector<Mail>>>.create(
+        AsyncMutex<Vector<Mail>>.create(Vector<Mail>.create()).mapErr(memory)?,
+    ).mapErr(memory)?;
+    let ahead = Arc<AtomicU64>.create(AtomicU64.create(0)).mapErr(memory)?;
+    let hasher: Box<dyn PasswordHasher + Send + Share> = Box.create(FakeHasher {}).mapErr(memory)?;
+    let mailer: Box<dyn Mailer + Send + Share> = Box.create(Mailbox { mails: mails.clone() }).mapErr(memory)?;
+    let time: Box<dyn TimeSource + Send + Share> = Box.create(TestTime { ahead: ahead.clone() }).mapErr(memory)?;
+    var settings = AuthSettings.defaults();
+    settings.answerMs = 0;
+    let auth = Auth.withClock(store, hasher, mailer, settings, time);
+    let made = AuthSite.create(auth, origin).mapErr((e) => TestFailure.create("the site"))?;
+    let site = Arc<AuthSite>.create(if (proxied) made.behindProxy() else made).mapErr(memory)?;
+    var limits = Limits.defaults();
+    limits.sendDate = false;
+    var app = routed(App<St>.create(St {}, limits))?;
+    routed(AuthRoutes.mount<St>(mut app, "/auth", site.clone()))?;
+    let load: Box<dyn Middleware<St> + Send + Share> = Box.create(LoadSession.create(site.clone())).mapErr(memory)?;
+    guarded(mut app, "/open", load)?;
+    let login: Box<dyn Middleware<St> + Send + Share> = Box.create(RequireLogin.create(site.clone())).mapErr(memory)?;
+    guarded(mut app, "/in", login)?;
+    let recent: Box<dyn Middleware<St> + Send + Share> =
+        Box.create(RequireRecent.create(site.clone())).mapErr(memory)?;
+    guarded(mut app, "/recent", recent)?;
+    let role = RequireRole.create(site.clone(), "org", Role.Admin).mapErr(memory)?;
+    let admin: Box<dyn Middleware<St> + Send + Share> = Box.create(role).mapErr(memory)?;
+    guarded(mut app, "/org", admin)?;
+    let bare: Box<dyn Handler<St> + Send + Share> = Box.create(Who {}).mapErr(memory)?;
+    routed(app.get("/bare", bare))?;
+    return Ok(World { site: site, app: app, mails: mails, ahead: ahead, peer: SocketAddresses.parse(peer) });
+}
+
+fn world() -> Result<World, TestFailure> {
+    let store: Box<dyn AuthStore + Send + Share> = Box.create(MemoryStore.create().mapErr(memory)?).mapErr(memory)?;
+    return worldOn(SITE, store);
+}
+
+impl World {
+    /// Sends a request as it is written.
+    async fn sent(borrow this, text: StringView) -> Result<Answer, TestFailure> {
+        var conn = MockTransport.create(text.bytes()).mapErr(memory)?;
+        let drain = Drain.create().mapErr((e) => TestFailure.create("a drain"))?;
+        let ctx = ConnectionContext.acceptedNow(1, drain).withAddresses(this.peer, null);
+        match (await web_http1.serve(mut conn, ctx, borrow this.app, this.app.limits())) {
+            Ok() => {}
+            Err(e) => { return Err(TestFailure.create(NetErrors.describe(e))); }
+        }
+        var out = Vector<u8>.create();
+        out.extend(conn.written()).mapErr(memory)?;
+        let all = String.fromUtf8(out).mapErr((e) => TestFailure.create("an answer that is not UTF-8"))?;
+        if (all.length < 12) {
+            return Err(TestFailure.create("no answer"));
+        }
+        let status = all.view().slice(9, 12).parseInt<u32>() ?? 0;
+        return Ok(Answer { status: status, all: all });
+    }
+
+    /// Sends what a page of the site sends: `what` is the method and the path, `cookie` a session's token or "".
+    async fn call(
+        borrow this,
+        what: StringView,
+        cookie: StringView,
+        body: StringView,
+    ) -> Result<Answer, TestFailure> {
+        var fields = String.from("sec-fetch-site: same-origin\r\nuser-agent: a \"browser\"\r\n").mapErr(memory)?;
+        if (cookie.length > 0) {
+            let line = String.format($"cookie: a=b; __Host-session={cookie}\r\n").mapErr(memory)?;
+            fields.append(line.view()).mapErr(memory)?;
+        }
+        if (body.length > 0) {
+            fields.append("content-type: application/json; charset=utf-8\r\n").mapErr(memory)?;
+        }
+        return await this.raw(what, fields.view(), body);
+    }
+
+    async fn raw(borrow this, what: StringView, fields: StringView, body: StringView) -> Result<Answer, TestFailure> {
+        let size = body.length;
+        let text = String.format(
+            $"{what} HTTP/1.1\r\nhost: elsewhere.example\r\n{fields}content-length: {size}\r\n\r\n{body}",
+        ).mapErr(memory)?;
+        return await this.sent(text.view());
+    }
+
+    /// Takes the last mail that was sent; its token, or "".
+    async fn mail(borrow this, kind: MailKind) -> Result<String, TestFailure> {
+        var last: Mail? = null;
+        match (await this.mails.get().lock()) {
+            Ok(guard) => {
+                var g = guard;
+                last = g.data().pop();
+            }
+            Err(_) => { return Err(TestFailure.create("cancelled")); }
+        }
+        let m = last ?? { return Err(TestFailure.create("no mail")); };
+        Check.isTrue(m.kind == kind, "the mail is of another kind")?;
+        match (m.token) {
+            Some(token) => { return Ok(token); }
+            null => { return Ok(String.create()); }
+        }
+    }
+
+    /// Signs `email` up with `LONG` as the password; the session's token.
+    async fn join(borrow this, email: StringView) -> Result<String, TestFailure> {
+        let ask = String.format($"\{\"email\":\"{email}\"\}").mapErr(memory)?;
+        (await this.call("POST /auth/sign-up", "", ask.view())?).is(202)?;
+        let link = await this.mail(MailKind.ChoosePassword)?;
+        let choose = String.format($"\{\"token\":\"{link}\",\"password\":\"{LONG}\"\}").mapErr(memory)?;
+        let answer = await this.call("POST /auth/password", "", choose.view())?;
+        answer.is(200)?;
+        return answer.cookie();
+    }
+
+    async fn login(borrow this, email: StringView, password: StringView) -> Result<Answer, TestFailure> {
+        let body = String.format($"\{\"email\":\"{email}\",\"password\":\"{password}\"\}").mapErr(memory)?;
+        return await this.call("POST /auth/login", "", body.view());
+    }
+}
+
+impl Answer {
+    fn is(borrow this, status: u32) -> Result<void, TestFailure> {
+        if (this.status != status) {
+            return Err(TestFailure.create(this.all.view()));
+        }
+        return Ok();
+    }
+
+    /// Checks the status and the problem's code.
+    fn refused(borrow this, status: u32, code: StringView) -> Result<void, TestFailure> {
+        this.is(status)?;
+        let wanted = String.format($"\"code\":\"{code}\"").mapErr(memory)?;
+        this.has(wanted.view())?;
+        return this.has("content-type: application/problem+json\r\n");
+    }
+
+    fn has(borrow this, part: StringView) -> Result<void, TestFailure> {
+        if (!this.all.view().contains(part)) {
+            let whole = this.all.view();
+            let text = String.format($"no {part} in {whole}").mapErr(memory)?;
+            return Err(TestFailure.create(text.view()));
+        }
+        return Ok();
+    }
+
+    fn lacks(borrow this, part: StringView) -> Result<void, TestFailure> =>
+        Check.isFalse(this.all.view().contains(part), part);
+
+    /// The token of the cookie that is set, whose attributes are checked; the body does not have it.
+    fn cookie(borrow this) -> Result<String, TestFailure> {
+        let start = "set-cookie: __Host-session=";
+        let at = this.all.view().indexOf(start) ?? { return Err(TestFailure.create("no cookie")); };
+        let token = this.all.view().slice(at + start.length, at + start.length + 64);
+        // 30 days, or a second less by the time it is written.
+        let whole = this.all.view().contains("; Path=/; Max-Age=2592000; Secure; HttpOnly; SameSite=Lax\r\n");
+        let less = this.all.view().contains("; Path=/; Max-Age=2591999; Secure; HttpOnly; SameSite=Lax\r\n");
+        Check.isTrue(whole || less, "the cookie's attributes")?;
+        let halves = this.all.view().splitOnce("\r\n\r\n") ?? { return Err(TestFailure.create("no body")); };
+        Check.isFalse(halves.right.contains(token), "a token is in no body")?;
+        this.has("cache-control: no-store\r\n")?;
+        return String.from(token).mapErr(memory);
+    }
+}
+
+// ---- The site
+
+@test
+fn originsAreAsBrowsersWriteThem() -> Result<void, TestFailure> {
+    let good = [
+        "https://app.example.org",
+        "https://app.example.org:8443",
+        "https://xn--mnchen-3ya.example",
+        "https://192.0.2.7",
+        "https://[2001:db8::1]:444",
+        "http://localhost",
+        "http://localhost:8080",
+        "http://127.0.0.1:3000",
+        "http://[::1]:3000",
+    ];
+    for (origin in good) {
+        Check.isTrue(siteAt(origin)? is Ok(_), origin)?;
+    }
+    let bad = [
+        "",
+        "app.example.org",
+        "ftp://app.example.org",
+        "https://",
+        "https://app.example.org/",
+        "https://app.example.org/x",
+        "https://App.example.org",
+        "https://app.example.org:443",
+        "https://app.example.org:",
+        "https://app.example.org:0443",
+        "https://app.example.org:70000",
+        "https://user@app.example.org",
+        "https://a b",
+        "https://münchen.example",
+        "https://[::1",
+        "https://[2001:DB8::1]",
+        "https://[::1]x",
+        "https://[1.2.3.4]",
+        "http://localhost:80",
+        "null",
+        "*",
+    ];
+    for (origin in bad) {
+        Check.isTrue(siteAt(origin)? is Err(SiteError.BadOrigin), origin)?;
+    }
+    for (origin in ["http://app.example.org", "http://localhost.example.org", "http://127.0.0.10", "http://10.0.0.1"]) {
+        Check.isTrue(siteAt(origin)? is Err(SiteError.NotSecure), origin)?;
+    }
+    return Ok();
+}
+
+fn siteAt(origin: StringView) -> Result<Result<AuthSite, SiteError>, TestFailure> {
+    let store: Box<dyn AuthStore + Send + Share> = Box.create(MemoryStore.create().mapErr(memory)?).mapErr(memory)?;
+    let hasher: Box<dyn PasswordHasher + Send + Share> = Box.create(FakeHasher {}).mapErr(memory)?;
+    let mails = Arc<AsyncMutex<Vector<Mail>>>.create(
+        AsyncMutex<Vector<Mail>>.create(Vector<Mail>.create()).mapErr(memory)?,
+    ).mapErr(memory)?;
+    let mailer: Box<dyn Mailer + Send + Share> = Box.create(Mailbox { mails: mails }).mapErr(memory)?;
+    return Ok(AuthSite.create(Auth.create(store, hasher, mailer, AuthSettings.defaults()).mapErr(memory)?, origin));
+}
+
+@test
+fn aLinkHasItsTokenAfterTheHash() -> Result<void, TestFailure> {
+    let link = AuthSite.link(SITE, "/choose", "abc").mapErr(memory)?;
+    return Check.equalText("https://app.example.org/choose#abc", link.view());
+}
+
+@test
+fn whatAClientIsThrottledBy() -> Result<void, TestFailure> {
+    let table = [
+        ["192.0.2.1", "192.0.2.1"],
+        ["2001:db8:1:2:3:4:5:6", "2001:0db8:0001:0002::/64"],
+        ["2001:db8:1:2:ffff::", "2001:0db8:0001:0002::/64"],
+        ["2001:db8:1:3::", "2001:0db8:0001:0003::/64"],
+        ["::ffff:192.0.2.1", "192.0.2.1"],
+        ["::ffff:198.51.100.7", "198.51.100.7"],
+        ["::1", "0000:0000:0000:0000::/64"],
+    ];
+    for (i in 0..table.length) {
+        let key = clientKey(SocketAddresses.parseIp(table[i][0], 5000)).mapErr(memory)?;
+        Check.equalText(table[i][1], key.view())?;
+    }
+    return Check.equalText("", clientKey(null).mapErr(memory)?.view());
+}
+
+@test
+async fn developmentHasACookieWithoutSecure() -> Result<void, TestFailure> {
+    let store: Box<dyn AuthStore + Send + Share> = Box.create(MemoryStore.create().mapErr(memory)?).mapErr(memory)?;
+    let w = worldOn("http://localhost:8080", store)?;
+    (await w.call("POST /auth/sign-up", "", "{\"email\":\"a@example.org\"}")?).is(202)?;
+    let link = await w.mail(MailKind.ChoosePassword)?;
+    let choose = String.format($"\{\"token\":\"{link}\",\"password\":\"{LONG}\"\}").mapErr(memory)?;
+    let answer = await w.call("POST /auth/password", "", choose.view())?;
+    answer.is(200)?;
+    answer.has("set-cookie: session=")?;
+    answer.has("; HttpOnly; SameSite=Lax\r\n")?;
+    return answer.lacks("Secure");
+}
+
+// ---- Other sites
+
+@test
+async fn otherSitesAreRefused() -> Result<void, TestFailure> {
+    let w = world()?;
+    let token = await w.join("a@example.org")?;
+    let cookie = String.format($"cookie: __Host-session={token}\r\n").mapErr(memory)?;
+    // The fields, and whether a request with them that could change something passes with a cookie and without one.
+    let fields = [
+        "sec-fetch-site: same-origin\r\n",
+        "sec-fetch-site: none\r\n",
+        "sec-fetch-site: same-site\r\n",
+        "sec-fetch-site: cross-site\r\n",
+        "sec-fetch-site: \r\n",
+        "sec-fetch-site: cross-site\r\norigin: https://app.example.org\r\n",
+        "sec-fetch-site: same-origin\r\norigin: https://evil.example\r\n",
+        "origin: https://app.example.org\r\n",
+        "origin: https://app.example.org:8443\r\n",
+        "origin: http://app.example.org\r\n",
+        "origin: https://evil.example\r\n",
+        "origin: https://app.example.org.evil.example\r\n",
+        "origin: null\r\n",
+        "referer: https://app.example.org/\r\n",
+        "",
+    ];
+    let withCookie = [true, true, false, false, false, false, true, true, false, false, false, false, false, false, false];
+    let without = [true, true, false, false, false, false, true, true, false, false, false, false, false, true, true];
+    let upgrade = "connection: upgrade\r\nupgrade: websocket\r\n";
+    for (i in 0..fields.length) {
+        let theirs = fields[i];
+        let mine = String.format($"{theirs}{cookie}").mapErr(memory)?;
+        for (path in ["POST /open/x", "POST /auth/logout"]) {
+            // Logging out last, on a session that is not there, so that `token` stays good.
+            if (path == "POST /open/x") {
+                expect(await w.raw(path, mine.view(), "")?, withCookie[i], theirs)?;
+            }
+            expect(await w.raw(path, theirs, "")?, without[i], theirs)?;
+        }
+        // Reading passes from anywhere, unless it opens a WebSocket.
+        expect(await w.raw("GET /open/x", mine.view(), "")?, true, theirs)?;
+        let socket = String.format($"{upgrade}{mine}").mapErr(memory)?;
+        expect(await w.raw("GET /open/x", socket.view(), "")?, withCookie[i], theirs)?;
+    }
+    // Every route that changes something looks.
+    let routes = [
+        "POST /auth/sign-up",
+        "POST /auth/password-reset",
+        "POST /auth/password/check",
+        "POST /auth/password",
+        "POST /auth/login",
+        "POST /auth/logout",
+        "POST /auth/confirm-login",
+        "POST /auth/change-password",
+        "POST /auth/change-email",
+        "POST /auth/confirm-email",
+        "DELETE /auth/sessions",
+        "DELETE /auth/sessions/00000000000000000000000000000000",
+        "POST /in/x",
+        "POST /recent/x",
+        "POST /org/x",
+    ];
+    let evil = String.format($"sec-fetch-site: cross-site\r\n{cookie}").mapErr(memory)?;
+    for (route in routes) {
+        (await w.raw(route, evil.view(), "")?).refused(403, "cross-site")?;
+    }
+    (await w.call("GET /in/x", token.view(), "")?).is(200)?;
+    return Ok();
+}
+
+fn expect(a: Answer, passes: bool, what: StringView) -> Result<void, TestFailure> {
+    if (passes) {
+        return Check.isTrue(a.status == 200 || a.status == 204, what);
+    }
+    a.has("cache-control: no-store\r\n")?;
+    return a.refused(403, "cross-site");
+}
+
+// ---- Middleware
+
+@test
+async fn whoMayPass() -> Result<void, TestFailure> {
+    let w = world()?;
+    (await w.call("GET /bare", "", "")?).has("\r\n\r\nnobody")?;
+    let token = await w.join("a@example.org")?;
+    let t = token.view();
+    // Without middleware nobody is known, whatever the cookie says.
+    (await w.call("GET /bare", t, "")?).has("\r\n\r\nnobody")?;
+
+    let wrong = "0000000000000000000000000000000000000000000000000000000000000000";
+    for (other in ["", wrong, "x"]) {
+        let open = await w.call("GET /open/x", other, "")?;
+        open.is(200)?;
+        open.has("\r\n\r\nnobody")?;
+        open.has("cache-control: no-store\r\n")?;
+        for (path in ["GET /in/x", "POST /in/x", "GET /recent/x", "GET /org/x"]) {
+            let no = await w.call(path, other, "")?;
+            no.refused(401, "log-in")?;
+            no.has("cache-control: no-store\r\n")?;
+            // Another answer may just have set a good one.
+            no.lacks("set-cookie")?;
+        }
+    }
+    for (path in ["GET /open/x", "GET /in/x", "POST /in/x", "GET /recent/x"]) {
+        let yes = await w.call(path, t, "")?;
+        yes.is(200)?;
+        yes.has("\r\n\r\nrecent")?;
+        yes.has("cache-control: no-store\r\n")?;
+    }
+    let _ = w.ahead.get().fetchAdd(truncate<u64>(AuthSettings.defaults().recentMs));
+    (await w.call("GET /in/x", t, "")?).has("\r\n\r\nin")?;
+    (await w.call("GET /recent/x", t, "")?).refused(403, "login-again")?;
+    let answer = await w.call("POST /auth/confirm-login", t, "{\"password\":\"correct horse battery\"}")?;
+    answer.is(200)?;
+    let next = answer.cookie()?;
+    (await w.call("GET /recent/x", next.view(), "")?).is(200)?;
+    return (await w.call("GET /in/x", t, "")?).refused(401, "log-in");
+}
+
+@test
+async fn roles() -> Result<void, TestFailure> {
+    let w = world()?;
+    let store = w.site.get().auth().store();
+    let owner = await w.join("owner@example.org")?;
+    let admin = await w.join("admin@example.org")?;
+    let member = await w.join("member@example.org")?;
+    let other = await w.join("other@example.org")?;
+    let org = Id.fromU64(77);
+    let first = kept(await store.userByEmail("owner@example.org"))? ?? { return Check.fail("the owner is there"); };
+    let made = Organization { id: org, name: String.from("X").mapErr(memory)?, createdAt: 1 };
+    Check.isTrue(kept(await store.createOrganization(made, first.id))?, "an organisation")?;
+    for (email in ["admin@example.org", "member@example.org"]) {
+        let who = kept(await store.userByEmail(email))? ?? { return Check.fail("the user is there"); };
+        let offered = kept(await store.invite(Invitation {
+            token: Digest { bytes: [9u8; 32] },
+            organization: org,
+            email: String.from(email).mapErr(memory)?,
+            role: if (email == "admin@example.org") Role.Admin else Role.Member,
+            invitedBy: null,
+            expiresAt: 5000,
+        }))?;
+        Check.isTrue(offered == Change.Done, "an invitation")?;
+        let joined = kept(await store.acceptInvitation(Digest { bytes: [9u8; 32] }, who.id, 1000))?;
+        Check.isTrue(joined == Accepted.Done(org), "a member")?;
+    }
+    let path = "GET /org/0000000000000000000000000000004d";
+    let mine = await w.call(path, owner.view(), "")?;
+    mine.is(200)?;
+    mine.has("\r\n\r\nrecent owner")?;
+    (await w.call(path, admin.view(), "")?).has("\r\n\r\nrecent admin")?;
+    (await w.call(path, member.view(), "")?).refused(403, "role-too-low")?;
+    // Not a member, no such organisation, and no id: one answer.
+    let stranger = await w.call(path, other.view(), "")?;
+    stranger.refused(404, "not-found")?;
+    let none = await w.call("GET /org/0000000000000000000000000000004e", other.view(), "")?;
+    Check.equalText(stranger.all.view(), none.all.view())?;
+    for (name in ["GET /org/0000000000000000000000000000004D", "GET /org/4d", "GET /org/%30000000000000000000000000000004d"]) {
+        Check.equalText(stranger.all.view(), (await w.call(name, owner.view(), "")?).all.view())?;
+    }
+    return (await w.call(path, "", "")?).refused(401, "log-in");
+}
+
+@test
+async fn aStoreThatFailsLetsNobodyThrough() -> Result<void, TestFailure> {
+    let some = "0000000000000000000000000000000000000000000000000000000000000000";
+    let store: Box<dyn AuthStore + Send + Share> = Box.create(Failing { down: true }).mapErr(memory)?;
+    let w = worldOn(SITE, store)?;
+    for (path in ["GET /open/x", "GET /in/x", "GET /recent/x", "GET /org/x", "GET /auth/session", "GET /auth/sessions"]) {
+        (await w.call(path, some, "")?).refused(503, "unavailable")?;
+    }
+    let out = await w.call("POST /auth/logout", some, "")?;
+    out.refused(503, "unavailable")?;
+    out.lacks("set-cookie")?;
+    (await w.call("POST /auth/sign-up", "", "{\"email\":\"a@example.org\"}")?).refused(503, "unavailable")?;
+    (await w.login("a@example.org", LONG)?).refused(503, "unavailable")?;
+
+    // The session is there, and what comes after it fails.
+    let half: Box<dyn AuthStore + Send + Share> = Box.create(Failing { down: false }).mapErr(memory)?;
+    let v = worldOn(SITE, half)?;
+    (await v.call("GET /in/x", some, "")?).is(200)?;
+    let calls = [
+        "GET /org/0000000000000000000000000000004d",
+        "GET /auth/session",
+        "GET /auth/sessions",
+        "DELETE /auth/sessions",
+        "DELETE /auth/sessions/0000000000000000000000000000004d",
+        "POST /auth/logout",
+    ];
+    for (path in calls) {
+        (await v.call(path, some, "")?).refused(503, "unavailable")?;
+    }
+    return Ok();
+}
+
+// ---- Routes
+
+@test
+async fn aWholeLife() -> Result<void, TestFailure> {
+    let w = world()?;
+    let asked = await w.call("POST /auth/sign-up", "", "{\"email\":\"Kim@Example.org\"}")?;
+    asked.is(202)?;
+    asked.lacks("set-cookie")?;
+    let link = await w.mail(MailKind.ChoosePassword)?;
+    let check = String.format($"\{\"token\":\"{link}\"\}").mapErr(memory)?;
+    (await w.call("POST /auth/password/check", "", check.view())?).has("\r\n\r\n{\"good\":true}")?;
+    let choose = String.format($"\{\"token\":\"{link}\",\"password\":\"{LONG}\"\}").mapErr(memory)?;
+    let chosen = await w.call("POST /auth/password", "", choose.view())?;
+    chosen.is(200)?;
+    let first = chosen.cookie()?;
+    (await w.call("POST /auth/password/check", "", check.view())?).has("\r\n\r\n{\"good\":false}")?;
+    (await w.call("POST /auth/password", "", choose.view())?).refused(400, "bad-link")?;
+
+    let me = await w.call("GET /auth/session", first.view(), "")?;
+    me.is(200)?;
+    me.has("\"email\":\"kim@example.org\",\"emailVerified\":true,")?;
+    me.has("\"recent\":true}")?;
+    me.lacks(first.view())?;
+
+    let second = (await w.login("kim@example.org", LONG)?).cookie()?;
+    let list = await w.call("GET /auth/sessions", second.view(), "")?;
+    list.is(200)?;
+    list.has("\"current\":true,\"device\":\"a \\\"browser\\\"\"")?;
+    list.has("\"current\":false")?;
+    list.lacks(first.view())?;
+    list.lacks(second.view())?;
+    (await w.call("DELETE /auth/sessions", second.view(), "")?).is(204)?;
+    (await w.call("GET /auth/session", first.view(), "")?).refused(401, "log-in")?;
+    (await w.call("GET /auth/session", second.view(), "")?).is(200)?;
+
+    // One session ends another, by the name in the list.
+    let third = (await w.login("kim@example.org", LONG)?).cookie()?;
+    let digest = Digest.of(third.view().bytes());
+    let named = kept(await w.site.get().auth().store().session(digest, Clock.unixMillis()))? ?? {
+        return Check.fail("the third session is there");
+    };
+    let name = named.id.text().mapErr(memory)?;
+    let end = String.format($"DELETE /auth/sessions/{name}").mapErr(memory)?;
+    (await w.call(end.view(), second.view(), "")?).is(204)?;
+    (await w.call(end.view(), second.view(), "")?).refused(404, "not-found")?;
+    (await w.call("DELETE /auth/sessions/x", second.view(), "")?).refused(404, "not-found")?;
+    (await w.call("GET /auth/session", third.view(), "")?).refused(401, "log-in")?;
+
+    let change = "{\"present\":\"correct horse battery\",\"password\":\"another long password\"}";
+    let changed = await w.call("POST /auth/change-password", second.view(), change)?;
+    changed.is(200)?;
+    let fourth = changed.cookie()?;
+    let _ = await w.mail(MailKind.PasswordChanged)?;
+    (await w.call("GET /auth/session", second.view(), "")?).refused(401, "log-in")?;
+    (await w.call("POST /auth/change-password", fourth.view(), change)?).refused(403, "refused")?;
+    (await w.login("kim@example.org", LONG)?).refused(401, "refused")?;
+
+    (await w.call("POST /auth/change-email", fourth.view(), "{\"email\":\"kim@example.net\"}")?).is(202)?;
+    let mailed = await w.mail(MailKind.VerifyEmail)?;
+    let verify = String.format($"\{\"token\":\"{mailed}\"\}").mapErr(memory)?;
+    (await w.call("POST /auth/confirm-email", "", verify.view())?).refused(401, "log-in")?;
+    (await w.call("POST /auth/confirm-email", fourth.view(), verify.view())?).is(204)?;
+    (await w.call("POST /auth/confirm-email", fourth.view(), verify.view())?).refused(400, "bad-link")?;
+    (await w.call("GET /auth/session", fourth.view(), "")?).has("kim@example.net")?;
+
+    let out = await w.call("POST /auth/logout", fourth.view(), "")?;
+    out.is(204)?;
+    out.has("set-cookie: __Host-session=; Path=/; Max-Age=0; Secure; HttpOnly; SameSite=Lax\r\n")?;
+    (await w.call("GET /auth/session", fourth.view(), "")?).refused(401, "log-in")?;
+    return (await w.call("POST /auth/logout", "", "")?).is(204);
+}
+
+/// Nobody can log out of the session that a browser had before, so logging in ends it.
+@test
+async fn loggingInEndsTheSessionBefore() -> Result<void, TestFailure> {
+    let w = world()?;
+    let first = await w.join("a@example.org")?;
+    let body = "{\"email\":\"a@example.org\",\"password\":\"correct horse battery\"}";
+    let second = (await w.call("POST /auth/login", first.view(), body)?).cookie()?;
+    (await w.call("GET /auth/session", first.view(), "")?).refused(401, "log-in")?;
+    // One that is refused ends nothing.
+    let wrong = "{\"email\":\"a@example.org\",\"password\":\"wrong\"}";
+    (await w.call("POST /auth/login", second.view(), wrong)?).refused(401, "refused")?;
+    return (await w.call("GET /auth/session", second.view(), "")?).is(200);
+}
+
+/// Whether there is an account cannot be told from any byte of an answer.
+@test
+async fn answersDoNotTellWhoHasAnAccount() -> Result<void, TestFailure> {
+    let w = world()?;
+    let _ = await w.join("a@example.org")?;
+    for (path in ["POST /auth/sign-up", "POST /auth/password-reset"]) {
+        let with = await w.call(path, "", "{\"email\":\"a@example.org\"}")?;
+        let without = await w.call(path, "", "{\"email\":\"b@example.org\"}")?;
+        with.is(202)?;
+        Check.equalText(with.all.view(), without.all.view())?;
+    }
+    let wrong = await w.login("a@example.org", "wrong")?;
+    wrong.refused(401, "refused")?;
+    Check.equalText(wrong.all.view(), (await w.login("c@example.org", LONG)?).all.view())?;
+    return Check.equalText(wrong.all.view(), (await w.login("no address", LONG)?).all.view());
+}
+
+@test
+async fn whatIsWrongIsSaid() -> Result<void, TestFailure> {
+    let w = world()?;
+    let token = await w.join("a@example.org")?;
+    let _ = await w.join("b@example.org")?;
+    let t = token.view();
+    (await w.call("POST /auth/sign-up", "", "{\"email\":\"nobody\"}")?).refused(400, "bad-address")?;
+    (await w.call("POST /auth/sign-up", "", "{\"mail\":\"a@example.org\"}")?).refused(400, "bad-request")?;
+    (await w.call("POST /auth/sign-up", "", "{\"email\":7}")?).refused(400, "bad-request")?;
+    (await w.call("POST /auth/sign-up", "", "[\"email\"]")?).refused(400, "bad-request")?;
+    (await w.call("POST /auth/sign-up", "", "{\"email\":")?).refused(400, "bad-request")?;
+    (await w.call("POST /auth/sign-up", "", "")?).refused(415, "bad-request")?;
+    let form = "sec-fetch-site: same-origin\r\ncontent-type: application/x-www-form-urlencoded\r\n";
+    (await w.raw("POST /auth/sign-up", form, "email=a@example.org")?).refused(415, "bad-request")?;
+
+    let short = "{\"present\":\"correct horse battery\",\"password\":\"short\"}";
+    (await w.call("POST /auth/change-password", t, short)?).refused(400, "too-short")?;
+    var long = String.create();
+    for (i in 0..1025usize) {
+        long.append("a").mapErr(memory)?;
+    }
+    let tooLong = String.format($"\{\"present\":\"{LONG}\",\"password\":\"{long}\"\}").mapErr(memory)?;
+    (await w.call("POST /auth/change-password", t, tooLong.view())?).refused(400, "too-long")?;
+    // The longest password there is, with every character escaped, is not too long for a body.
+    var escaped = String.create();
+    for (i in 0..1024usize) {
+        escaped.append("\\u0061").mapErr(memory)?;
+    }
+    let most = String.format($"\{\"present\":\"{LONG}\",\"password\":\"{escaped}\"\}").mapErr(memory)?;
+    let changed = await w.call("POST /auth/change-password", t, most.view())?;
+    changed.is(200)?;
+    let next = changed.cookie()?;
+    var huge = String.from("{\"email\":\"").mapErr(memory)?;
+    for (i in 0..8192usize) {
+        huge.append("a").mapErr(memory)?;
+    }
+    (await w.call("POST /auth/sign-up", "", huge.view())?).refused(413, "bad-request")?;
+
+    // An address that somebody takes while the mail is on its way.
+    (await w.call("POST /auth/change-email", next.view(), "{\"email\":\"new@example.org\"}")?).is(202)?;
+    let link = await w.mail(MailKind.VerifyEmail)?;
+    let _ = await w.join("new@example.org")?;
+    let verify = String.format($"\{\"token\":\"{link}\"\}").mapErr(memory)?;
+    (await w.call("POST /auth/confirm-email", next.view(), verify.view())?).refused(409, "taken")?;
+
+    let _ = w.ahead.get().fetchAdd(truncate<u64>(AuthSettings.defaults().recentMs));
+    (await w.call("POST /auth/change-email", next.view(), "{\"email\":\"c@example.org\"}")?).refused(403, "login-again")?;
+    return (await w.call("POST /auth/confirm-login", next.view(), "{\"password\":\"no\"}")?).refused(403, "refused");
+}
+
+@test
+async fn tooManyTriesAreToldToWait() -> Result<void, TestFailure> {
+    let w = world()?;
+    for (i in 0..1000u32) {
+        let answer = await w.login("a@example.org", "wrong")?;
+        if (answer.status != 401) {
+            Check.isTrue(i > 0, "the first try is looked at")?;
+            answer.has("retry-after: ")?;
+            answer.lacks("retry-after: 0\r\n")?;
+            return answer.refused(429, "too-many");
+        }
+    }
+    return Check.fail("tries are counted");
+}
+
+/// Tries to log in from `from`, as a proxy tells it, each time to another account.
+async fn attempt(w: borrow World, from: StringView, n: u32) -> Result<u32, TestFailure> {
+    let fields = String.format(
+        $"sec-fetch-site: same-origin\r\ncontent-type: application/json\r\nx-forwarded-for: 203.0.113.9, {from}\r\n",
+    ).mapErr(memory)?;
+    let body = String.format($"\{\"email\":\"u{n}@example.org\",\"password\":\"x\"\}").mapErr(memory)?;
+    return Ok((await w.raw("POST /auth/login", fields.view(), body.view())?).status);
+}
+
+/// How many tries `from` has at once, up to 200.
+async fn triesOf(w: borrow World, from: StringView, first: u32) -> Result<u32, TestFailure> {
+    for (i in 0..200u32) {
+        if (await attempt(w, from, first + i)? == 429) {
+            return Ok(i);
+        }
+    }
+    return Ok(200);
+}
+
+@test
+async fn clientsAreToldApartBehindAProxy() -> Result<void, TestFailure> {
+    // The proxy of this machine is believed, when the site says that there is one.
+    let first: Box<dyn AuthStore + Send + Share> = Box.create(MemoryStore.create().mapErr(memory)?).mapErr(memory)?;
+    let behind = worldWith(SITE, first, "127.0.0.1:4000", true)?;
+    let burst = AuthSettings.defaults().loginsByAddress.burst as u32;
+    Check.equalU64(burst as u64, await triesOf(borrow behind, "198.51.100.1", 0)? as u64)?;
+    Check.equalU64(burst as u64, await triesOf(borrow behind, "198.51.100.2", 1000)? as u64)?;
+    // Otherwise the field is only what a client wrote.
+    let second: Box<dyn AuthStore + Send + Share> = Box.create(MemoryStore.create().mapErr(memory)?).mapErr(memory)?;
+    let alone = worldWith(SITE, second, "127.0.0.1:4000", false)?;
+    Check.equalU64(burst as u64, await triesOf(borrow alone, "198.51.100.1", 0)? as u64)?;
+    Check.equalU64(0, await triesOf(borrow alone, "198.51.100.2", 1000)? as u64)?;
+    let third: Box<dyn AuthStore + Send + Share> = Box.create(MemoryStore.create().mapErr(memory)?).mapErr(memory)?;
+    let direct = worldWith(SITE, third, "192.0.2.1:4000", true)?;
+    Check.equalU64(burst as u64, await triesOf(borrow direct, "198.51.100.1", 0)? as u64)?;
+    return Check.equalU64(0, await triesOf(borrow direct, "198.51.100.2", 1000)? as u64);
+}

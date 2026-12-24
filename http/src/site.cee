@@ -1,0 +1,230 @@
+// The site: its origin, its cookie, and which requests come from its own pages.
+import web_core;
+import web_http;
+import httpserver;
+import ceeauth;
+
+/// Why a site could not be made.
+@derive(Equal)
+public enum SiteError {
+    /// It is not an origin as browsers write one: `https://app.example.org`, or with a port that is not the usual one.
+    /// Nothing comes after it, not even a `/`; letters are small, and a name with others is in its `xn--` form.
+    BadOrigin,
+    /// `http` is for this machine only: `localhost`, `127.0.0.1` and `[::1]`.
+    NotSecure,
+    OutOfMemory,
+}
+
+/// An `Auth` and the site that it logs in to, for the middleware and the routes.
+public struct AuthSite {
+    private flows: Auth;
+    private origin: String;
+    private secure: bool;
+    private proxied: bool;
+}
+
+impl AuthSite {
+    /// The site whose pages users see at `origin`. Everything that depends on where the site is comes from this and not
+    /// from a request, whose `Host` is whatever its sender wrote.
+    public fn create(auth: Auth, origin: StringView) -> Result<AuthSite, SiteError> {
+        let secure = origin.startsWith("https://");
+        if (!secure && !origin.startsWith("http://")) {
+            return Err(SiteError.BadOrigin);
+        }
+        let place = origin.sliceFrom(if (secure) 8 else 7);
+        if (!isPlace(place, if (secure) "443" else "80")) {
+            return Err(SiteError.BadOrigin);
+        }
+        if (!secure && !isLocal(place)) {
+            return Err(SiteError.NotSecure);
+        }
+        return Ok(AuthSite {
+            flows: auth,
+            origin: String.from(origin).mapErr((e) => SiteError.OutOfMemory)?,
+            secure: secure,
+            proxied: false,
+        });
+    }
+
+    /// The site behind a reverse proxy on this machine, which adds each client's address to `X-Forwarded-For`
+    /// (httpserver's `ClientAddress.behindProxy`). Without this, all of a proxy's clients are throttled as one.
+    public fn behindProxy(this) -> AuthSite {
+        var site = this;
+        site.proxied = true;
+        return site;
+    }
+
+    /// The flows.
+    public fn auth(borrow this) -> borrow Auth => borrow this.flows;
+
+    /// The link to `path` (`/choose-password`) of the site at `origin`, for a mail, with its token after a `#`: a browser
+    /// sends that part to nobody, so it is in no log and no `Referer`. The page there reads it and sends it by `POST`.
+    /// It needs no site, because a `Mailer` is made before there is one.
+    public fn link(origin: StringView, path: StringView, token: StringView) -> Result<String, AllocError> {
+        var out = String.from(origin)?;
+        out.append(path)?;
+        out.append("#")?;
+        out.append(token)?;
+        return Ok(out);
+    }
+
+    /// Who sends `request` on `connection`, for the flows.
+    public fn client(
+        borrow this,
+        connection: borrow ConnectionContext,
+        request: borrow Request,
+    ) -> Result<Client, AllocError> {
+        let peer = connection.peerAddress();
+        let from = if (this.proxied) ClientAddress.behindProxy(peer, request) else peer;
+        let agent = StringView.fromUtf8(request.headers().get(HeaderName.UserAgent) ?? "".bytes()) ?? "";
+        return Ok(Client { address: clientKey(from)?, device: String.from(agent)? });
+    }
+
+    /// The cookie's name. Browsers take `__Host-` only from the host itself, over TLS and for its every path, so that no
+    /// subdomain can set one that is sent here.
+    fn cookieName(borrow this) -> StringView => if (this.secure) "__Host-session" else "session";
+
+    /// The token in the request's cookie; empty when there is none.
+    fn token<region r>(borrow this, request: borrow(r) Request<r>) -> StringView<r> {
+        let value = Cookies.get(request, this.cookieName()) ?? { return ""; };
+        return StringView.fromUtf8(value) ?? "";
+    }
+
+    fn setCookie(
+        borrow this,
+        exchange: borrow mut Exchange,
+        token: StringView,
+        seconds: u32,
+    ) -> Result<void, HandlerError> {
+        // `Lax` and not `Strict`: whoever follows a link from a mail is still logged in.
+        var cookie = SetCookie.create(this.cookieName(), token.bytes()).withMaxAge(seconds);
+        if (this.secure) {
+            cookie = cookie.withSecure();
+        }
+        return cookie.write(exchange);
+    }
+
+    /// Gives the browser the session of `login`.
+    fn admit(borrow this, exchange: borrow mut Exchange, login: borrow Login) -> Result<void, HandlerError> {
+        let left = (login.session.expiresAt - Clock.unixMillis()) / 1000;
+        return this.setCookie(exchange, login.token.view(), saturatingTruncate<u32>(left));
+    }
+
+    /// Whether `request` may be another site's doing. A browser sends this site's cookie also with requests that pages of
+    /// others make it send, so what could change something, or opens a WebSocket, has to come from here.
+    fn suspect(borrow this, request: borrow Request) -> bool {
+        let reads = match (request.method()) {
+            Method.Get => true,
+            Method.Head => true,
+            Method.Options => true,
+            _ => false,
+        };
+        let fields = request.headers();
+        if (reads && !fields.hasToken(HeaderName.Upgrade, "websocket")) {
+            return false;
+        }
+        match (fields.getNamed("sec-fetch-site")) {
+            Some(site) => { return site != "same-origin".bytes() && site != "none".bytes(); }
+            null => {}
+        }
+        match (fields.getNamed("origin")) {
+            Some(origin) => { return origin != this.origin.view().bytes(); }
+            null => {}
+        }
+        // No browser of these days. Without a cookie there is nothing to abuse.
+        return Cookies.get(request, this.cookieName()).isSome();
+    }
+}
+
+/// Whether `place` is a host, and a port that is not `usual`, as they are in an `Origin`.
+fn isPlace(place: StringView, usual: StringView) -> bool {
+    var host = place;
+    if (place.startsWith("[")) {
+        let end = place.indexOf("]") ?? { return false; };
+        match (SocketAddresses.parseIp(place.slice(1, end), 0)) {
+            Some(SocketAddress.V6(_, _, 0)) => {}
+            _ => { return false; }
+        }
+        for (b in place.slice(1, end).bytes()) {
+            if (b >= 65 && b <= 90) {
+                return false;
+            }
+        }
+        if (end + 1 == place.length) {
+            return true;
+        }
+        return place.byteAt(end + 1) == 58 && isPort(place.sliceFrom(end + 2), usual);
+    }
+    match (place.indexOf(":")) {
+        Some(at) => {
+            if (!isPort(place.sliceFrom(at + 1), usual)) {
+                return false;
+            }
+            host = place.sliceTo(at);
+        }
+        null => {}
+    }
+    if (host.length == 0) {
+        return false;
+    }
+    for (b in host.bytes()) {
+        let fits = (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 45 || b == 46;
+        if (!fits) {
+            return false;
+        }
+    }
+    return true;
+}
+
+fn isPort(text: StringView, usual: StringView) -> bool {
+    if (text.length == 0 || text.length > 5 || text.byteAt(0) == 48 || text == usual) {
+        return false;
+    }
+    let n = Ascii.parseDecimal(text.bytes()) ?? { return false; };
+    return n <= 65535;
+}
+
+fn isLocal(place: StringView) -> bool {
+    for (host in ["localhost", "127.0.0.1", "[::1]"]) {
+        if (place == host || (place.startsWith(host) && place.byteAt(host.length) == 58)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/// What a client is throttled by: its IPv4 address, or the first half of its IPv6 one, since whoever has one of those
+/// has all the others that begin alike. Empty when it is not known.
+fn clientKey(address: SocketAddress?) -> Result<String, AllocError> {
+    let from = address ?? { return Ok(String.create()); };
+    match (from) {
+        SocketAddress.V4(b, _) => { return dotted(b[..]); }
+        SocketAddress.V6(b, _, _) => {
+            // `::ffff:a.b.c.d` is an IPv4 client of a server that listens for both. Cut in half, all would be one.
+            if (isMapped(b[..])) {
+                return dotted(b[12..16]);
+            }
+            var out = String.create();
+            for (i in 0..4usize) {
+                out.appendHex(b[2 * i] as u64 * 256 + b[2 * i + 1] as u64, 4, false)?;
+                out.append(":")?;
+            }
+            out.append(":/64")?;
+            return Ok(out);
+        }
+    }
+}
+
+fn isMapped(b: Slice<u8>) -> bool {
+    for (i in 0..10usize) {
+        if (b[i] != 0) {
+            return false;
+        }
+    }
+    return b[10] == 255 && b[11] == 255;
+}
+
+fn dotted(b: Slice<u8>) -> Result<String, AllocError> {
+    let (p, q, r, s) = (b[0], b[1], b[2], b[3]);
+    return String.format($"{p}.{q}.{r}.{s}");
+}

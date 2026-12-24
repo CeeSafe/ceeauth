@@ -21,6 +21,32 @@ impl Id {
         ByteOrder.writeU64BE(mut bytes[..], 8, n);
         return Id { bytes: bytes };
     }
+
+    /// The id as text, for a URL or a JSON value: 32 hexadecimal digits, in lower case.
+    public fn text(borrow this) -> Result<String, AllocError> {
+        var out = String.withCapacity(32)?;
+        for (b in this.bytes[..]) {
+            out.appendHex(b as u64, 2, false)?;
+        }
+        return Ok(out);
+    }
+
+    /// The id that `text` is the text of, or null. Only what `text` writes is one, so that an id has one spelling.
+    public fn parse(text: StringView) -> Id? {
+        if (text.length != 32) {
+            return null;
+        }
+        var bytes = [0u8; 16];
+        for (i in 0..32usize) {
+            let c = text.byteAt(i);
+            let digit = if (c >= 48 && c <= 57) c - 48 else if (c >= 97 && c <= 102) c - 87 else 16;
+            if (digit > 15) {
+                return null;
+            }
+            bytes[i / 2] = bytes[i / 2] * 16 + digit;
+        }
+        return Some(Id { bytes: bytes });
+    }
 }
 
 /// The SHA-256 of a secret the client holds (a session's token, a reset link's), or of a throttle's key. A store is
