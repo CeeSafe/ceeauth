@@ -1,7 +1,6 @@
 # ceeauth ADR 0004 — HTTP, and stores that keep things
 
-- Status: accepted by the owner 2026-12-24, with the first answer to each question in §6. Built, as §7 says, but for
-  PostgreSQL.
+- Status: accepted by the owner 2026-12-24, with the first answer to each question in §6. Built, as §7 says.
 - Scope: phase 2 of decision 0001: `ceeauth_http`, `ceeauth_sqlite`, `ceeauth_postgres`.
 
 ## 1 Context
@@ -200,7 +199,7 @@ The first answer to each is what §2 describes. The owner accepted all four on 2
 
 ## 7 As built
 
-`ceeauth_sqlite`, `ceeauth_http`, the example and `purgeEvents` are there. `ceeauth_postgres` is not.
+All of it is there: `ceeauth_sqlite`, `ceeauth_postgres`, `ceeauth_http`, the example and `purgeEvents`.
 
 **What is not as §2 has it:**
 
@@ -209,6 +208,33 @@ The first answer to each is what §2 describes. The owner accepted all four on 2
   single process. A store gives up after 5 seconds of another process's writing, with `Unavailable`.
 - **The engine reads `STRICT` and does not keep to it**: it puts text in an `INTEGER` column. So every column also has a
   `CHECK` of its type. The original SQLite would refuse such a value by itself.
+- **PostgreSQL's transactions are tried ten times and not five, and read by the indexes** (`enable_seqscan = off` for
+  that transaction). In a small table the server prefers to read all of it, and whoever has read a whole table is in the
+  way of everybody who writes to it. Six processes with eight tasks each, one operation in four a new password, 200
+  people, 4 seconds:
+
+  | Reads | Tries | Went through | Given up on |
+  |---|---|---|---|
+  | as the server likes | 1 | 2247 | 3060 |
+  | | 5 | 1469 | 14 |
+  | | 10 | 2654 | 1 |
+  | by the indexes | 1 | 2734 | 1497 |
+  | | 5 | 3050 | 2 |
+  | | 10 | 4824 | 0 |
+
+  Other programs were busy on the machine at the time, so the numbers that went through say little. Ten tries are no
+  promise: a longer run gave up on 1 of 8300. That is a load to provoke it. Whoever gets `Unavailable` there finds nothing
+  changed, and can try again.
+- **`takeTry` is two statements in PostgreSQL:** it reads, and writes only if nobody wrote in between. `Throttle` keeps
+  the arithmetic to itself that way, and a try that is refused, as nearly all of an attack's are, writes nothing. It starts
+  again no more often than there are tries to take.
+- Whether to trust the network is `Trust`, which `PostgresStore.migrate` and `open` both ask for. `localhost`,
+  `127.0.0.1` and `::1` need no certificate.
+- Ids are `uuid`s in PostgreSQL, so that the application's tables can refer to them, and a database that is not in UTF-8 is
+  refused. It cannot keep a U+0000, which ceeauth's own texts never have: an organisation's name with one is `Corrupt`.
+- A question that finds its connection gone is asked again on another, and so is a transaction that was not being
+  committed. A change of one statement is not, since it may have been done: after a restart of the database some of
+  those are `Unavailable`.
 - `AuthSite.link` takes the origin and needs no site, because a `Mailer` is made before there is one.
 - `/confirm-login` and `/change-password` answer a wrong password with 403 and not 401: the user is logged in, and a page
   that takes 401 for the end of the session would be wrong.
@@ -224,13 +250,15 @@ The first answer to each is what §2 describes. The owner accepted all four on 2
 |---|---|
 | Both rules of §2.7 that a database can get wrong | two rules more in `ceeauth_conformance`, 26 in all |
 | `SqliteStore` | the suite, one task and four threads; the tables' own checks; older, newer and half-made schemas; a writer that does not finish; one test with every allocation failing in turn (200 of them) and every wait cancelled |
-| Several processes | `tools/sqlite_race.py`: six processes, 200 rounds, one winner of each address, session and token; 100 writers killed; the files then read by the original SQLite |
+| `PostgresStore` | the suite, one task and four threads, also in a database with a collation that takes `a` for `A` and other settings turned round; the tables' own checks; older, newer and half-made schemas; a user who may only change rows; a row that is locked; connections that the server ends; 64 people at once; the same sweeps (200 and 121) |
+| Several processes | `tools/store_race.py`, for each store: six processes, 200 rounds, one winner of each address, session and token; 100 writers killed; the files then read by the original SQLite, the tables by `psql` |
 | `ceeauth_http` | every row of the tables in §2.3 to §2.5, over a mock connection |
 | A real browser | `tools/browser.mjs`: Chrome without a window goes through every flow of the example over HTTPS, and pages of a sibling subdomain and of another site try forms, scripts, WebSockets and setting the cookie |
 | The tests | `tools/mutate.py` breaks each of these too |
 
-httpserver builds on Linux and macOS only, so `ceeauth_http` and the example were tested on Ubuntu; `ceeauth_sqlite` on
-Ubuntu and Windows, but `sqlite_race.py` and the failing allocations on Windows only. **Not tested:** macOS; browsers
-other than Chrome; a power cut.
+httpserver builds on Linux and macOS only, so `ceeauth_http` and the example were tested on Ubuntu; `ceeauth_sqlite` and
+`ceeauth_postgres` on Ubuntu and Windows, but `store_race.py` and the sweeps on Windows only. The server was PostgreSQL
+18.7. **Not tested:** another version of PostgreSQL; TLS to it; a pooler such as PgBouncer; `ceeauth_postgres` under
+`ceeauth_http`; macOS; browsers other than Chrome; a power cut.
 
 `ClientAddress` (§2.6) came into httpserver with its pull request 7.

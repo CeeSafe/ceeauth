@@ -1,0 +1,349 @@
+// The store.
+import ceeauth;
+import postgres.PgConfig;
+import postgres.PgConnection;
+import postgres.PgPool;
+import postgres.PgServerError;
+
+/// A store in a PostgreSQL database, which any number of processes and machines may share.
+///
+/// ```ceesafe
+/// let config = PgConfig.parse("postgres://app:…@db.example.org/app?sslmode=verify-full")?;
+/// await PostgresStore.migrate(borrow config, Trust.Certificate)?;     // when the program is installed or updated
+/// let store = await PostgresStore.open(config, 10, Trust.Certificate)?;
+/// ```
+///
+/// The tables, all named `ceeauth_…`, may be in the application's own database, in the first schema of its
+/// `search_path`. An id is a `uuid`, which the application's tables can refer to.
+///
+/// What reads and then writes is a `SERIALIZABLE` transaction, whatever the database's default is. When others get in its
+/// way it is tried again, so it may take longer than it looks.
+///
+/// PostgreSQL keeps no text with a U+0000 in it. ceeauth's own never has one; an organisation's name that does is
+/// `Corrupt`, and nothing is stored.
+public struct PostgresStore {
+    private pool: PgPool;
+}
+
+impl PostgresStore {
+    /// Makes the tables in the database of `config`, or brings them up to date: all of it, or nothing. It is safe to
+    /// call in several programs at once and when there is nothing to do. `open` never does any of this, and its user
+    /// needs no right to: to read and change the rows of the tables is enough.
+    public async fn migrate(config: borrow PgConfig, trust: Trust) -> Result<void, OpenError> {
+        trusted(config, trust)?;
+        var said = PgServerError.create();
+        match (await PgConnection.connectReporting(config, mut said)) {
+            Ok(connection) => {
+                var c = connection;
+                return await migrated(mut c);
+            }
+            Err(e) => { return Err(unopened(e, borrow said)); }
+        }
+    }
+
+    /// The store in the database of `config`, with at most `connections` to it at once from this process. The tables
+    /// that this program knows must be there.
+    public async fn open(config: PgConfig, connections: u32, trust: Trust) -> Result<PostgresStore, OpenError> {
+        trusted(borrow config, trust)?;
+        var said = PgServerError.create();
+        let pool = PgPool.create(config, connections as usize).mapErr((e) => OpenError.OutOfMemory)?;
+        match (await pool.acquireReporting(mut said)) {
+            Ok(lease) => {
+                var l = lease;
+                await known(l.connection())?;
+            }
+            Err(e) => { return Err(unopened(e, borrow said)); }
+        }
+        return Ok(PostgresStore { pool: pool });
+    }
+}
+
+impl AuthStore for PostgresStore {
+    async fn createUser(borrow this, user: User) -> Result<Created, StoreError> {
+        return await asked<Created>(borrow this.pool, Kind.Whole, async (c) => await createUser(c, borrow user));
+    }
+
+    async fn userById(borrow this, id: Id) -> Result<User?, StoreError> {
+        return await asked<User?>(borrow this.pool, Kind.Reading, async (c) => await userById(c, id));
+    }
+
+    async fn userByEmail(borrow this, email: StringView) -> Result<User?, StoreError> {
+        return await asked<User?>(borrow this.pool, Kind.Reading, async (c) => await userByEmail(c, email));
+    }
+
+    async fn setPassword(
+        borrow this,
+        user: Id,
+        epoch: u64,
+        passwordHash: StringView,
+        keep: Digest?,
+    ) -> Result<bool, StoreError> {
+        return await asked<bool>(
+            borrow this.pool,
+            Kind.Whole,
+            async (c) => await setPassword(c, user, epoch, passwordHash, keep),
+        );
+    }
+
+    async fn upgradePasswordHash(borrow this, user: Id, old: StringView, new: StringView) -> Result<bool, StoreError> {
+        return await asked<bool>(borrow this.pool, Kind.Single, async (c) => Ok(await run(
+            c,
+            "UPDATE ceeauth_users SET password_hash = $3 WHERE id = $1 AND password_hash = $2",
+            Args.none().id(user)?.text(old)?.text(new)?,
+        )? > 0));
+    }
+
+    async fn setDisabled(borrow this, user: Id, disabled: bool) -> Result<bool, StoreError> {
+        return await asked<bool>(borrow this.pool, Kind.Whole, async (c) => await setDisabled(c, user, disabled));
+    }
+
+    async fn deleteUser(borrow this, user: Id) -> Result<Change, StoreError> {
+        return await asked<Change>(borrow this.pool, Kind.Whole, async (c) => await deleteUser(c, user));
+    }
+
+    async fn createSession(borrow this, session: Session, epoch: u64) -> Result<bool, StoreError> {
+        return await asked<bool>(
+            borrow this.pool,
+            Kind.Whole,
+            async (c) => await createSession(c, borrow session, epoch),
+        );
+    }
+
+    async fn session(borrow this, token: Digest, now: i64) -> Result<Session?, StoreError> {
+        return await asked<Session?>(borrow this.pool, Kind.Reading, async (c) => await liveSession(c, token, now));
+    }
+
+    async fn touchSession(borrow this, token: Digest, now: i64, idleUntil: i64) -> Result<bool, StoreError> {
+        return await asked<bool>(borrow this.pool, Kind.Single, async (c) => Ok(await run(
+            c,
+            "UPDATE ceeauth_sessions SET seen_at = greatest(seen_at, $2), idle_until = greatest(idle_until, $3) WHERE token = $1 AND $2 < idle_until AND $2 < expires_at",
+            Args.none().digest(token)?.integer(now)?.integer(idleUntil)?,
+        )? > 0));
+    }
+
+    async fn renewSession(borrow this, token: Digest, next: Digest, now: i64) -> Result<bool, StoreError> {
+        return await asked<bool>(borrow this.pool, Kind.Single, async (c) => Ok(await run(
+            c,
+            "UPDATE ceeauth_sessions SET token = $2, authenticated_at = $3 WHERE token = $1 AND $3 < idle_until AND $3 < expires_at",
+            Args.none().digest(token)?.digest(next)?.integer(now)?,
+        )? > 0));
+    }
+
+    async fn endSession(borrow this, token: Digest) -> Result<bool, StoreError> {
+        return await asked<bool>(
+            borrow this.pool,
+            Kind.Single,
+            async (c) => Ok(
+                await run(c, "DELETE FROM ceeauth_sessions WHERE token = $1", Args.none().digest(token)?)? > 0,
+            ),
+        );
+    }
+
+    async fn endSessionOf(borrow this, user: Id, session: Id) -> Result<bool, StoreError> {
+        return await asked<bool>(borrow this.pool, Kind.Single, async (c) => Ok(await run(
+            c,
+            "DELETE FROM ceeauth_sessions WHERE id = $1 AND user_id = $2",
+            Args.none().id(session)?.id(user)?,
+        )? > 0));
+    }
+
+    async fn endSessions(borrow this, user: Id, keep: Digest?) -> Result<u64, StoreError> {
+        return await asked<u64>(borrow this.pool, Kind.Single, async (c) => await dropSessions(c, user, keep));
+    }
+
+    async fn sessionsOf(borrow this, user: Id, now: i64) -> Result<Vector<Session>, StoreError> {
+        return await asked<Vector<Session>>(
+            borrow this.pool,
+            Kind.Reading,
+            async (c) => await sessionsOf(c, user, now),
+        );
+    }
+
+    async fn putToken(borrow this, token: OneTimeToken) -> Result<bool, StoreError> {
+        return await asked<bool>(borrow this.pool, Kind.Whole, async (c) => await putToken(c, borrow token));
+    }
+
+    async fn tokenOwner(borrow this, token: Digest, purpose: Purpose, now: i64) -> Result<Id?, StoreError> {
+        return await asked<Id?>(borrow this.pool, Kind.Reading, async (c) => await tokenOwner(c, token, purpose, now));
+    }
+
+    async fn verifyEmail(borrow this, token: Digest, now: i64) -> Result<Verified, StoreError> {
+        return await asked<Verified>(borrow this.pool, Kind.Whole, async (c) => await verifyEmail(c, token, now));
+    }
+
+    async fn resetPassword(borrow this, token: Digest, passwordHash: StringView, now: i64) -> Result<Id?, StoreError> {
+        return await asked<Id?>(
+            borrow this.pool,
+            Kind.Whole,
+            async (c) => await resetPassword(c, token, passwordHash, now),
+        );
+    }
+
+    async fn createOrganization(borrow this, organization: Organization, owner: Id) -> Result<bool, StoreError> {
+        return await asked<bool>(
+            borrow this.pool,
+            Kind.Whole,
+            async (c) => await createOrganization(c, borrow organization, owner),
+        );
+    }
+
+    async fn organization(borrow this, id: Id) -> Result<Organization?, StoreError> {
+        return await asked<Organization?>(borrow this.pool, Kind.Reading, async (c) => await organizationById(c, id));
+    }
+
+    async fn renameOrganization(borrow this, id: Id, name: StringView, by: Id?) -> Result<Change, StoreError> {
+        return await asked<Change>(
+            borrow this.pool,
+            Kind.Whole,
+            async (c) => await renameOrganization(c, id, name, by),
+        );
+    }
+
+    async fn deleteOrganization(borrow this, id: Id, by: Id?) -> Result<Change, StoreError> {
+        return await asked<Change>(borrow this.pool, Kind.Whole, async (c) => await deleteOrganization(c, id, by));
+    }
+
+    async fn member(borrow this, organization: Id, user: Id) -> Result<Member?, StoreError> {
+        return await asked<Member?>(borrow this.pool, Kind.Reading, async (c) => await memberAt(c, organization, user));
+    }
+
+    async fn membersOf(borrow this, organization: Id, after: Id?, limit: u32) -> Result<Vector<Member>, StoreError> {
+        return await asked<Vector<Member>>(
+            borrow this.pool,
+            Kind.Reading,
+            async (c) => await membersOf(c, organization, after, limit),
+        );
+    }
+
+    async fn organizationsOf(borrow this, user: Id) -> Result<Vector<Member>, StoreError> {
+        return await asked<Vector<Member>>(borrow this.pool, Kind.Reading, async (c) => await organizationsOf(c, user));
+    }
+
+    async fn setRole(borrow this, organization: Id, user: Id, role: Role, by: Id?) -> Result<Change, StoreError> {
+        return await asked<Change>(
+            borrow this.pool,
+            Kind.Whole,
+            async (c) => await setRole(c, organization, user, role, by),
+        );
+    }
+
+    async fn removeMember(borrow this, organization: Id, user: Id, by: Id?) -> Result<Change, StoreError> {
+        return await asked<Change>(
+            borrow this.pool,
+            Kind.Whole,
+            async (c) => await removeMember(c, organization, user, by),
+        );
+    }
+
+    async fn invite(borrow this, invitation: Invitation) -> Result<Change, StoreError> {
+        return await asked<Change>(borrow this.pool, Kind.Whole, async (c) => await invite(c, borrow invitation));
+    }
+
+    async fn invitation(borrow this, token: Digest, now: i64) -> Result<Invitation?, StoreError> {
+        return await asked<Invitation?>(borrow this.pool, Kind.Reading, async (c) => await invitationAt(c, token, now));
+    }
+
+    async fn invitationsOf(borrow this, organization: Id, now: i64) -> Result<Vector<Invitation>, StoreError> {
+        return await asked<Vector<Invitation>>(
+            borrow this.pool,
+            Kind.Reading,
+            async (c) => await invitationsOf(c, organization, now),
+        );
+    }
+
+    async fn withdrawInvitation(
+        borrow this,
+        organization: Id,
+        email: StringView,
+        by: Id?,
+    ) -> Result<Change, StoreError> {
+        return await asked<Change>(
+            borrow this.pool,
+            Kind.Whole,
+            async (c) => await withdrawInvitation(c, organization, email, by),
+        );
+    }
+
+    async fn acceptInvitation(borrow this, token: Digest, user: Id, now: i64) -> Result<Accepted, StoreError> {
+        return await asked<Accepted>(
+            borrow this.pool,
+            Kind.Whole,
+            async (c) => await acceptInvitation(c, token, user, now),
+        );
+    }
+
+    async fn takeTry(borrow this, key: Digest, pace: Pace, now: i64) -> Result<u64, StoreError> {
+        // The arithmetic is `Throttle`'s and not the server's, so two statements, and the second does nothing when somebody
+        // took a try in between. That happens as often as there are tries to take: those that are refused only read, and
+        // the key that an attack is about is the one that so many want at once.
+        let most = (pace.burst as u64).saturatingAdd(TRIES as u64);
+        for (go in 0..most) {
+            let until = await asked<i64?>(borrow this.pool, Kind.Reading, async (c) => await triedAt(c, key))?;
+            match (Throttle.take(until, pace, now)) {
+                Ok(next) => {
+                    let put = await asked<bool>(
+                        borrow this.pool,
+                        Kind.Single,
+                        async (c) => await putTry(c, key, until, next),
+                    )?;
+                    if (put) {
+                        return Ok(0);
+                    }
+                }
+                Err(wait) => { return Ok(wait); }
+            }
+        }
+        return Err(StoreError.Unavailable);
+    }
+
+    async fn forgetTries(borrow this, key: Digest) -> Result<void, StoreError> {
+        return await asked<void>(borrow this.pool, Kind.Single, async (c) => {
+            let _ = await run(c, "DELETE FROM ceeauth_throttles WHERE key = $1", Args.none().digest(key)?)?;
+            return Ok();
+        });
+    }
+
+    async fn record(borrow this, event: Event) -> Result<void, StoreError> {
+        return await asked<void>(borrow this.pool, Kind.Single, async (c) => await record(c, borrow event));
+    }
+
+    async fn eventsOf(borrow this, user: Id, limit: u32) -> Result<Vector<Event>, StoreError> {
+        return await asked<Vector<Event>>(borrow this.pool, Kind.Reading, async (c) => listed<Event>(borrow await rows(
+            c,
+            "SELECT at, kind, user_id, by_id, organization_id, address FROM ceeauth_events WHERE user_id = $1 ORDER BY id DESC LIMIT $2",
+            Args.none().id(user)?.integer(limit as i64)?,
+        )?, eventOf));
+    }
+
+    async fn eventsOfOrganization(borrow this, organization: Id, limit: u32) -> Result<Vector<Event>, StoreError> {
+        return await asked<Vector<Event>>(borrow this.pool, Kind.Reading, async (c) => listed<Event>(borrow await rows(
+            c,
+            "SELECT at, kind, user_id, by_id, organization_id, address FROM ceeauth_events WHERE organization_id = $1 ORDER BY id DESC LIMIT $2",
+            Args.none().id(organization)?.integer(limit as i64)?,
+        )?, eventOf));
+    }
+
+    async fn purge(borrow this, now: i64) -> Result<u64, StoreError> {
+        // Each for itself: what is over opens nothing any more, so it does not matter when it goes.
+        var gone: u64 = 0;
+        for (sql in [
+            "DELETE FROM ceeauth_sessions WHERE idle_until <= $1 OR expires_at <= $1",
+            "DELETE FROM ceeauth_tokens WHERE expires_at <= $1",
+            "DELETE FROM ceeauth_invitations WHERE expires_at <= $1",
+            "DELETE FROM ceeauth_throttles WHERE until <= $1",
+        ]) {
+            gone += await asked<u64>(
+                borrow this.pool,
+                Kind.Single,
+                async (c) => await run(c, sql, Args.none().integer(now)?),
+            )?;
+        }
+        return Ok(gone);
+    }
+
+    async fn purgeEvents(borrow this, before: i64) -> Result<u64, StoreError> {
+        return await asked<u64>(borrow this.pool, Kind.Single, async (c) => Ok(
+            await run(c, "DELETE FROM ceeauth_events WHERE at < $1", Args.none().integer(before)?)?,
+        ));
+    }
+}

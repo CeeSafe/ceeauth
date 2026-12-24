@@ -1,0 +1,218 @@
+// One of the processes that store_race.py runs on one database. It says in lines on its standard output what it did.
+//
+//   store_race migrate <where>
+//   store_race prepare <where> <rounds>
+//   store_race race <where> <rounds> <number of this process>
+//   store_race write <where>              until it is killed
+//   store_race logins <where> <seconds>   as fast as it can
+//
+// <where> is an SQLite file, or a database that begins with postgres://
+import ceeauth;
+import ceeauth_postgres;
+import ceeauth_sqlite;
+import postgres.PgConfig;
+
+fn die(m: StringView) -> never {
+    Console.writeErrorLine(m);
+    Process.exit(1);
+}
+
+fn text(t: StringView) -> String => String.from(t)!;
+
+fn numbered(n: u64) -> String => String.format($"{n}")!;
+
+/// A digest that `kind` and `n` make.
+fn digest(kind: u8, n: u64) -> Digest {
+    var bytes = [0u8; 32];
+    bytes[0] = kind;
+    for (i in 0..8usize) {
+        bytes[1 + i] = truncate<u8>(n >> truncate<u32>(8 * i));
+    }
+    return Digest { bytes: bytes };
+}
+
+fn person(n: u64, email: String) -> User => User {
+    id: Id.fromU64(n),
+    email: email,
+    emailVerifiedAt: Some(1),
+    passwordHash: null,
+    disabled: false,
+    epoch: 0,
+    createdAt: 1,
+};
+
+fn visit(owner: Id, id: u64, token: Digest, device: String) -> Session => Session {
+    token: token,
+    id: Id.fromU64(id),
+    user: owner,
+    device: device,
+    createdAt: 1,
+    authenticatedAt: 1,
+    seenAt: 1,
+    idleUntil: 1000000,
+    expiresAt: 1000000,
+};
+
+/// The configuration that `place` is, if it is not a file.
+fn server(place: StringView) -> PgConfig? =>
+    if (place.startsWith("postgres://")) Some(PgConfig.parse(place)!) else null;
+
+async fn migrate(place: StringView) -> bool {
+    match (server(place)) {
+        Some(config) => { return (await PostgresStore.migrate(borrow config, Trust.Certificate)).isOk(); }
+        null => { return (await SqliteStore.migrate(place)).isOk(); }
+    }
+}
+
+async fn opened(place: StringView) -> Box<dyn AuthStore + Send + Share> {
+    match (server(place)) {
+        Some(config) => {
+            if ((await PostgresStore.open(config, 8, Trust.Certificate)) is Ok(store)) {
+                let boxed: Box<dyn AuthStore + Send + Share> = Box.create(store)!;
+                return boxed;
+            }
+        }
+        null => {
+            if ((await SqliteStore.open(place, 2)) is Ok(store)) {
+                let boxed: Box<dyn AuthStore + Send + Share> = Box.create(store)!;
+                return boxed;
+            }
+        }
+    }
+    Process.exit(2);
+}
+
+/// What the races are about: a session and a token to reset a password for each round.
+async fn prepare(place: StringView, rounds: u64) -> Result<void, StoreError> {
+    let store = await opened(place);
+    for (r in 0..rounds) {
+        let who = Id.fromU64(1000000 + r);
+        let _ = await store.createUser(person(1000000 + r, String.format($"owner{r}@x")!))?;
+        let _ = await store.createSession(visit(who, r, digest(1, r), text("")), 0)?;
+        let _ = await store.putToken(OneTimeToken {
+            token: digest(2, r),
+            user: who,
+            purpose: Purpose.ResetPassword,
+            email: String.format($"owner{r}@x")!,
+            expiresAt: 1000,
+        })?;
+    }
+    return Ok();
+}
+
+/// Tries in every round what one process may do once, and says after each what it was the one to do. A round begins when
+/// a line comes in, which all the processes get at the same time.
+async fn race(place: StringView, rounds: u64, me: u64) -> Result<void, StoreError> {
+    let store = await opened(place);
+    for (r in 0..rounds) {
+        let _ = await Async.blocking(() => {
+            var line = String.create();
+            return Console.readLine(mut line);
+        });
+        let mine = 2000000 + me * 1000000 + r;
+        let created = await store.createUser(person(mine, String.format($"new{r}@x")!))? == Created.Done;
+        let renewed = await store.renewSession(digest(1, r), digest(3, mine), 2)?;
+        let reset = (await store.resetPassword(digest(2, r), "h", 2)?).isSome();
+        // A burst of 10 that never comes back.
+        let tried = await store.takeTry(digest(4, 0), Pace { burst: 10, intervalMs: 100000000 }, 2)? == 0;
+        await AsyncConsole.writeLine(String.format($"{created} {renewed} {reset} {tried}")!.view())!;
+    }
+    return Ok();
+}
+
+/// Changes a password again and again, each time with one new session, and says each time that it is done.
+async fn write(place: StringView) -> Result<void, StoreError> {
+    let store = await opened(place);
+    let who = Id.fromU64(1);
+    let _ = await store.createUser(person(1, text("w@x")))?;
+    var epoch = match (await store.userById(who)?) {
+        Some(u) => u.epoch,
+        null => 0,
+    };
+    while (true) {
+        if (!await store.setPassword(who, epoch, numbered(epoch + 1).view(), null)?) {
+            Process.exit(3);
+        }
+        epoch += 1;
+        let _ = await store.createSession(visit(who, epoch, digest(5, epoch), numbered(epoch)), epoch)?;
+        await AsyncConsole.writeLine(numbered(epoch).view())!;
+    }
+    return Ok();
+}
+
+async fn login(store: borrow Box<dyn AuthStore + Send + Share>, who: Id, n: u64) -> Result<void, StoreError> {
+    let epoch = match (await store.userById(who)?) {
+        Some(u) => u.epoch,
+        null => { return Err(StoreError.Corrupt); },
+    };
+    if (n % 4 == 0) {
+        let _ = await store.setPassword(who, epoch, "h", null)?;
+        return Ok();
+    }
+    let _ = await store.createSession(visit(who, 10000000000 + n, digest(9, n), text("")), epoch)?;
+    return Ok();
+}
+
+/// For `seconds`, eight at a time: a login of one of 200 people, and every fourth time a new password first, which is what
+/// logins get in the way of. Says how many went through, and how many could not.
+async fn logins(place: StringView, seconds: u64, me: u64) -> Result<void, StoreError> {
+    let store = await opened(place);
+    let end = Clock.unixMillis() + truncate<i64>(seconds) * 1000;
+    let good = AtomicU64.create(0);
+    let bad = AtomicU64.create(0);
+    let shared = borrow store;
+    let opens = borrow good;
+    let fails = borrow bad;
+    await Async.scope(StoreError.OutOfMemory, (s) => {
+        for (worker in 0..8u64) {
+            s.spawnSend(async move () => {
+                var n = (me * 8 + worker) * 100000000;
+                while (Clock.unixMillis() < end) {
+                    n += 1;
+                    let who = Id.fromU64(1000000 + n % 200);
+                    match (await login(shared, who, n)) {
+                        Ok() => { let _ = opens.fetchAdd(1); }
+                        Err(StoreError.Unavailable) => { let _ = fails.fetchAdd(1); }
+                        Err(e) => { return Err(e); }
+                    }
+                }
+                return Ok();
+            });
+        }
+    })?;
+    let g = good.load();
+    let b = bad.load();
+    await AsyncConsole.writeLine(String.format($"{g} {b}")!.view())!;
+    return Ok();
+}
+
+fn said(r: Result<void, StoreError>) {
+    match (r) {
+        Ok() => {}
+        Err(StoreError.Unavailable) => { die("Unavailable"); }
+        Err(StoreError.Corrupt) => { die("Corrupt"); }
+        Err(StoreError.OutOfMemory) => { die("OutOfMemory"); }
+    }
+}
+
+fn main() {
+    let what = Process.argument(1) ?? { die("which?"); };
+    let place = Process.argument(2) ?? { die("which database?"); };
+    let rounds = (Process.argument(3) ?? "0").parseInt<u64>() ?? 0;
+    let me = (Process.argument(4) ?? "0").parseInt<u64>() ?? 0;
+    if (what == "migrate") {
+        if (!Async.run(migrate(place))) {
+            die("not migrated");
+        }
+    } else if (what == "prepare") {
+        said(Async.run(prepare(place, rounds)));
+    } else if (what == "race") {
+        said(Async.run(race(place, rounds, me)));
+    } else if (what == "write") {
+        said(Async.run(write(place)));
+    } else if (what == "logins") {
+        said(Async.run(logins(place, rounds, me)));
+    } else {
+        die("which?");
+    }
+}

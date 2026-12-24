@@ -574,6 +574,9 @@ async fn purges(store: borrow dyn AuthStore) -> Result<void, TestFailure> {
     await open(store, a, 1, 0)?;
     await open(store, a, 2, 0)?;
     Check.isTrue(ok(await store.touchSession(digest(2), 1500, 4000))?, "a session is used")?;
+    // One that is used up to its end: it is over at 5000, whatever its use says.
+    await open(store, a, 6, 0)?;
+    Check.isTrue(ok(await store.touchSession(digest(6), 1500, 9000))?, "a session is used")?;
     Check.isTrue(await give(store, a, 3, Purpose.ResetPassword, "a@x")?, "a token is kept")?;
     let pace = Pace { intervalMs: 1000, burst: 1 };
     Check.equalU64(0, ok(await store.takeTry(digest(4), pace, 1000))?)?;
@@ -584,7 +587,7 @@ async fn purges(store: borrow dyn AuthStore) -> Result<void, TestFailure> {
     Check.isTrue(await live(store, 2, 3000)?, "a live session stays")?;
     Check.isTrue(await good(store, 3, Purpose.ResetPassword, 3000)?, "a good token stays")?;
     Check.equalU64(1000, ok(await store.takeTry(digest(5), pace, 3000))?)?;
-    Check.equalU64(3, ok(await store.purge(5000))?)?;
+    Check.equalU64(4, ok(await store.purge(5000))?)?;
     Check.equalU64(0, ok(await store.purge(5000))?)?;
     return Check.isTrue(ok(await store.userById(a))?.isSome(), "a user is never purged");
 }

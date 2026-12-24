@@ -1,0 +1,47 @@
+# Written by ceesafec fetch (spec/tooling.md §4.3). Commit it with ceesafe.toml.
+
+[[package]]
+name = "ceeauth"
+source = "path+.."
+
+[[package]]
+name = "ceeauth_conformance"
+source = "path+../conformance"
+
+[[package]]
+name = "ceetls"
+source = "git+https://github.com/CeeSafe/ceetls.git"
+commit = "9e2f618fa09c81abb1f388b6cdbcbfbade88cd64"
+hash = "sha256:1521f5b434dbeac5a450edae57a5897c7df688cd64e1de8d56d6c1ee0fd77050"
+files = "sha256:249bcb0c0fa1a7ee08511b00bf34ded1f3b7971ed2c50b47292e7729037cc922"
+
+[[package]]
+name = "ceetls_tls"
+source = "git+https://github.com/CeeSafe/ceetls.git"
+commit = "9e2f618fa09c81abb1f388b6cdbcbfbade88cd64"
+dir = "tls"
+hash = "sha256:1714b688234b4a7fc41cc815a99ff88971d2b0c356eaf9a639886a3a93376c94"
+files = "sha256:43ae4c57acef847649970f25db41ddde615e365c2d20e12834fd47a037fa4007"
+
+[[package]]
+name = "encoding"
+source = "git+https://github.com/CeeSafe/CeeSafeLibs.git"
+commit = "4cb2fedee990d5750e6cc475d2d64daafdfb9217"
+dir = "encoding"
+hash = "sha256:bba291a4b8e83d4a62a062e92827301ac87c67d0dc5a2f105302a1cfbc51eb4b"
+files = "sha256:6cc3b6c78972ebfb2f0d8e94a180a9e73b6de30289fa92cac342607f780d953d"
+
+[[package]]
+name = "postgres"
+source = "git+https://github.com/CeeSafe/PostgresClient.git"
+commit = "ab36ce99ce411881cd6e47758bc7d8c5ee5e72e6"
+hash = "sha256:370f228b594504c145d9b967b1fbf828af1619c8c51a339eeca8f292c14ec987"
+files = "sha256:a2afef2b4513ce8eceecb127a06e32fb8b304eee72faec3ca6781fdd3c8f095e"
+
+[[package]]
+name = "sha256"
+source = "git+https://github.com/CeeSafe/CeeSafeLibs.git"
+commit = "4cb2fedee990d5750e6cc475d2d64daafdfb9217"
+dir = "sha256"
+hash = "sha256:253e3f77a1cc0f1df446b32dfca671efc07a6e63de425209d7da0d64a0059b70"
+files = "sha256:cbfe3c127d9867309c6ac7aaa9cc50b3c415d25c8df521af5cab47215e72ac2e"

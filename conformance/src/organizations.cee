@@ -220,6 +220,8 @@ async fn leaving(store: borrow dyn AuthStore) -> Result<void, TestFailure> {
     Check.isTrue(await offered(store, 6, 1000)?, "and what an admin may send stays")?;
     Check.isTrue(ok(await store.setDisabled(peer, true))?, "a user is disabled")?;
     Check.isFalse(await offered(store, 6, 1000)?, "a disabled user's invitations end")?;
+    did(Change.Missing, await store.removeMember(x, peer, Some(peer)), "a disabled user does nothing, nor leaves")?;
+    Check.isTrue(await belongs(store, x, peer)?, "and is still a member")?;
     Check.isTrue(ok(await store.setDisabled(peer, false))?, "a user is enabled")?;
 
     did(Change.Done, await store.setRole(x, peer, Role.Owner, Some(a)), "a second owner")?;
@@ -284,7 +286,19 @@ async fn invitations(store: borrow dyn AuthStore) -> Result<void, TestFailure> {
     Check.isTrue(await offered(store, 2, 1000)?, "another organisation's stays")?;
     let before = ok(await store.purge(4999))?;
     Check.equalU64(0, before)?;
-    return Check.equalU64(2, ok(await store.purge(5000))?);
+    Check.equalU64(2, ok(await store.purge(5000))?)?;
+
+    // Somebody who invites in two organisations and loses the right to in one.
+    did(Change.Done, await store.invite(offer(y, 5, "boss@x", Role.Admin, null)?), "invited to the other")?;
+    let both = ok(await store.acceptInvitation(digest(5), boss, 1000))?;
+    Check.isTrue(both == Accepted.Done(y), "an admin of both")?;
+    did(Change.Done, await store.invite(offer(y, 7, "e@x", Role.Member, Some(boss))?), "invites in the other")?;
+    did(Change.Done, await store.invite(offer(x, 6, "e@x", Role.Member, Some(boss))?), "invites in the one")?;
+    did(Change.Done, await store.setRole(x, boss, Role.Member, Some(a)), "is lowered in the one")?;
+    Check.isFalse(await offered(store, 6, 1000)?, "that invitation is over")?;
+    Check.isTrue(await offered(store, 7, 1000)?, "a role lowered in one organisation ends nothing in another")?;
+    did(Change.Done, await store.removeMember(x, boss, Some(a)), "is removed from the one")?;
+    return Check.isTrue(await offered(store, 7, 1000)?, "a membership that ends leaves the invitations elsewhere");
 }
 
 async fn acceptedInvitations(store: borrow dyn AuthStore) -> Result<void, TestFailure> {

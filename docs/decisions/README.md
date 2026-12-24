@@ -8,4 +8,4 @@ the alternatives, the consequences, how it is tested, and the questions the owne
 | [0001](0001-foundations.md) | What ceeauth is, its packages and phases, the storage interface, and Argon2id | Accepted 2026-12-24; phase 0 built (§7) |
 | [0002](0002-organizations.md) | Organisations, their members and roles, and invitations | Accepted 2026-12-24; built (§7) |
 | [0003](0003-login-flows.md) | Signing up, logging in, sessions, resetting a password and changing an address | Accepted 2026-12-24; built (§7) |
-| [0004](0004-http-and-stores.md) | Cookies, middleware and routes for httpserver; stores on SQLite and PostgreSQL | Accepted 2026-12-24; built but for PostgreSQL (§7) |
+| [0004](0004-http-and-stores.md) | Cookies, middleware and routes for httpserver; stores on SQLite and PostgreSQL | Accepted 2026-12-24; built (§7) |

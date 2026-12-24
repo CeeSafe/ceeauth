@@ -1,0 +1,263 @@
+// What the methods about organisations, members and invitations do inside their transaction.
+import ceeauth;
+import postgres.PgConnection;
+
+async fn organizationById(c: borrow mut PgConnection, id: Id) -> Result<Organization?, Failure> {
+    let r = await row(
+        c,
+        "SELECT id, name, created_at FROM ceeauth_organizations WHERE id = $1",
+        Args.none().id(id)?,
+    )? ?? {
+        return Ok(null);
+    };
+    return Ok(Some(Organization {
+        id: idAt(borrow r, 0, 0)?,
+        name: textAt(borrow r, 0, 1)?,
+        createdAt: integerAt(borrow r, 0, 2)?,
+    }));
+}
+
+async fn memberAt(c: borrow mut PgConnection, organization: Id, user: Id) -> Result<Member?, Failure> {
+    let r = await row(
+        c,
+        "SELECT organization_id, user_id, role, joined_at FROM ceeauth_members WHERE organization_id = $1 AND user_id = $2",
+        Args.none().id(organization)?.id(user)?,
+    )? ?? { return Ok(null); };
+    return Ok(Some(memberOf(borrow r, 0)?));
+}
+
+async fn membersOf(
+    c: borrow mut PgConnection,
+    organization: Id,
+    after: Id?,
+    limit: u32,
+) -> Result<Vector<Member>, Failure> {
+    return listed<Member>(borrow await rows(
+        c,
+        "SELECT organization_id, user_id, role, joined_at FROM ceeauth_members WHERE organization_id = $1 AND ($2::uuid IS NULL OR user_id > $2::uuid) ORDER BY user_id LIMIT $3",
+        Args.none().id(organization)?.maybeId(after)?.integer(limit as i64)?,
+    )?, memberOf);
+}
+
+async fn organizationsOf(c: borrow mut PgConnection, user: Id) -> Result<Vector<Member>, Failure> =>
+    listed<Member>(borrow await rows(
+        c,
+        "SELECT organization_id, user_id, role, joined_at FROM ceeauth_members WHERE user_id = $1 ORDER BY organization_id",
+        Args.none().id(user)?,
+    )?, memberOf);
+
+/// Whether `user` exists and is not disabled.
+async fn enabled(c: borrow mut PgConnection, user: Id) -> Result<bool, Failure> =>
+    Ok(await row(c, "SELECT 1 FROM ceeauth_users WHERE id = $1 AND NOT disabled", Args.none().id(user)?)?.isSome());
+
+/// Whether `by` may manage `role` in `organization`: `Done` if so.
+async fn may(c: borrow mut PgConnection, organization: Id, by: Id?, role: Role) -> Result<Change, Failure> {
+    if (await organizationById(c, organization)?.isNull()) {
+        return Ok(Change.Missing);
+    }
+    let who = by ?? { return Ok(Change.Done); };
+    let m = await memberAt(c, organization, who)? ?? { return Ok(Change.Missing); };
+    if (!await enabled(c, who)?) {
+        return Ok(Change.Missing);
+    }
+    return Ok(if (m.role.manages(role)) Change.Done else Change.Forbidden);
+}
+
+/// Whether `organization` has an owner who is not disabled, `user` left aside.
+async fn ownedWithout(c: borrow mut PgConnection, organization: Id, user: Id) -> Result<bool, Failure> => Ok(await row(
+    c,
+    "SELECT 1 FROM ceeauth_members m JOIN ceeauth_users u ON u.id = m.user_id WHERE m.organization_id = $1 AND m.role = $3 AND m.user_id <> $2 AND NOT u.disabled LIMIT 1",
+    Args.none().id(organization)?.id(user)?.integer(roleNumber(Role.Owner))?,
+)?.isSome());
+
+/// Ends the invitations that `user` sent, in `organization` or, when it is null, everywhere, but for those to roles that
+/// somebody whose role is `role` manages.
+async fn dropInvitationsBy(
+    c: borrow mut PgConnection,
+    user: Id,
+    organization: Id?,
+    role: Role,
+) -> Result<void, Failure> {
+    for (offered in [Role.Owner, Role.Admin, Role.Member]) {
+        if (role.manages(offered)) {
+            continue;
+        }
+        let _ = await run(
+            c,
+            "DELETE FROM ceeauth_invitations WHERE invited_by = $1 AND role = $2 AND ($3::uuid IS NULL OR organization_id = $3::uuid)",
+            Args.none().id(user)?.integer(roleNumber(offered))?.maybeId(organization)?,
+        )?;
+    }
+    return Ok();
+}
+
+async fn createOrganization(c: borrow mut PgConnection, o: borrow Organization, owner: Id) -> Result<bool, Failure> {
+    if (await organizationById(c, o.id)?.isSome() || !await enabled(c, owner)?) {
+        return Ok(false);
+    }
+    let _ = await run(
+        c,
+        "INSERT INTO ceeauth_organizations (id, name, created_at) VALUES ($1, $2, $3)",
+        Args.none().id(o.id)?.text(o.name.view())?.integer(o.createdAt)?,
+    )?;
+    await addMember(c, Member { organization: o.id, user: owner, role: Role.Owner, joinedAt: o.createdAt })?;
+    return Ok(true);
+}
+
+async fn addMember(c: borrow mut PgConnection, m: Member) -> Result<void, Failure> {
+    let _ = await run(
+        c,
+        "INSERT INTO ceeauth_members (organization_id, user_id, role, joined_at) VALUES ($1, $2, $3, $4)",
+        Args.none().id(m.organization)?.id(m.user)?.integer(roleNumber(m.role))?.integer(m.joinedAt)?,
+    )?;
+    return Ok();
+}
+
+async fn renameOrganization(c: borrow mut PgConnection, id: Id, name: StringView, by: Id?) -> Result<Change, Failure> {
+    let allowed = await may(c, id, by, Role.Member)?;
+    if (allowed == Change.Done) {
+        let _ = await run(
+            c,
+            "UPDATE ceeauth_organizations SET name = $2 WHERE id = $1",
+            Args.none().id(id)?.text(name)?,
+        )?;
+    }
+    return Ok(allowed);
+}
+
+async fn deleteOrganization(c: borrow mut PgConnection, id: Id, by: Id?) -> Result<Change, Failure> {
+    let allowed = await may(c, id, by, Role.Owner)?;
+    if (allowed == Change.Done) {
+        let _ = await run(c, "DELETE FROM ceeauth_members WHERE organization_id = $1", Args.none().id(id)?)?;
+        let _ = await run(c, "DELETE FROM ceeauth_invitations WHERE organization_id = $1", Args.none().id(id)?)?;
+        let _ = await run(c, "DELETE FROM ceeauth_organizations WHERE id = $1", Args.none().id(id)?)?;
+    }
+    return Ok(allowed);
+}
+
+async fn setRole(
+    c: borrow mut PgConnection,
+    organization: Id,
+    user: Id,
+    role: Role,
+    by: Id?,
+) -> Result<Change, Failure> {
+    let m = await memberAt(c, organization, user)? ?? { return Ok(Change.Missing); };
+    let mayGive = await may(c, organization, by, role)?;
+    if (mayGive != Change.Done) {
+        return Ok(mayGive);
+    }
+    let mayTake = await may(c, organization, by, m.role)?;
+    if (mayTake != Change.Done) {
+        return Ok(mayTake);
+    }
+    if (m.role == Role.Owner && role != Role.Owner && !await ownedWithout(c, organization, user)?) {
+        return Ok(Change.LastOwner);
+    }
+    let _ = await run(
+        c,
+        "UPDATE ceeauth_members SET role = $3 WHERE organization_id = $1 AND user_id = $2",
+        Args.none().id(organization)?.id(user)?.integer(roleNumber(role))?,
+    )?;
+    await dropInvitationsBy(c, user, Some(organization), role)?;
+    return Ok(Change.Done);
+}
+
+async fn removeMember(c: borrow mut PgConnection, organization: Id, user: Id, by: Id?) -> Result<Change, Failure> {
+    // Whoever leaves needs no right to, but must be somebody.
+    let asked = if (by == Some(user) && await enabled(c, user)?) null else by;
+    let m = await memberAt(c, organization, user)? ?? { return Ok(Change.Missing); };
+    let allowed = await may(c, organization, asked, m.role)?;
+    if (allowed != Change.Done) {
+        return Ok(allowed);
+    }
+    if (m.role == Role.Owner && !await ownedWithout(c, organization, user)?) {
+        return Ok(Change.LastOwner);
+    }
+    let _ = await run(
+        c,
+        "DELETE FROM ceeauth_members WHERE organization_id = $1 AND user_id = $2",
+        Args.none().id(organization)?.id(user)?,
+    )?;
+    await dropInvitationsBy(c, user, Some(organization), Role.Member)?;
+    let _ = await run(
+        c,
+        "DELETE FROM ceeauth_invitations WHERE organization_id = $1 AND email = (SELECT email FROM ceeauth_users WHERE id = $2)",
+        Args.none().id(organization)?.id(user)?,
+    )?;
+    return Ok(Change.Done);
+}
+
+// ---- Invitations
+
+async fn dropInvitation(c: borrow mut PgConnection, organization: Id, email: StringView) -> Result<void, Failure> {
+    let _ = await run(
+        c,
+        "DELETE FROM ceeauth_invitations WHERE organization_id = $1 AND email = $2",
+        Args.none().id(organization)?.text(email)?,
+    )?;
+    return Ok();
+}
+
+async fn invite(c: borrow mut PgConnection, i: borrow Invitation) -> Result<Change, Failure> {
+    let allowed = await may(c, i.organization, i.invitedBy, i.role)?;
+    if (allowed != Change.Done) {
+        return Ok(allowed);
+    }
+    await dropInvitation(c, i.organization, i.email.view())?;
+    let args = Args.none().digest(i.token)?.id(i.organization)?.text(i.email.view())?.integer(roleNumber(i.role))?;
+    let _ = await run(
+        c,
+        "INSERT INTO ceeauth_invitations (token, organization_id, email, role, invited_by, expires_at) VALUES ($1, $2, $3, $4, $5, $6)",
+        args.maybeId(i.invitedBy)?.integer(i.expiresAt)?,
+    )?;
+    return Ok(Change.Done);
+}
+
+async fn invitationAt(c: borrow mut PgConnection, token: Digest, now: i64) -> Result<Invitation?, Failure> {
+    let r = await row(
+        c,
+        "SELECT encode(token, 'hex'), organization_id, email, role, invited_by, expires_at FROM ceeauth_invitations WHERE token = $1 AND $2 < expires_at",
+        Args.none().digest(token)?.integer(now)?,
+    )? ?? { return Ok(null); };
+    return Ok(Some(invitationOf(borrow r, 0)?));
+}
+
+async fn invitationsOf(c: borrow mut PgConnection, organization: Id, now: i64) -> Result<Vector<Invitation>, Failure> =>
+    listed<Invitation>(borrow await rows(
+        c,
+        "SELECT encode(token, 'hex'), organization_id, email, role, invited_by, expires_at FROM ceeauth_invitations WHERE organization_id = $1 AND $2 < expires_at ORDER BY email",
+        Args.none().id(organization)?.integer(now)?,
+    )?, invitationOf);
+
+async fn withdrawInvitation(
+    c: borrow mut PgConnection,
+    organization: Id,
+    email: StringView,
+    by: Id?,
+) -> Result<Change, Failure> {
+    let r = await row(
+        c,
+        "SELECT role FROM ceeauth_invitations WHERE organization_id = $1 AND email = $2",
+        Args.none().id(organization)?.text(email)?,
+    )? ?? { return Ok(Change.Missing); };
+    let allowed = await may(c, organization, by, roleOf(integerAt(borrow r, 0, 0)?)?)?;
+    if (allowed == Change.Done) {
+        await dropInvitation(c, organization, email)?;
+    }
+    return Ok(allowed);
+}
+
+async fn acceptInvitation(c: borrow mut PgConnection, token: Digest, user: Id, now: i64) -> Result<Accepted, Failure> {
+    let i = await invitationAt(c, token, now)? ?? { return Ok(Accepted.BadToken); };
+    let u = await userById(c, user)? ?? { return Ok(Accepted.WrongUser); };
+    if (u.disabled || u.emailVerifiedAt.isNull() || u.email.view() != i.email.view()) {
+        return Ok(Accepted.WrongUser);
+    }
+    await dropInvitation(c, i.organization, i.email.view())?;
+    if (await memberAt(c, i.organization, user)?.isSome()) {
+        return Ok(Accepted.AlreadyMember(i.organization));
+    }
+    await addMember(c, Member { organization: i.organization, user: user, role: i.role, joinedAt: now })?;
+    return Ok(Accepted.Done(i.organization));
+}

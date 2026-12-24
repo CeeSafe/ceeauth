@@ -54,7 +54,8 @@ device, and a mailbox that the attacker reads at the time of a reset (a second f
 | A token of a link in a log or a `Referer` | it comes after a `#`, which browsers send to nobody (`AuthSite.link`) | built; the page is the application's |
 | A store that fails taken for "nobody is logged in", or for a login | 503, and nothing passes | built |
 | Many clients behind a proxy throttled as one, or a client that makes up its address | the proxy of the same machine is believed, and only when the application says that there is one | built |
-| A session or a password brought back by a power cut | SQLite with `synchronous=FULL` | built; tested with killed processes, not with a power cut |
+| Another machine that answers for the PostgreSQL server | no connection without a certificate for its name (`verify-full`), unless the application says that it trusts the network | built |
+| A session or a password brought back by a power cut | SQLite with `synchronous=FULL`; PostgreSQL's `synchronous_commit` is the administrator's, and on unless they turn it off | built; tested with killed processes, not with a power cut |
 | Stolen password | TOTP, then passkeys | phases 3 and 4 |
 | Taking an account through another provider | never joined by an unverified address | phase 5 |
 
@@ -72,7 +73,7 @@ device, and a mailbox that the attacker reads at the time of a reset (a second f
 - A script that runs in one of the site's own pages can do what the user can. ceeauth cannot see that; the application
   sends a `Content-Security-Policy`, as the example does.
 - `SqliteStore` is built on an SQLite engine in CeeSafe that is young. Its files are checked with the original SQLite in
-  `tools/sqlite_race.py`.
+  `tools/store_race.py`.
 - **A backup that is restored brings back what had ended since:** sessions, links, old passwords. After a restore, end
   every session and token.
 - `MemoryStore` is for tests and development: worker processes do not share it, so neither sessions nor throttles hold

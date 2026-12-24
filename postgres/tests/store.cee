@@ -1,0 +1,464 @@
+// The store in databases of its own, on the server that tools/postgres.py starts. Without one, every test here fails and
+// says that it was not run.
+import ceeauth;
+import ceeauth_conformance;
+import postgres.PgConfig;
+import postgres.PgConnection;
+import postgres.PgParams;
+import postgres.SslMode;
+
+/// A database that is made for one test.
+struct Place {
+    name: String;
+    port: u16;
+}
+
+fn memory(e: AllocError) -> TestFailure => TestFailure.create("out of memory");
+
+fn text(t: StringView) -> Result<String, TestFailure> => String.from(t).mapErr(memory);
+
+/// The configuration for `user` in the database `name`.
+fn configFor(port: u16, name: StringView, user: StringView) -> Result<PgConfig, TestFailure> {
+    var c = PgConfig.create("127.0.0.1", user, "ceeauth_test_pw", name).mapErr(
+        (e) => TestFailure.create("no configuration"),
+    )?;
+    c.setPort(port);
+    c.sslMode(SslMode.Disable).mapErr((e) => TestFailure.create("no configuration"))?;
+    return Ok(c);
+}
+
+impl Place {
+    fn config(borrow this) -> Result<PgConfig, TestFailure> => configFor(this.port, this.name.view(), "ceeauth");
+
+    /// Runs `sql`, one or several statements; whether the server did it all.
+    async fn does(borrow this, sql: StringView) -> Result<bool, TestFailure> =>
+        await does(this.port, this.name.view(), sql);
+
+    async fn must(borrow this, sql: StringView) -> Result<void, TestFailure> => Check.isTrue(await this.does(sql)?, sql);
+
+    /// The number that `sql` gives.
+    async fn number(borrow this, sql: StringView) -> Result<i64, TestFailure> {
+        var c = (await PgConnection.connect(borrow this.config()?)).mapErr((e) => TestFailure.create("no connection"))?;
+        match (await c.query(sql, borrow PgParams.create())) {
+            Ok(rows) => {
+                if (rows.rowCount() == 1 && rows.int64(0, 0) is Some(n)) {
+                    return Ok(n);
+                }
+            }
+            Err(_) => {}
+        }
+        return Err(TestFailure.create(sql));
+    }
+
+    async fn migrate(borrow this) -> Result<void, TestFailure> =>
+        done(await PostgresStore.migrate(borrow this.config()?, Trust.Certificate));
+
+    async fn open(borrow this, connections: u32) -> Result<PostgresStore, TestFailure> =>
+        done(await PostgresStore.open(this.config()?, connections, Trust.Certificate));
+
+    /// Migrates and opens.
+    async fn store(borrow this) -> Result<PostgresStore, TestFailure> {
+        await this.migrate()?;
+        return await this.open(4);
+    }
+}
+
+async fn does(port: u16, name: StringView, sql: StringView) -> Result<bool, TestFailure> {
+    var c = (await PgConnection.connect(borrow configFor(port, name, "ceeauth")?)).mapErr(
+        (e) => TestFailure.create("no connection to the server"),
+    )?;
+    return Ok((await c.batch(sql)).isOk());
+}
+
+/// Runs `drop`, also when the test was cancelled.
+async fn removed(port: u16, drop: StringView) {
+    let _ = await Async.shield(10000, async () => await does(port, "ceeauth", drop));
+}
+
+/// Runs `body` with a new database, which is made with `options` and removed afterwards.
+@effectsOf(body)
+async fn within(
+    options: StringView,
+    body: borrow fn(borrow Place) -> Result<void, TestFailure>,
+) -> Result<void, TestFailure> {
+    let port = (Environment.variable("CEEAUTH_PG_PORT") ?? "").parseInt<u16>() ?? {
+        return Err(TestFailure.create("NOT RUN: there is no server. Use tools/postgres.py"));
+    };
+    let id = Id.random().mapErr((e) => TestFailure.create("no random bytes"))?.text().mapErr(memory)?;
+    let place = Place { name: String.format($"ceeauth_{id}").mapErr(memory)?, port: port };
+    let name = place.name.view();
+    let make = String.format($"CREATE DATABASE {name} {options}").mapErr(memory)?;
+    Check.isTrue(await does(port, "ceeauth", make.view())?, make.view())?;
+    let result = body(borrow place);
+    let drop = String.format($"DROP DATABASE {name} WITH (FORCE)").mapErr(memory)?;
+    await removed(port, drop.view());
+    return result;
+}
+
+fn why(e: OpenError) -> TestFailure => match (e) {
+    OpenError.NoSchema => TestFailure.create("no schema"),
+    OpenError.OldSchema(_) => TestFailure.create("old schema"),
+    OpenError.NewSchema(_) => TestFailure.create("new schema"),
+    OpenError.NotVerified => TestFailure.create("not verified"),
+    OpenError.NotUtf8(_) => TestFailure.create("not UTF-8"),
+    OpenError.Failed(text) => TestFailure.create(text.view()),
+    OpenError.OutOfMemory => TestFailure.create("out of memory"),
+};
+
+fn done<T>(r: Result<T, OpenError>) -> Result<T, TestFailure> => r.mapErr(why);
+
+fn ok<T>(r: Result<T, StoreError>) -> Result<T, TestFailure> => r.mapErr((e) => TestFailure.create(match (e) {
+    StoreError.Unavailable => "the store failed: Unavailable",
+    StoreError.Corrupt => "the store failed: Corrupt",
+    StoreError.OutOfMemory => "the store failed: OutOfMemory",
+}));
+
+const EMPTY: StringView =
+    "TRUNCATE ceeauth_users, ceeauth_sessions, ceeauth_tokens, ceeauth_organizations, ceeauth_members, ceeauth_invitations, ceeauth_throttles, ceeauth_events";
+
+struct Emptied<region r> {
+    place: borrow(r) Place;
+}
+
+impl<region r> StoreMaker for Emptied<r> {
+    async fn empty(borrow this) -> Result<Box<dyn AuthStore + Send + Share>, TestFailure> {
+        await this.place.must(EMPTY)?;
+        let store = await this.place.open(8)?;
+        let boxed: Box<dyn AuthStore + Send + Share> = Box.create(store).mapErr(memory)?;
+        return Ok(boxed);
+    }
+}
+
+async fn conforms(place: borrow Place) -> Result<void, TestFailure> {
+    await place.migrate()?;
+    return await Conformance.run(borrow Emptied { place: place });
+}
+
+@test
+async fn thePostgresStoreKeepsTheRules() -> Result<void, TestFailure> =>
+    await within("", async (place) => await conforms(place));
+
+@test
+fn alsoOnSeveralThreads() -> Result<void, TestFailure> {
+    for (round in 0..3u32) {
+        Async.runWorkers(4, within("", async (place) => await conforms(place)))?;
+    }
+    return Ok();
+}
+
+/// What an administrator may have set for the whole database changes nothing.
+@test
+async fn alsoInADatabaseWithOtherSettings() -> Result<void, TestFailure> => await within(
+    "TEMPLATE template0 LOCALE_PROVIDER icu ICU_LOCALE 'en-u-ks-level2'",
+    async (place) => {
+        let name = place.name.view();
+        for (setting in [
+            "bytea_output = 'escape'",
+            "default_transaction_isolation = 'serializable'",
+            "default_transaction_read_only = off",
+            "DateStyle = 'SQL, DMY'",
+            "enable_seqscan = off",
+        ]) {
+            let sql = String.format($"ALTER DATABASE {name} SET {setting}").mapErr(memory)?;
+            await place.must(sql.view())?;
+        }
+        return await conforms(place);
+    },
+);
+
+fn person(n: u64, email: StringView) -> Result<User, TestFailure> => Ok(User {
+    id: Id.fromU64(n),
+    email: text(email)?,
+    emailVerifiedAt: Some(1),
+    passwordHash: null,
+    disabled: false,
+    epoch: 0,
+    createdAt: 1,
+});
+
+fn visit(owner: u64, n: u8) -> Session => Session {
+    token: Digest { bytes: [n; 32] },
+    id: Id.fromU64(n as u64),
+    user: Id.fromU64(owner),
+    device: String.create(),
+    createdAt: 1,
+    authenticatedAt: 1,
+    seenAt: 1,
+    idleUntil: 1000,
+    expiresAt: 1000,
+};
+
+@test
+async fn aDatabaseWithoutTheTablesIsNotOpened() -> Result<void, TestFailure> => await within("", async (place) => {
+    await place.must("CREATE TABLE mine (n bigint); INSERT INTO mine VALUES (7)")?;
+    let bare = await PostgresStore.open(place.config()?, 1, Trust.Certificate);
+    Check.isTrue(bare is Err(OpenError.NoSchema), "a database without them")?;
+    Check.equalI64(1, await place.number("SELECT count(*) FROM pg_tables WHERE schemaname = 'public'")?)?;
+
+    await place.migrate()?;
+    let _ = await place.open(1)?;
+    Check.equalI64(7, await place.number("SELECT n FROM mine")?)?;
+
+    await place.must("UPDATE ceeauth_schema SET version = 0")?;
+    let old = await PostgresStore.open(place.config()?, 1, Trust.Certificate);
+    Check.isTrue(old is Err(OpenError.OldSchema(0)), "older tables")?;
+    await place.must("UPDATE ceeauth_schema SET version = 99")?;
+    let new = await PostgresStore.open(place.config()?, 1, Trust.Certificate);
+    Check.isTrue(new is Err(OpenError.NewSchema(99)), "newer tables")?;
+    let migrated = await PostgresStore.migrate(borrow place.config()?, Trust.Certificate);
+    Check.isTrue(migrated is Err(OpenError.NewSchema(99)), "nor are they migrated")?;
+    return Check.equalI64(99, await place.number("SELECT version FROM ceeauth_schema")?);
+});
+
+@test
+async fn aMigrationIsWholeOrNothing() -> Result<void, TestFailure> => await within("", async (place) => {
+    // In the way of a table that is made late.
+    await place.must("CREATE TABLE ceeauth_events (n bigint)")?;
+    match (await PostgresStore.migrate(borrow place.config()?, Trust.Certificate)) {
+        Err(OpenError.Failed(why)) => {
+            Check.equalText("relation \"ceeauth_events\" already exists", why.view())?;
+        }
+        _ => { return Check.fail("the migration fails, and says why"); }
+    }
+    Check.equalI64(1, await place.number("SELECT count(*) FROM pg_tables WHERE schemaname = 'public'")?)?;
+    await place.must("DROP TABLE ceeauth_events")?;
+    let _ = await place.store()?;
+    return Ok();
+});
+
+@test
+async fn migratingAgainChangesNothing() -> Result<void, TestFailure> => await within("", async (place) => {
+    // Two at the same time, as when two machines start.
+    let r: Result<void, TestFailure> = await Async.all(
+        async () => await place.migrate(),
+        async () => await place.migrate(),
+    );
+    r?;
+    {
+        let store = await place.open(1)?;
+        Check.isTrue(ok(await store.createUser(person(1, "a@x")?))? == Created.Done, "a user")?;
+    }
+    await place.migrate()?;
+    let store = await place.open(1)?;
+    match (ok(await store.userByEmail("a@x"))?) {
+        Some(kept) => { return Check.isTrue(kept.id == Id.fromU64(1), "the same user"); }
+        null => { return Check.fail("the user is there after opening again"); }
+    }
+});
+
+@test
+async fn aDatabaseThatIsNotUtf8IsRefused() -> Result<void, TestFailure> => await within(
+    "TEMPLATE template0 ENCODING 'LATIN1' LOCALE 'C'",
+    async (place) => {
+        let made = await PostgresStore.migrate(borrow place.config()?, Trust.Certificate);
+        return Check.isTrue(made is Err(OpenError.NotUtf8(_)), "LATIN1");
+    },
+);
+
+/// Before anything is sent.
+@test
+async fn aServerElsewhereHasToProveItself() -> Result<void, TestFailure> {
+    let modes = [SslMode.Disable, SslMode.Prefer, SslMode.Require, SslMode.VerifyCa];
+    for (host in ["db.invalid", "127.0.0.1.invalid", "localhost.invalid", "10.0.0.1", ""]) {
+        for (mode in modes) {
+            var c = PgConfig.create(host, "u", "p", "d").mapErr((e) => TestFailure.create("no configuration"))?;
+            c.sslMode(mode).mapErr((e) => TestFailure.create("no roots"))?;
+            let r = await PostgresStore.migrate(borrow c, Trust.Certificate);
+            Check.isTrue(r is Err(OpenError.NotVerified), host)?;
+            let opened = await PostgresStore.open(c, 1, Trust.Certificate);
+            Check.isTrue(opened is Err(OpenError.NotVerified), host)?;
+        }
+    }
+    // These get as far as looking for a server that is not there.
+    var c = PgConfig.create("db.invalid", "u", "p", "d").mapErr((e) => TestFailure.create("no configuration"))?;
+    Check.isTrue((await PostgresStore.migrate(borrow c, Trust.Network)) is Err(OpenError.Failed(_)), "a network")?;
+    c.sslMode(SslMode.VerifyFull).mapErr((e) => TestFailure.create("no roots"))?;
+    return Check.isTrue((await PostgresStore.migrate(borrow c, Trust.Certificate)) is Err(OpenError.Failed(_)), "TLS");
+}
+
+/// The tables refuse by themselves what the store never writes.
+@test
+async fn theTablesRefuseNonsense() -> Result<void, TestFailure> => await within("", async (place) => {
+    await place.migrate()?;
+    let nobody = "'00000000-0000-0000-0000-000000000000'";
+    let user = "INSERT INTO ceeauth_users VALUES ('00000000-0000-0000-0000-000000000000', 'a@x', NULL, NULL, false, 0, 0)";
+    await place.must(user)?;
+    let sql = [
+        user,
+        "INSERT INTO ceeauth_users VALUES (gen_random_uuid(), 'a@x', NULL, NULL, false, 0, 0)",
+        "INSERT INTO ceeauth_users VALUES (gen_random_uuid(), NULL, NULL, NULL, false, 0, 0)",
+        "INSERT INTO ceeauth_sessions SELECT sha224('a'), gen_random_uuid(), id, '', 0, 0, 0, 0, 0 FROM ceeauth_users",
+        "INSERT INTO ceeauth_sessions VALUES (sha256('a'), gen_random_uuid(), gen_random_uuid(), '', 0, 0, 0, 0, 0)",
+        "INSERT INTO ceeauth_members VALUES (gen_random_uuid(), '00000000-0000-0000-0000-000000000000', 1, 0)",
+        "INSERT INTO ceeauth_tokens SELECT sha256(t), id, 1, 'a@x', 0 FROM ceeauth_users, (VALUES ('a'::bytea), ('b')) v (t)",
+        "INSERT INTO ceeauth_throttles VALUES (sha224('a'), 0)",
+        "INSERT INTO ceeauth_schema VALUES (false, 1)",
+        "INSERT INTO ceeauth_schema VALUES (true, 1)",
+    ];
+    for (i in 0..sql.length) {
+        Check.isFalse(await place.does(sql[i])?, sql[i])?;
+    }
+    return Ok();
+});
+
+/// A value that the program does not know is an error, not the nearest one it does.
+@test
+async fn unknownValuesAreCorrupt() -> Result<void, TestFailure> => await within("", async (place) => {
+    let store = await place.store()?;
+    let a = Id.fromU64(1);
+    let org = Id.fromU64(5);
+    let _ = ok(await store.createUser(person(1, "a@x")?))?;
+    let made = Organization { id: org, name: text("X")?, createdAt: 1 };
+    Check.isTrue(ok(await store.createOrganization(made, a))?, "an organisation")?;
+    await place.must("UPDATE ceeauth_members SET role = 4")?;
+    Check.isTrue((await store.member(org, a)) is Err(StoreError.Corrupt), "member")?;
+    Check.isTrue((await store.membersOf(org, null, 9)) is Err(StoreError.Corrupt), "membersOf")?;
+    Check.isTrue((await store.organizationsOf(a)) is Err(StoreError.Corrupt), "organizationsOf")?;
+    Check.isTrue((await store.setRole(org, a, Role.Admin, null)) is Err(StoreError.Corrupt), "setRole")?;
+    await place.must(
+        "INSERT INTO ceeauth_events (at, kind, user_id, address) SELECT 1, 22, id, '' FROM ceeauth_users",
+    )?;
+    Check.isTrue((await store.eventsOf(a, 9)) is Err(StoreError.Corrupt), "eventsOf")?;
+
+    // A name that PostgreSQL cannot keep, and tables that are gone.
+    let odd = Organization { id: Id.fromU64(6), name: text("a\0b")?, createdAt: 1 };
+    Check.isTrue((await store.createOrganization(odd, a)) is Err(StoreError.Corrupt), "a U+0000")?;
+    Check.isTrue(ok(await store.organization(Id.fromU64(6)))?.isNull(), "is not stored")?;
+    await place.must("DROP TABLE ceeauth_events")?;
+    return Check.isTrue((await store.eventsOf(a, 9)) is Err(StoreError.Corrupt), "no table");
+});
+
+/// The program that serves needs no right to make or change tables.
+@test
+async fn aUserWhoMayOnlyChangeRows() -> Result<void, TestFailure> => await within("", async (place) => {
+    await place.migrate()?;
+    let user = place.name.view();
+    let sql = String.format($"CREATE ROLE {user} LOGIN PASSWORD 'ceeauth_test_pw'; GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO {user}").mapErr(memory)?;
+    await place.must(sql.view())?;
+    let store = done(await PostgresStore.open(configFor(place.port, user, user)?, 2, Trust.Certificate))?;
+    let _ = ok(await store.createUser(person(1, "a@x")?))?;
+    Check.isTrue(ok(await store.createSession(visit(1, 1), 0))?, "a session")?;
+    let happened = Event {
+        at: 1,
+        kind: EventKind.LoggedIn,
+        user: Some(Id.fromU64(1)),
+        by: null,
+        organization: null,
+        address: String.create(),
+    };
+    ok(await store.record(happened))?;
+    Check.equalU64(1, ok(await store.purge(5000))?)?;
+    let end = String.format($"DROP OWNED BY {user}; DROP ROLE {user}").mapErr(memory)?;
+    return await place.must(end.view());
+});
+
+/// While somebody holds a row, reading goes on, and a change waits and then says that it could not.
+@test
+async fn aLockedRowIsWaitedFor() -> Result<void, TestFailure> => await within("", async (place) => {
+    let store = await place.store()?;
+    let _ = ok(await store.createUser(person(1, "a@x")?))?;
+    var other = (await PgConnection.connect(borrow place.config()?)).mapErr((e) => TestFailure.create("no connection"))?;
+    let begun = await other.batch("BEGIN; UPDATE ceeauth_users SET disabled = true");
+    Check.isTrue(begun.isOk(), "another writes")?;
+    let before = ok(await store.userByEmail("a@x"))?;
+    Check.isTrue(before is Some(u) && !u.disabled, "reading goes on")?;
+    let started = Clock.unixMillis();
+    Check.isTrue((await store.setPassword(Id.fromU64(1), 0, "h", null)) is Err(StoreError.Unavailable), "it gives up")?;
+    let took = Clock.unixMillis() - started;
+    Check.isTrue(took > 3000 && took < 8000, "after a few seconds")?;
+    let ended = await other.batch("ROLLBACK");
+    Check.isTrue(ended.isOk(), "the other is done")?;
+    return Check.isTrue(ok(await store.setPassword(Id.fromU64(1), 0, "h", null))?, "and changing goes on");
+});
+
+/// A server that was restarted leaves a pool full of connections that are gone.
+@test
+async fn lostConnectionsAreReplaced() -> Result<void, TestFailure> => await within("", async (place) => {
+    let store = await place.store()?;
+    let shared = borrow store;
+    for (round in 0..6u64) {
+        // Several at once, so that the pool has several connections.
+        await Async.scope(TestFailure.create("no memory for a task"), (s) => {
+            for (n in 0..4u64) {
+                s.spawnSend(async move () => { let _ = ok(await shared.userById(Id.fromU64(n)))?; return Ok(); });
+            }
+        })?;
+        await place.must(
+            "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = current_database() AND pid <> pg_backend_pid()",
+        )?;
+        if (round % 2 == 0) {
+            Check.isTrue(ok(await store.createUser(person(round, "a@x")?))? != Created.Taken || round > 0, "a change")?;
+        } else {
+            Check.isTrue(ok(await store.userByEmail("a@x"))?.isSome(), "a question")?;
+        }
+    }
+    return Ok();
+});
+
+/// Many people at the same moment who have nothing to do with each other, some of whom choose a new password. PostgreSQL
+/// takes some of that for a conflict, since their rows are on the same page, and every one of them succeeds all the same.
+@test
+fn manyPeopleAtOnce() -> Result<void, TestFailure> => Async.runWorkers(4, within("", async (place) => {
+    await place.migrate()?;
+    let store = await place.open(16)?;
+    for (n in 0..64u8) {
+        let email = String.format($"u{n}@x").mapErr(memory)?;
+        let _ = ok(await store.createUser(person(n as u64, email.view())?))?;
+    }
+    let shared = borrow store;
+    await Async.scope(TestFailure.create("no memory for a task"), (s) => {
+        for (n in 0..64u8) {
+            s.spawnSend(async move () => {
+                let id = Id.fromU64(n as u64);
+                Check.isTrue(ok(await shared.setPassword(id, 0, "h", null))?, "a new password")?;
+                Check.isTrue(ok(await shared.createSession(visit(n as u64, n), 1))?, "a session opens")?;
+                return Ok();
+            });
+        }
+    })?;
+    return Check.equalI64(64, await place.number("SELECT count(*) FROM ceeauth_sessions")?);
+}));
+
+/// Those who want the same key at the same moment get as many tries as there are.
+@test
+fn manyTriesAtOnce() -> Result<void, TestFailure> => Async.runWorkers(4, within("", async (place) => {
+    await place.migrate()?;
+    let store = await place.open(16)?;
+    let taken = AtomicU32.create(0);
+    let shared = borrow store;
+    let count = borrow taken;
+    await Async.scope(TestFailure.create("no memory for a task"), (s) => {
+        for (n in 0..64u8) {
+            s.spawnSend(async move () => {
+                let key = Digest { bytes: [1u8; 32] };
+                if (ok(await shared.takeTry(key, Pace { burst: 10, intervalMs: 100000 }, 5))? == 0) {
+                    let _ = count.fetchAdd(1);
+                }
+                return Ok();
+            });
+        }
+    })?;
+    return Check.equalU64(10, taken.load() as u64);
+}));
+
+/// For the sweeps, which run it once for each allocation that can fail and each wait that can be cancelled: a change is
+/// there with all of it or with nothing, one that is reported is there, and the store goes on after it.
+@test
+async fn aChangeIsWholeOrReported() -> Result<void, TestFailure> => await within("", async (place) => {
+    let store = await place.store()?;
+    let a = Id.fromU64(1);
+    let _ = ok(await store.createUser(person(1, "a@x")?))?;
+    Check.isTrue(ok(await store.createSession(visit(1, 7), 0))?, "a session")?;
+    let changed = await store.setPassword(a, 0, "hash", null);
+    // In one statement: a change that was cut off while it was committed may still be on its way.
+    let state = await place.number(
+        "SELECT 10 * epoch + (SELECT count(*) FROM ceeauth_sessions) + (password_hash IS NOT NULL)::int * 100 FROM ceeauth_users",
+    )?;
+    match (changed) {
+        Ok(did) => { Check.isTrue(did && state == 110, "a change that is reported is there")?; }
+        Err(StoreError.Unavailable) => { Check.isTrue(state == 110 || state == 1, "all of it or nothing")?; }
+        Err(_) => { Check.equalI64(1, state)?; }
+    }
+    let _ = ok(await store.endSessions(a, null))?;
+    return Ok();
+});

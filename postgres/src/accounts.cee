@@ -1,0 +1,265 @@
+// What the methods about users, sessions and tokens do inside their transaction.
+import ceeauth;
+import postgres.PgConnection;
+
+async fn userById(c: borrow mut PgConnection, id: Id) -> Result<User?, Failure> {
+    let r = await row(
+        c,
+        "SELECT id, email, email_verified_at, password_hash, disabled, epoch, created_at FROM ceeauth_users WHERE id = $1",
+        Args.none().id(id)?,
+    )? ?? { return Ok(null); };
+    return Ok(Some(userOf(borrow r, 0)?));
+}
+
+async fn userByEmail(c: borrow mut PgConnection, email: StringView) -> Result<User?, Failure> {
+    let r = await row(
+        c,
+        "SELECT id, email, email_verified_at, password_hash, disabled, epoch, created_at FROM ceeauth_users WHERE email = $1",
+        Args.none().text(email)?,
+    )? ?? { return Ok(null); };
+    return Ok(Some(userOf(borrow r, 0)?));
+}
+
+async fn createUser(c: borrow mut PgConnection, user: borrow User) -> Result<Created, Failure> {
+    let taken = await row(
+        c,
+        "SELECT 1 FROM ceeauth_users WHERE id = $1 OR email = $2",
+        Args.none().id(user.id)?.text(user.email.view())?,
+    )?;
+    if (taken.isSome()) {
+        return Ok(Created.Taken);
+    }
+    let args = Args.none().id(user.id)?.text(user.email.view())?.maybeInteger(user.emailVerifiedAt)?;
+    let _ = await run(
+        c,
+        "INSERT INTO ceeauth_users (id, email, email_verified_at, password_hash, disabled, epoch, created_at) VALUES ($1, $2, $3, $4, $5, $6, $7)",
+        args.maybeText(borrow user.passwordHash)?.bool(user.disabled)?.integer(
+            truncate<i64>(user.epoch),
+        )?.integer(user.createdAt)?,
+    )?;
+    return Ok(Created.Done);
+}
+
+/// Ends the sessions of `user` but the one with the token `keep`; how many.
+async fn dropSessions(c: borrow mut PgConnection, user: Id, keep: Digest?) -> Result<u64, Failure> {
+    let ended = match (keep) {
+        Some(token) => await run(
+            c,
+            "DELETE FROM ceeauth_sessions WHERE user_id = $1 AND token <> $2",
+            Args.none().id(user)?.digest(token)?,
+        )?,
+        null => await run(c, "DELETE FROM ceeauth_sessions WHERE user_id = $1", Args.none().id(user)?)?,
+    };
+    return Ok(ended);
+}
+
+/// Ends the token of `user` for `purpose`.
+async fn dropToken(c: borrow mut PgConnection, user: Id, purpose: Purpose) -> Result<void, Failure> {
+    let _ = await run(
+        c,
+        "DELETE FROM ceeauth_tokens WHERE user_id = $1 AND purpose = $2",
+        Args.none().id(user)?.integer(purposeNumber(purpose))?,
+    )?;
+    return Ok();
+}
+
+async fn dropTokens(c: borrow mut PgConnection, user: Id) -> Result<void, Failure> {
+    await dropToken(c, user, Purpose.VerifyEmail)?;
+    return await dropToken(c, user, Purpose.ResetPassword);
+}
+
+async fn setPassword(
+    c: borrow mut PgConnection,
+    user: Id,
+    epoch: u64,
+    hash: StringView,
+    keep: Digest?,
+) -> Result<bool, Failure> {
+    let changed = await run(
+        c,
+        "UPDATE ceeauth_users SET password_hash = $3, epoch = $4 WHERE id = $1 AND epoch = $2",
+        Args.none().id(user)?.integer(truncate<i64>(epoch))?.text(hash)?.integer(truncate<i64>(epoch.wrappingAdd(1)))?,
+    )?;
+    if (changed == 0) {
+        return Ok(false);
+    }
+    let _ = await dropSessions(c, user, keep)?;
+    await dropToken(c, user, Purpose.ResetPassword)?;
+    return Ok(true);
+}
+
+async fn setDisabled(c: borrow mut PgConnection, user: Id, disabled: bool) -> Result<bool, Failure> {
+    if (!disabled) {
+        return Ok(await run(c, "UPDATE ceeauth_users SET disabled = false WHERE id = $1", Args.none().id(user)?)? > 0);
+    }
+    if (await run(
+        c,
+        "UPDATE ceeauth_users SET disabled = true, epoch = epoch + 1 WHERE id = $1",
+        Args.none().id(user)?,
+    )? == 0) {
+        return Ok(false);
+    }
+    let _ = await dropSessions(c, user, null)?;
+    await dropTokens(c, user)?;
+    await dropInvitationsBy(c, user, null, Role.Member)?;
+    return Ok(true);
+}
+
+async fn deleteUser(c: borrow mut PgConnection, user: Id) -> Result<Change, Failure> {
+    if (await userById(c, user)?.isNull()) {
+        return Ok(Change.Missing);
+    }
+    let memberships = await organizationsOf(c, user)?;
+    for (i in 0..memberships.length) {
+        let m = memberships[i];
+        if (m.role == Role.Owner && !await ownedWithout(c, m.organization, user)?) {
+            return Ok(Change.LastOwner);
+        }
+    }
+    let _ = await dropSessions(c, user, null)?;
+    await dropTokens(c, user)?;
+    await dropInvitationsBy(c, user, null, Role.Member)?;
+    let _ = await run(c, "DELETE FROM ceeauth_members WHERE user_id = $1", Args.none().id(user)?)?;
+    let _ = await run(c, "DELETE FROM ceeauth_users WHERE id = $1", Args.none().id(user)?)?;
+    return Ok(Change.Done);
+}
+
+// ---- Sessions
+
+async fn createSession(c: borrow mut PgConnection, s: borrow Session, epoch: u64) -> Result<bool, Failure> {
+    let user = await userById(c, s.user)? ?? { return Ok(false); };
+    if (user.disabled || user.epoch != epoch) {
+        return Ok(false);
+    }
+    let args = Args.none().digest(s.token)?.id(s.id)?.id(s.user)?.text(s.device.view())?.integer(s.createdAt)?;
+    let _ = await run(
+        c,
+        "INSERT INTO ceeauth_sessions (token, id, user_id, device, created_at, authenticated_at, seen_at, idle_until, expires_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
+        args.integer(s.authenticatedAt)?.integer(s.seenAt)?.integer(s.idleUntil)?.integer(s.expiresAt)?,
+    )?;
+    return Ok(true);
+}
+
+async fn liveSession(c: borrow mut PgConnection, token: Digest, now: i64) -> Result<Session?, Failure> {
+    let r = await row(
+        c,
+        "SELECT encode(token, 'hex'), id, user_id, device, created_at, authenticated_at, seen_at, idle_until, expires_at FROM ceeauth_sessions WHERE token = $1 AND $2 < idle_until AND $2 < expires_at",
+        Args.none().digest(token)?.integer(now)?,
+    )? ?? { return Ok(null); };
+    return Ok(Some(sessionOf(borrow r, 0)?));
+}
+
+async fn sessionsOf(c: borrow mut PgConnection, user: Id, now: i64) -> Result<Vector<Session>, Failure> =>
+    listed<Session>(borrow await rows(
+        c,
+        "SELECT encode(token, 'hex'), id, user_id, device, created_at, authenticated_at, seen_at, idle_until, expires_at FROM ceeauth_sessions WHERE user_id = $1 AND $2 < idle_until AND $2 < expires_at ORDER BY seen_at DESC, created_at, id",
+        Args.none().id(user)?.integer(now)?,
+    )?, sessionOf);
+
+// ---- One-time tokens
+
+async fn putToken(c: borrow mut PgConnection, t: borrow OneTimeToken) -> Result<bool, Failure> {
+    let user = await userById(c, t.user)? ?? { return Ok(false); };
+    if (user.disabled) {
+        return Ok(false);
+    }
+    if (t.purpose == Purpose.ResetPassword && t.email.view() != user.email.view()) {
+        return Ok(false);
+    }
+    await dropToken(c, t.user, t.purpose)?;
+    let args = Args.none().digest(t.token)?.id(t.user)?.integer(purposeNumber(t.purpose))?;
+    let _ = await run(
+        c,
+        "INSERT INTO ceeauth_tokens (token, user_id, purpose, email, expires_at) VALUES ($1, $2, $3, $4, $5)",
+        args.text(t.email.view())?.integer(t.expiresAt)?,
+    )?;
+    return Ok(true);
+}
+
+async fn tokenOwner(c: borrow mut PgConnection, token: Digest, purpose: Purpose, now: i64) -> Result<Id?, Failure> {
+    let r = await row(
+        c,
+        "SELECT user_id FROM ceeauth_tokens WHERE token = $1 AND purpose = $2 AND $3 < expires_at",
+        Args.none().digest(token)?.integer(purposeNumber(purpose))?.integer(now)?,
+    )? ?? { return Ok(null); };
+    return Ok(Some(idAt(borrow r, 0, 0)?));
+}
+
+async fn verifyEmail(c: borrow mut PgConnection, token: Digest, now: i64) -> Result<Verified, Failure> {
+    let user = await tokenOwner(c, token, Purpose.VerifyEmail, now)? ?? { return Ok(Verified.BadToken); };
+    let r = await row(c, "SELECT email FROM ceeauth_tokens WHERE token = $1", Args.none().digest(token)?)? ?? {
+        return Ok(Verified.BadToken);
+    };
+    let email = textAt(borrow r, 0, 0)?;
+    await dropToken(c, user, Purpose.VerifyEmail)?;
+    match (await userByEmail(c, email.view())?) {
+        Some(holder) => {
+            if (holder.id != user) {
+                return Ok(Verified.Taken);
+            }
+        }
+        null => {
+            let _ = await run(
+                c,
+                "UPDATE ceeauth_users SET email = $2 WHERE id = $1",
+                Args.none().id(user)?.text(email.view())?,
+            )?;
+            await dropToken(c, user, Purpose.ResetPassword)?;
+        }
+    }
+    let _ = await run(
+        c,
+        "UPDATE ceeauth_users SET email_verified_at = $2 WHERE id = $1",
+        Args.none().id(user)?.integer(now)?,
+    )?;
+    return Ok(Verified.Done(user));
+}
+
+async fn resetPassword(c: borrow mut PgConnection, token: Digest, hash: StringView, now: i64) -> Result<Id?, Failure> {
+    let user = await tokenOwner(c, token, Purpose.ResetPassword, now)? ?? { return Ok(null); };
+    let _ = await run(
+        c,
+        "UPDATE ceeauth_users SET password_hash = $2, epoch = epoch + 1, email_verified_at = coalesce(email_verified_at, $3) WHERE id = $1",
+        Args.none().id(user)?.text(hash)?.integer(now)?,
+    )?;
+    let _ = await dropSessions(c, user, null)?;
+    await dropToken(c, user, Purpose.ResetPassword)?;
+    return Ok(Some(user));
+}
+
+// ---- Throttles and events
+
+/// What takes a try at a key whose stored time was `until`: false if it has another one by now.
+async fn putTry(c: borrow mut PgConnection, key: Digest, until: i64?, next: i64) -> Result<bool, Failure> {
+    let put = match (until) {
+        Some(seen) => await run(
+            c,
+            "UPDATE ceeauth_throttles SET until = $3 WHERE key = $1 AND until = $2",
+            Args.none().digest(key)?.integer(seen)?.integer(next)?,
+        )?,
+        null => await run(
+            c,
+            "INSERT INTO ceeauth_throttles (key, until) VALUES ($1, $2) ON CONFLICT (key) DO NOTHING",
+            Args.none().digest(key)?.integer(next)?,
+        )?,
+    };
+    return Ok(put > 0);
+}
+
+/// The time that is stored for a key.
+async fn triedAt(c: borrow mut PgConnection, key: Digest) -> Result<i64?, Failure> {
+    match (await row(c, "SELECT until FROM ceeauth_throttles WHERE key = $1", Args.none().digest(key)?)?) {
+        Some(r) => { return Ok(Some(integerAt(borrow r, 0, 0)?)); }
+        null => { return Ok(null); }
+    }
+}
+
+async fn record(c: borrow mut PgConnection, e: borrow Event) -> Result<void, Failure> {
+    let args = Args.none().integer(e.at)?.integer(kindNumber(e.kind))?.maybeId(e.user)?.maybeId(e.by)?;
+    let _ = await run(
+        c,
+        "INSERT INTO ceeauth_events (at, kind, user_id, by_id, organization_id, address) VALUES ($1, $2, $3, $4, $5, $6)",
+        args.maybeId(e.organization)?.text(e.address.view())?,
+    )?;
+    return Ok();
+}

@@ -1,0 +1,12 @@
+[package]
+name = "ceeauth_postgres"
+version = "0.1.0"
+kind = "library"
+sources = ["src"]
+tests = ["tests"]
+ceesafec = ">=0.95.121"
+
+[dependencies]
+ceeauth = { path = ".." }
+ceeauth_conformance = { path = "../conformance" }   # the tests'
+postgres = { git = "https://github.com/CeeSafe/PostgresClient.git", rev = "ab36ce99ce411881cd6e47758bc7d8c5ee5e72e6" }

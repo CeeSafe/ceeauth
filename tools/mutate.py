@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 """Checks the tests themselves: each mutation below breaks one rule in a copy of the sources, and the tests must fail on
 every one of them. STORE breaks the in-memory store, and the conformance suite must notice; AUTH breaks the login flows,
-PASSWORD the hasher, SQLITE the SQLite store and HTTP the middleware and routes, and the tests of their packages must.
+PASSWORD the hasher, SQLITE and POSTGRES the stores, HTTP the middleware and routes, and the tests of their packages must.
 
 usage: python3 tools/mutate.py [TEXT]     only the mutations whose name contains TEXT
+       python3 tools/postgres.py python3 tools/mutate.py postgres:
 """
-import pathlib, shutil, subprocess, sys, tempfile
+import os, pathlib, re, shutil, subprocess, sys, tempfile
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 
@@ -129,6 +130,8 @@ STORE = [
     ("org: anyone removes anyone", "let may = t.may(organization, asked, had);", "let may = Change.Done;", 0),
     ("org: the last owner leaves", "if (had == Role.Owner && !t.ownedWithout(organization, user)) {", "if (false) {", 0),
     ("org: removing leaves their invitations", "t.dropInvitationsBy(user, Some(organization), Role.Member);", "", 0),
+    ("org: lowering ends invitations elsewhere", "t.dropInvitationsBy(user, Some(organization), role);", "t.dropInvitationsBy(user, null, role);", 0),
+    ("org: removing ends invitations elsewhere", "t.dropInvitationsBy(user, Some(organization), Role.Member);", "t.dropInvitationsBy(user, null, Role.Member);", 0),
     ("org: removing leaves the way back in", "let _ = t.invitations.swapRemove(back);", "let _ = back;", 0),
     ("org: disabling leaves their invitations", "t.dropInvitationsBy(user, null, Role.Member);", "", 0),
     ("org: deleting a user leaves invitations", "t.dropInvitationsBy(user, null, Role.Member);", "", 1),
@@ -291,6 +294,7 @@ SQLITE_ORGANIZATIONS = [
     ("sqlite: the last owner leaves", "if (m.role == Role.Owner && !ownedWithout", "if (false && !ownedWithout", 0),
     ("sqlite: who leaves keeps invitations", "dropInvitationsBy(c, user, Some(organization), Role.Member)?;", "", 0),
     ("sqlite: who leaves can come back", "AND email = (SELECT email FROM ceeauth_users WHERE id = ?2)", "AND ?2 IS NULL", 0),
+    ("sqlite: who leaves joins nothing else", "WHERE organization_id = ?1 AND email = (SELECT", "WHERE ?1 = ?1 AND email = (SELECT", 0),
     ("sqlite: an old invitation is good", "WHERE token = ?1 AND ?2 < expires_at", "WHERE token = ?1 AND ?2 = ?2", 0),
     ("sqlite: the list has old invitations", "WHERE organization_id = ?1 AND ?2 < expires_at", "WHERE organization_id = ?1 AND ?2 = ?2", 0),
     ("sqlite: invitations in no order", "ORDER BY email", "ORDER BY email COLLATE NOCASE", 0),
@@ -320,6 +324,78 @@ SQLITE_SCHEMA = [
     ("sqlite: newer tables are migrated", "if (from > ours) {", "if (false) {", 0),
     ("sqlite: newer tables are opened", "return if (version > ours) Err(OpenError.NewSchema(version)) else Ok();", "return Ok();", 0),
     ("sqlite: older tables are opened", "if (version < ours) {", "if (false) {", 0),
+]
+
+# The PostgreSQL store does the same with other SQL. What is in `others` is not the same there: another change, or None for
+# one that has no place in it.
+def for_postgres(mutations, others):
+    def sql(t):
+        t = re.sub(r"\?(\d)", r"$\1", t)
+        return re.sub(r"(?<![\w.])(dropSessions|dropTokens?|dropInvitationsBy|dropInvitation|ownedWithout|enabled|may)\(c,",
+                      r"await \1(c,", t)
+    out = []
+    for name, old, new, nth in mutations:
+        short = name.removeprefix("sqlite: ")
+        change = others.pop(short, (sql(old), sql(new)))
+        if change:
+            out.append((f"postgres: {short}", *change, nth))
+    assert not others, others
+    return out
+
+
+POSTGRES_ACCOUNTS = for_postgres(SQLITE_ACCOUNTS, {
+    "a taken address fails otherwise": ("WHERE id = $1 OR email = $2", "WHERE id = $1 AND $2::text = $2"),
+    "disabling leaves the epoch": ("disabled = true, epoch = epoch + 1", "disabled = true"),
+    "the list is the wrong way round": ("ORDER BY seen_at DESC,", "ORDER BY seen_at,"),
+    "deleting ignores the last owner": ("if (m.role == Role.Owner && !await ownedWithout", "if (false && !await ownedWithout"),
+    "a try is not counted": ("SET until = $3 WHERE key = $1 AND until = $2", "SET until = $2 WHERE key = $1 AND $3 = $3"),
+    **{f"purge {what}": None for what in ("leaves idle sessions", "leaves old sessions", "takes live tokens",
+                                          "takes live invitations", "takes live throttles")},
+}) + [
+    ("postgres: a try that others took is taken", "WHERE key = $1 AND until = $2", "WHERE key = $1 AND $2 = $2", 0),
+]
+POSTGRES_ORGANIZATIONS = for_postgres(SQLITE_ORGANIZATIONS, {
+    "a page begins with the last": ("user_id > $2::uuid)", "user_id >= $2::uuid)"),
+    "a disabled owner counts": ("AND NOT u.disabled LIMIT 1", "LIMIT 1"),
+    "the last owner leaves": ("if (m.role == Role.Owner && !await ownedWithout", "if (false && !await ownedWithout"),
+    "invitations go everywhere": ("($3::uuid IS NULL OR organization_id = $3::uuid)", "($3::uuid IS NULL OR $3::uuid = $3::uuid)"),
+    "invitations in no order": ("ORDER BY email", 'ORDER BY email COLLATE "en_US"'),
+})
+POSTGRES_STORE = [(name.replace("purgeEvents takes one too many", "purgeEvents takes too many"), old, new, nth)
+                  for name, old, new, nth in for_postgres(SQLITE_STORE[5:], {
+    "upgrade replaces any hash": ("WHERE id = $1 AND password_hash = $2", "WHERE id = $1 AND $2::text = $2"),
+    "touch takes seenAt back": ("seen_at = greatest(seen_at, $2)", "seen_at = $2"),
+    "touch takes idleUntil back": ("idle_until = greatest(idle_until, $3)", "idle_until = $3"),
+})] + [
+    ("postgres: open takes any tables", "await known(l.connection())?;", "", 0),
+    ("postgres: open connects to anything", "trusted(borrow config, trust)?;", "", 0),
+    ("postgres: migrate connects to anything", "trusted(config, trust)?;", "", 0),
+    ("postgres: a try is refused to nobody", "Err(wait) => { return Ok(wait); }", "Err(wait) => { return Ok(0); }", 0),
+    ("postgres: purge leaves idle sessions", "WHERE idle_until <= $1 OR expires_at <= $1", "WHERE expires_at <= $1", 0),
+    ("postgres: purge leaves old sessions", "WHERE idle_until <= $1 OR expires_at <= $1", "WHERE idle_until <= $1", 0),
+    ("postgres: purge takes live tokens", "ceeauth_tokens WHERE expires_at <= $1", "ceeauth_tokens WHERE $1 = $1", 0),
+    ("postgres: purge takes live invitations", "ceeauth_invitations WHERE expires_at <= $1", "ceeauth_invitations WHERE $1 = $1", 0),
+    ("postgres: purge takes live throttles", "ceeauth_throttles WHERE until <= $1", "ceeauth_throttles WHERE $1 = $1", 0),
+]
+POSTGRES_RUN = [
+    ("postgres: the default isolation", "ISOLATION LEVEL SERIALIZABLE", "ISOLATION LEVEL READ COMMITTED", 0),
+    ("postgres: a snapshot only", "ISOLATION LEVEL SERIALIZABLE", "ISOLATION LEVEL REPEATABLE READ", 0),
+    ("postgres: nothing is tried again", "if (tries == TRIES) {", "if (true) {", 0),
+    ("postgres: a lost connection is not replaced", "lost > pool.size()", "true", 0),
+    ("postgres: a failure is committed", "if (result.isErr()) {", "if (false) {", 0),
+    ("postgres: a lock is waited for without end", "SET LOCAL statement_timeout = 4500; ", "", 0),
+    ("postgres: a row added meanwhile is an error", 'if (code == "23505" || code == "23503") {', "if (false) {", 0),
+]
+POSTGRES_SCHEMA = [
+    ("postgres: a migration without a transaction", "BEGIN ISOLATION LEVEL READ COMMITTED; SELECT pg_advisory_xact_lock(7162258842163541108)", "SELECT 1", 0),
+    ("postgres: migrations do not wait in line", "; SELECT pg_advisory_xact_lock(7162258842163541108)", "", 0),
+    ("postgres: newer tables are migrated", "if (from > truncate<i64>(STEPS.length)) {", "if (false) {", 0),
+    ("postgres: newer tables are opened", "return if (version > ours) Err(OpenError.NewSchema(version)) else Ok();", "return Ok();", 0),
+    ("postgres: older tables are opened", "if (version < ours) {", "if (false) {", 0),
+    ("postgres: any encoding", 'if (name.view() == "UTF8") {', "if (true) {", 0),
+    ("postgres: verify-ca is enough", "SslMode.VerifyFull => true,", "SslMode.VerifyFull => true,\n        SslMode.VerifyCa => true,", 0),
+    ("postgres: a name that begins as this machine's", 'host == "127.0.0.1"', 'host.startsWith("127.0.0.1")', 0),
+    ("postgres: the database's own order", 'email text COLLATE "C" NOT NULL UNIQUE', "email text NOT NULL UNIQUE", 0),
 ]
 
 # The middleware and the routes.
@@ -382,6 +458,11 @@ SETS = [
     (SQLITE_ORGANIZATIONS, "sqlite/src/organizations.cee", "sqlite", ["--filter", "theSqliteStoreKeepsTheRules"]),
     (SQLITE_STORE, "sqlite/src/store.cee", "sqlite", []),
     (SQLITE_SCHEMA, "sqlite/src/schema.cee", "sqlite", []),
+    (POSTGRES_ACCOUNTS, "postgres/src/accounts.cee", "postgres", ["--filter", "thePostgresStoreKeepsTheRules"]),
+    (POSTGRES_ORGANIZATIONS, "postgres/src/organizations.cee", "postgres", ["--filter", "thePostgresStoreKeepsTheRules"]),
+    (POSTGRES_STORE, "postgres/src/store.cee", "postgres", []),
+    (POSTGRES_RUN, "postgres/src/run.cee", "postgres", []),
+    (POSTGRES_SCHEMA, "postgres/src/schema.cee", "postgres", []),
     (HTTP_SITE, "http/src/site.cee", "http", []),
     (HTTP_GUARD, "http/src/guard.cee", "http", []),
     (HTTP_ROUTES, "http/src/routes.cee", "http", []),
@@ -405,7 +486,7 @@ def reason(out):
 
 def main():
     wanted = sys.argv[1] if len(sys.argv) > 1 else ""
-    survived, broken, ran, skipped = [], [], 0, 0
+    survived, broken, ran, skipped = [], [], 0, []
     with tempfile.TemporaryDirectory() as tmp:
         copy = pathlib.Path(tmp) / "ceeauth"
         shutil.copytree(ROOT, copy, ignore=shutil.ignore_patterns(".git", "out"))
@@ -416,7 +497,10 @@ def main():
                 if wanted not in name:
                     continue
                 if package == "http" and sys.platform == "win32":
-                    skipped += 1
+                    skipped.append("httpserver does not build on Windows")
+                    continue
+                if package == "postgres" and "CEEAUTH_PG_PORT" not in os.environ:
+                    skipped.append("there is no server; use tools/postgres.py")
                     continue
                 ran += 1
                 changed = original
@@ -436,8 +520,8 @@ def main():
                     verdict = "DID NOT BUILD\n" + out[-800:]
                 print(f"{name:46} {verdict}", flush=True)
             source.write_text(original, encoding="utf-8", newline="\n")
-    if skipped:
-        print(f"{skipped} NOT RUN: httpserver does not build on Windows")
+    for reason_not in sorted(set(skipped)):
+        print(f"{skipped.count(reason_not)} NOT RUN: {reason_not}")
     print(f"{ran} mutations, {len(survived)} survived, {len(broken)} did not build")
     sys.exit(1 if survived or broken else 0)
 

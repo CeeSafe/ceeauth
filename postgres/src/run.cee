@@ -1,0 +1,179 @@
+// How a statement or a transaction is run, and when it is run again.
+import ceeauth;
+import postgres.PgConnection;
+import postgres.PgError;
+import postgres.PgLease;
+import postgres.PgPool;
+import postgres.PgRows;
+
+/// Why something did not run to its end.
+enum Failure {
+    /// The server undid it because of what others did at the same time. Another go may do; when there are no more, it is
+    /// this to the caller.
+    Again(StoreError),
+    /// The connection was lost. What was in a transaction that was not committed is undone.
+    Lost,
+    Final(StoreError),
+}
+
+/// What is to be run.
+@derive(Equal)
+enum Kind {
+    /// One statement that changes nothing.
+    Reading,
+    /// One statement that changes something, and is a transaction by itself.
+    Single,
+    /// Several statements, as if nobody else did anything meanwhile.
+    Whole,
+}
+
+/// How often something is tried that others get in the way of. Each go more makes it rarer to give up, and none makes it
+/// impossible: decision 0004 §7 has the numbers.
+const TRIES: usize = 10;
+
+/// How long a statement, or getting a connection, may take, in milliseconds.
+const PATIENCE: u64 = 5000;
+
+/// The server ends a transaction by itself when nothing comes from here for a while, or a statement takes longer than
+/// this side waits for it. A machine that is gone would else keep its rows locked. Without `enable_seqscan` it reads by the
+/// indexes, also in a table so small that all of it would be faster: whoever reads a whole table is in the way of everybody
+/// who writes to it.
+const BEGIN: StringView =
+    "BEGIN ISOLATION LEVEL SERIALIZABLE READ WRITE; SET LOCAL enable_seqscan = off; SET LOCAL statement_timeout = 4500; SET LOCAL idle_in_transaction_session_timeout = 10000";
+
+/// What `e` was, on `c`.
+fn failed(e: PgError, c: borrow PgConnection) -> Failure {
+    let code = c.lastError().code();
+    // The server is stopping, or an administrator ended the connection. It undid what was going on, and says so before it
+    // closes, which is then what `e` is.
+    if (code == "57P01" || code == "57P02") {
+        return Failure.Again(StoreError.Unavailable);
+    }
+    match (e) {
+        PgError.OutOfMemory => { return Failure.Final(StoreError.OutOfMemory); }
+        PgError.Io(_) => { return Failure.Lost; }
+        PgError.Tls(_) => { return Failure.Lost; }
+        PgError.Closed => { return Failure.Lost; }
+        PgError.Broken => { return Failure.Lost; }
+        PgError.Server => {}
+        // The client and the server do not understand each other, or a value is over 2 GiB.
+        _ => { return Failure.Final(StoreError.Corrupt); }
+    }
+    if (code == "40001" || code == "40P01") {
+        return Failure.Again(StoreError.Unavailable);
+    }
+    // A row that another transaction added or removed meanwhile. The next go sees it, and answers `Taken` or the like. If it
+    // meets this again, the row is not one that the store looks for.
+    if (code == "23505" || code == "23503") {
+        return Failure.Again(StoreError.Corrupt);
+    }
+    // Connections, resources, operators, the disk; a statement that took too long; a server that only reads.
+    for (kind in ["08", "53", "57", "58"]) {
+        if (code.startsWith(kind)) {
+            return Failure.Final(StoreError.Unavailable);
+        }
+    }
+    if (code == "25006" || code == "55P03") {
+        return Failure.Final(StoreError.Unavailable);
+    }
+    // Tables that somebody changed, or may not be used: every statement is right for the ones made here.
+    return Failure.Final(StoreError.Corrupt);
+}
+
+/// A connection. Nothing has been asked of the server when there is none.
+async fn leased(pool: borrow PgPool) -> Result<PgLease, Failure> {
+    let r = await Async.timeout(PATIENCE, PgError.Closed, async () => await pool.acquire());
+    return r.mapErr((e) => match (e) {
+        PgError.OutOfMemory => Failure.Final(StoreError.OutOfMemory),
+        _ => Failure.Final(StoreError.Unavailable),
+    });
+}
+
+/// Runs a statement; how many rows it changed.
+async fn run(c: borrow mut PgConnection, sql: StringView, args: Args) -> Result<u64, Failure> {
+    let r = await Async.timeout(PATIENCE, PgError.Closed, async () => await c.execute(sql, borrow args.params));
+    return r.mapErr((e) => failed(e, c));
+}
+
+/// The rows a statement gives.
+async fn rows(c: borrow mut PgConnection, sql: StringView, args: Args) -> Result<PgRows, Failure> {
+    let r = await Async.timeout(PATIENCE, PgError.Closed, async () => await c.query(sql, borrow args.params));
+    return r.mapErr((e) => failed(e, c));
+}
+
+/// The rows of a statement that gives one at most; null when there is none.
+async fn row(c: borrow mut PgConnection, sql: StringView, args: Args) -> Result<PgRows?, Failure> {
+    let found = await rows(c, sql, args)?;
+    return Ok(if (found.rowCount() > 0) Some(found) else null);
+}
+
+async fn plainly(c: borrow mut PgConnection, sql: StringView) -> Result<void, Failure> {
+    let r = await Async.timeout(PATIENCE, PgError.Closed, async () => await c.batch(sql));
+    match (r) {
+        Ok(_) => { return Ok(); }
+        Err(e) => { return Err(failed(e, c)); }
+    }
+}
+
+/// One go at `work`.
+@effectsOf(work)
+async fn once<T: Send>(
+    pool: borrow PgPool,
+    kind: Kind,
+    work: borrow fn(borrow mut PgConnection) -> Result<T, Failure>,
+) -> Result<T, Failure> {
+    var lease = (await leased(pool))?;
+    let c = lease.connection();
+    if (kind != Kind.Whole) {
+        return work(c);
+    }
+    await plainly(c, BEGIN)?;
+    let result = work(c);
+    if (result.isErr()) {
+        // Without this, or if it fails, the pool closes the connection, which undoes it as well.
+        if (c.isReady()) {
+            let _ = await plainly(c, "ROLLBACK");
+        }
+        return result;
+    }
+    match (await plainly(c, "COMMIT")) {
+        Ok() => { return result; }
+        // It may have been committed before the connection went.
+        Err(Failure.Lost) => { return Err(Failure.Final(StoreError.Unavailable)); }
+        Err(e) => { return Err(e); }
+    }
+}
+
+/// Runs `work`, and again when others got in its way: it may run several times, but is done once at most.
+@effectsOf(work)
+async fn asked<T: Send>(
+    pool: borrow PgPool,
+    kind: Kind,
+    work: borrow fn(borrow mut PgConnection) -> Result<T, Failure>,
+) -> Result<T, StoreError> {
+    var tries: usize = 0;
+    // After a restart of the server, every connection in the pool may be one that is gone.
+    var lost: usize = 0;
+    loop {
+        match (await once<T>(pool, kind, work)) {
+            Ok(value) => { return Ok(value); }
+            Err(Failure.Final(e)) => { return Err(e); }
+            Err(Failure.Lost) => {
+                lost += 1;
+                if (kind == Kind.Single || lost > pool.size()) {
+                    return Err(StoreError.Unavailable);
+                }
+            }
+            Err(Failure.Again(e)) => {
+                tries += 1;
+                if (tries == TRIES) {
+                    return Err(e);
+                }
+                // Those that met do not meet again at the same moment.
+                let most = 2u64 << truncate<u32>(if (tries > 6) 6 else tries);
+                let ms = Random.below(most).mapErr((r) => StoreError.Unavailable)?;
+                let _ = (await Timer.sleep(ms)).mapErr((r) => StoreError.Unavailable)?;
+            }
+        }
+    }
+}
