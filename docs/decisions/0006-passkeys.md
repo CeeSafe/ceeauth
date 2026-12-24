@@ -255,6 +255,7 @@ the script, and the example.
 | The databases | versions 1 and 2 brought up to date, with their users; what the tables refuse; failures and cancelled waits |
 | Several processes | `tools/store_race.py`: six processes, one winner of each answer and of each link to add a passkey |
 | A real browser | `tools/browser.mjs`, in Chrome with its virtual device: the whole way in the example. A page of another server on the site's own host gets an answer and hands it on, and it is refused; pages of a sibling subdomain and of another site get none |
+| A real passkey | by hand on 2026-12-24, in Chrome 159 on Windows 11: adding it, logging in with the button and from the field for the address, the switch, and the password refused after it |
 | The tests | `tools/mutate.py` breaks each of these rules, for each store, in the reader and in the routes |
 
-**Not tested:** a real phone or security key, and Safari and Firefox.
+**Not tested:** a phone or a security key, and Safari and Firefox.

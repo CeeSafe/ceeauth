@@ -183,7 +183,8 @@ const STYLE: StringView = """
     #picture svg { width: 100%; max-width: 16rem; }
     #secret { overflow-wrap: anywhere; }
     input, button { font: inherit; padding: .5rem; }
-    #message:not(:empty) { padding: .5rem .75rem; border-left: 4px solid; }
+    /* It stays in view: the button that it answers may be far down the page. */
+    #message:not(:empty) { position: sticky; top: 0; padding: .5rem .75rem; border-left: 4px solid; background: Canvas; }
     """;
 
 const SCRIPT: StringView = """

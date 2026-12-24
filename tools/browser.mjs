@@ -241,6 +241,11 @@ async function main() {
     if (i > 200) throw new Error(`FAILED: the example does not start: ${said}`);
     await sleep(50);
   }
+  // Windows takes a moment to reach a port that was opened in WSL.
+  for (let i = 0; !(await fetch("http://127.0.0.1:8080/").then((r) => r.ok, () => false)); i++) {
+    if (i > 200) throw new Error("FAILED: the example does not answer");
+    await sleep(50);
+  }
 
   // ---- A user's life
   const kim = await browser();
