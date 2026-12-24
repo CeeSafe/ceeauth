@@ -41,7 +41,8 @@ SAML, LDAP, SCIM and being an identity provider are out of scope until somebody 
 5. **Whether an address has an account is not told,** in words or by how long the answer takes.
 6. **Accounts are never joined by an address that is not verified.**
 7. **Sensitive actions ask for a recent login** (`Session.authenticatedAt`).
-8. **CSRF tokens belong to a session.**
+8. ~~CSRF tokens belong to a session.~~ Replaced by decision 0004 §2.4: cross-site requests are refused by where they
+   come from.
 
 ### 2.3 The storage interface
 

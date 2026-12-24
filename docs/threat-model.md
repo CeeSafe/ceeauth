@@ -49,7 +49,7 @@ device, and a mailbox that the attacker reads at the time of a reset (a second f
 | Account made in advance with the victim's address | a password is only chosen by a link from the mailbox | built |
 | Link to a mistyped address opened by a stranger | it needs a session of the user who asked for it | built |
 | Guessing the password with a stolen session | counted with the tries at logging in | built |
-| CSRF | tokens that belong to a session, `SameSite` cookies | phase 2 |
+| CSRF, also of the login itself | requests from another origin are refused (0004 §2.4), `SameSite` cookies | phase 2 |
 | Cookie read by script or over plain HTTP | `HttpOnly`, `Secure`, `__Host-` | phase 2 |
 | Stolen password | TOTP, then passkeys | phases 3 and 4 |
 | Taking an account through another provider | never joined by an unverified address | phase 5 |
