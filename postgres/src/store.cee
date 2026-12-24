@@ -76,12 +76,13 @@ impl AuthStore for PostgresStore {
         user: Id,
         epoch: u64,
         passwordHash: StringView,
-        keep: Digest?,
-    ) -> Result<bool, StoreError> {
-        return await asked<bool>(
+        keep: Renewal?,
+        proof: Proof?,
+    ) -> Result<Opened, StoreError> {
+        return await asked<Opened>(
             borrow this.pool,
             Kind.Whole,
-            async (c) => await setPassword(c, user, epoch, passwordHash, keep),
+            async (c) => await setPassword(c, user, epoch, passwordHash, keep, proof),
         );
     }
 
@@ -101,11 +102,11 @@ impl AuthStore for PostgresStore {
         return await asked<Change>(borrow this.pool, Kind.Whole, async (c) => await deleteUser(c, user));
     }
 
-    async fn createSession(borrow this, session: Session, epoch: u64) -> Result<bool, StoreError> {
-        return await asked<bool>(
+    async fn createSession(borrow this, session: Session, epoch: u64, proof: Proof) -> Result<Opened, StoreError> {
+        return await asked<Opened>(
             borrow this.pool,
             Kind.Whole,
-            async (c) => await createSession(c, borrow session, epoch),
+            async (c) => await createSession(c, borrow session, epoch, proof),
         );
     }
 
@@ -121,12 +122,8 @@ impl AuthStore for PostgresStore {
         )? > 0));
     }
 
-    async fn renewSession(borrow this, token: Digest, next: Digest, now: i64) -> Result<bool, StoreError> {
-        return await asked<bool>(borrow this.pool, Kind.Single, async (c) => Ok(await run(
-            c,
-            "UPDATE ceeauth_sessions SET token = $2, authenticated_at = $3 WHERE token = $1 AND $3 < idle_until AND $3 < expires_at",
-            Args.none().digest(token)?.digest(next)?.integer(now)?,
-        )? > 0));
+    async fn renewSession(borrow this, renewal: Renewal, proof: Proof) -> Result<Opened, StoreError> {
+        return await asked<Opened>(borrow this.pool, Kind.Whole, async (c) => await renewSession(c, renewal, proof));
     }
 
     async fn endSession(borrow this, token: Digest) -> Result<bool, StoreError> {
@@ -181,6 +178,59 @@ impl AuthStore for PostgresStore {
             Kind.Whole,
             async (c) => await resetPassword(c, token, passwordHash, now),
         );
+    }
+
+    async fn draftSecondFactor(
+        borrow this,
+        token: Digest,
+        secret: SealedSecret,
+        now: i64,
+        until: i64,
+    ) -> Result<Id?, StoreError> {
+        return await asked<Id?>(
+            borrow this.pool,
+            Kind.Whole,
+            async (c) => await draftSecondFactor(c, token, secret, now, until),
+        );
+    }
+
+    async fn secondFactorDraft(borrow this, user: Id, now: i64) -> Result<SealedSecret?, StoreError> {
+        return await asked<SealedSecret?>(
+            borrow this.pool,
+            Kind.Reading,
+            async (c) => await secondFactorDraft(c, user, now),
+        );
+    }
+
+    async fn turnOnSecondFactor(
+        borrow this,
+        user: Id,
+        secret: SealedSecret,
+        step: i64,
+        codes: Slice<Digest>,
+        keep: Renewal,
+    ) -> Result<bool, StoreError> {
+        return await asked<bool>(
+            borrow this.pool,
+            Kind.Whole,
+            async (c) => await turnOnSecondFactor(c, user, secret, step, codes, keep),
+        );
+    }
+
+    async fn secondFactor(borrow this, user: Id) -> Result<SecondFactor?, StoreError> {
+        return await asked<SecondFactor?>(borrow this.pool, Kind.Reading, async (c) => await secondFactor(c, user));
+    }
+
+    async fn takeCodeTry(borrow this, user: Id, most: u32) -> Result<CodeTry, StoreError> {
+        return await asked<CodeTry>(borrow this.pool, Kind.Whole, async (c) => await takeCodeTry(c, user, most));
+    }
+
+    async fn replaceRecoveryCodes(borrow this, user: Id, codes: Slice<Digest>) -> Result<bool, StoreError> {
+        return await asked<bool>(borrow this.pool, Kind.Whole, async (c) => await replaceRecoveryCodes(c, user, codes));
+    }
+
+    async fn dropSecondFactor(borrow this, user: Id) -> Result<bool, StoreError> {
+        return await asked<bool>(borrow this.pool, Kind.Whole, async (c) => await dropSecondFactor(c, user));
     }
 
     async fn createOrganization(borrow this, organization: Organization, owner: Id) -> Result<bool, StoreError> {
@@ -333,6 +383,7 @@ impl AuthStore for PostgresStore {
         for (sql in [
             "DELETE FROM ceeauth_sessions WHERE idle_until <= $1 OR expires_at <= $1",
             "DELETE FROM ceeauth_tokens WHERE expires_at <= $1",
+            "DELETE FROM ceeauth_second_factor_drafts WHERE until <= $1",
             "DELETE FROM ceeauth_invitations WHERE expires_at <= $1",
             "DELETE FROM ceeauth_throttles WHERE until <= $1",
         ]) {

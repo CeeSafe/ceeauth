@@ -1,0 +1,367 @@
+// The rules about a second factor.
+import ceeauth;
+
+/// The secret named `n`.
+fn sealed(n: u8) -> SealedSecret => SealedSecret { bytes: [n; 53] };
+
+/// Keeps the secret `n` for `owner` to confirm, until 1600.
+async fn drafted(store: borrow dyn AuthStore, owner: Id, email: StringView, n: u8) -> Result<void, TestFailure> {
+    Check.isTrue(await give(store, owner, 200, Purpose.SecondFactor, email)?, "a token is kept")?;
+    let whose = ok(await store.draftSecondFactor(digest(200), sealed(n), 1000, 1600))?;
+    return Check.isTrue(whose == Some(owner), "a secret is kept");
+}
+
+/// Turns a second factor on for `owner`, whose session `n` stays: the secret `n`, the time step 100, and the recovery
+/// codes `first`, `first + 1` and `first + 2`.
+async fn turnedOn(
+    store: borrow dyn AuthStore,
+    owner: Id,
+    email: StringView,
+    n: u8,
+    first: u8,
+) -> Result<void, TestFailure> {
+    await drafted(store, owner, email, n)?;
+    let codes = [digest(first), digest(first + 1), digest(first + 2)];
+    let on = ok(await store.turnOnSecondFactor(owner, sealed(n), 100, codes[..], renewal(n, n, 1000)))?;
+    return Check.isTrue(on, "a second factor is turned on");
+}
+
+async fn enter(store: borrow dyn AuthStore, owner: Id, n: u8, proof: Proof) -> Result<Opened, TestFailure> =>
+    ok(await store.createSession(visit(owner, n)?, 0, proof));
+
+async fn left(store: borrow dyn AuthStore, owner: Id) -> Result<u32, TestFailure> {
+    let f = ok(await store.secondFactor(owner))? ?? { return Err(TestFailure.create("there is a second factor")); };
+    return Ok(f.codesLeft);
+}
+
+async fn settingUp(store: borrow dyn AuthStore) -> Result<void, TestFailure> {
+    let a = await add(store, 1, "a@x")?;
+    let b = await add(store, 2, "b@x")?;
+    await open(store, a, 1, 0)?;
+    await open(store, a, 2, 0)?;
+    await open(store, b, 3, 0)?;
+    Check.isTrue(ok(await store.secondFactor(a))?.isNull(), "there is none at first")?;
+
+    // The link goes to the user's own address, and is used up.
+    let purpose = Purpose.SecondFactor;
+    Check.isFalse(await give(store, a, 10, purpose, "other@x")?, "a link goes to the user's address only")?;
+    Check.isTrue(await give(store, a, 10, purpose, "a@x")?, "a token is kept")?;
+    Check.isTrue(await give(store, a, 11, Purpose.VerifyEmail, "a@x")?, "a token is kept")?;
+    for (n in [11u8, 12]) {
+        let r = ok(await store.draftSecondFactor(digest(n), sealed(1), 1000, 1600))?;
+        Check.isTrue(r.isNull(), "it takes a token for this")?;
+    }
+    let late = ok(await store.draftSecondFactor(digest(10), sealed(1), 5000, 5600))?;
+    Check.isTrue(late.isNull(), "a token that is over is refused")?;
+    Check.isTrue(ok(await store.secondFactorDraft(a, 1000))?.isNull(), "and nothing is kept")?;
+    let mine = ok(await store.draftSecondFactor(digest(10), sealed(1), 1000, 1600))?;
+    Check.isTrue(mine == Some(a), "a secret is kept for the token's user")?;
+    let again = ok(await store.draftSecondFactor(digest(10), sealed(2), 1000, 1600))?;
+    Check.isTrue(again.isNull(), "a token is good once")?;
+    Check.isTrue(
+        ok(await store.secondFactorDraft(a, 1599))? == Some(sealed(1)),
+        "the secret is the one that was kept",
+    )?;
+    Check.isTrue(ok(await store.secondFactorDraft(a, 1600))?.isNull(), "until its time is over")?;
+    Check.isTrue(ok(await store.secondFactorDraft(b, 1000))?.isNull(), "and for its user only")?;
+    Check.isTrue(ok(await store.secondFactor(a))?.isNull(), "nothing is on yet")?;
+    Check.isTrue(await enter(store, a, 4, Proof.Password)? == Opened.Done, "a password is still enough")?;
+
+    // Every part of confirming it has to be right.
+    let codes = [digest(20), digest(21)];
+    let wrong = ok(await store.turnOnSecondFactor(a, sealed(2), 100, codes[..], renewal(1, 5, 1000)))?;
+    Check.isFalse(wrong, "another secret is not confirmed")?;
+    let hers = ok(await store.turnOnSecondFactor(a, sealed(1), 100, codes[..], renewal(3, 5, 1000)))?;
+    Check.isFalse(hers, "nor from another user's session")?;
+    let gone = ok(await store.turnOnSecondFactor(a, sealed(1), 100, codes[..], renewal(9, 5, 1000)))?;
+    Check.isFalse(gone, "nor from none")?;
+    let old = ok(await store.turnOnSecondFactor(a, sealed(1), 100, codes[..], renewal(1, 5, 1600)))?;
+    Check.isFalse(old, "nor too late")?;
+    let his = ok(await store.turnOnSecondFactor(b, sealed(1), 100, codes[..], renewal(3, 5, 1000)))?;
+    Check.isFalse(his, "nor by another user")?;
+    Check.isTrue(await live(store, 1, 1000)? && await live(store, 2, 1000)?, "what is refused ends no session")?;
+    Check.isTrue(ok(await store.secondFactor(a))?.isNull(), "and turns nothing on")?;
+
+    Check.isTrue(ok(await store.turnOnSecondFactor(a, sealed(1), 100, codes[..], renewal(1, 5, 1500)))?, "it is on")?;
+    let f = ok(await store.secondFactor(a))? ?? { return Check.fail("it is there"); };
+    Check.isTrue(f.since == 1500 && f.codesLeft == 2, "with what was given")?;
+    let kept = ok(await store.session(digest(5), 1500))? ?? { return Check.fail("the session has its new token"); };
+    Check.isTrue(kept.id == Id.fromU64(1) && kept.authenticatedAt == 1500, "it is the one that was named")?;
+    for (n in [1u8, 2, 4]) {
+        Check.isFalse(await live(store, n, 1500)?, "the old token and the other sessions are over")?;
+    }
+    Check.isTrue(await live(store, 3, 1500)?, "another user's session stays")?;
+    Check.isTrue(ok(await store.secondFactorDraft(a, 1500))?.isNull(), "a secret is confirmed once")?;
+    Check.isTrue(ok(await store.secondFactor(b))?.isNull(), "another user has none")?;
+
+    // Another app takes the place of the first when it is confirmed, and not before.
+    await drafted(store, a, "a@x", 6)?;
+    match (ok(await store.takeCodeTry(a, 5))?) {
+        CodeTry.Taken(t) => { Check.isTrue(t.secret == sealed(1), "the first is good until then")?; }
+        _ => { return Check.fail("the first is good until then"); }
+    }
+    Check.isTrue(
+        ok(await store.turnOnSecondFactor(a, sealed(6), 90, ([digest(30)])[..], renewal(5, 6, 1500)))?,
+        "and off",
+    )?;
+    match (ok(await store.takeCodeTry(a, 5))?) {
+        CodeTry.Taken(t) => { Check.isTrue(t.secret == sealed(6) && t.tries == 1, "the second is another")?; }
+        _ => { return Check.fail("the second is there"); }
+    }
+    Check.isTrue(await enter(store, a, 7, Proof.Recovery(digest(20)))? == Opened.BadCode, "its codes are others")?;
+    Check.equalU64(1, await left(store, a)? as u64)?;
+
+    // One that nobody confirms is swept away.
+    let c = await add(store, 3, "c@x")?;
+    await drafted(store, c, "c@x", 9)?;
+    await drafted(store, c, "c@x", 10)?;
+    Check.isTrue(ok(await store.secondFactorDraft(c, 1000))? == Some(sealed(10)), "a later secret takes its place")?;
+    let _ = ok(await store.purge(1599))?;
+    Check.isTrue(ok(await store.secondFactorDraft(c, 1000))?.isSome(), "it stays until its time is over")?;
+    Check.isTrue(ok(await store.purge(1600))? > 0, "and then goes")?;
+    Check.isTrue(ok(await store.secondFactorDraft(c, 1000))?.isNull(), "it is gone")?;
+
+    // Nor is one confirmed from a session that is over, however good the secret still is.
+    await open(store, c, 50, 0)?;
+    Check.isTrue(await give(store, c, 51, purpose, "c@x")?, "a token is kept")?;
+    let long = ok(await store.draftSecondFactor(digest(51), sealed(9), 1000, 3000))?;
+    Check.isTrue(long == Some(c), "a secret is kept")?;
+    let over = ok(await store.turnOnSecondFactor(c, sealed(9), 100, codes[..], renewal(50, 52, 2000)))?;
+    Check.isFalse(over, "a session that is over turns nothing on")?;
+    let last = ok(await store.turnOnSecondFactor(c, sealed(9), 100, codes[..], renewal(50, 52, 1999)))?;
+    Check.isTrue(last, "until then it does")?;
+
+    // What ends a link or a secret that is not confirmed.
+    Check.isTrue(await give(store, a, 40, purpose, "a@x")?, "a token is kept")?;
+    Check.isTrue(ok(await store.setPassword(a, 0, "new", null, null))? == Opened.Done, "the password changes")?;
+    Check.isFalse(await good(store, 40, purpose, 1000)?, "a new password ends the link")?;
+    Check.isTrue(await give(store, b, 41, purpose, "b@x")?, "a token is kept")?;
+    Check.isTrue(await give(store, b, 42, Purpose.ResetPassword, "b@x")?, "a token is kept")?;
+    Check.isTrue(ok(await store.resetPassword(digest(42), "new", 1000))? == Some(b), "the password is reset")?;
+    Check.isFalse(await good(store, 41, purpose, 1000)?, "and so does a reset")?;
+    Check.isTrue(await give(store, b, 43, purpose, "b@x")?, "a token is kept")?;
+    Check.isTrue(await give(store, b, 44, Purpose.ChangeEmail, "b@x")?, "a token is kept")?;
+    Check.isTrue(await giveWith(store, b, 45, Purpose.VerifyEmail, "b@y", Some(44))?, "a token is kept")?;
+    Check.isTrue(ok(await store.verifyEmail(digest(45), 1000))? == Verified.Done(b), "the address changes")?;
+    Check.isFalse(await good(store, 43, purpose, 1000)?, "and so does a new address")?;
+    await drafted(store, b, "b@y", 8)?;
+    Check.isTrue(await give(store, b, 46, purpose, "b@y")?, "a token is kept")?;
+    Check.isTrue(ok(await store.setDisabled(b, true))?, "the user is disabled")?;
+    Check.isFalse(await good(store, 46, purpose, 1000)?, "disabling ends the link")?;
+    return Check.isTrue(ok(await store.secondFactorDraft(b, 1000))?.isNull(), "and the secret");
+}
+
+async fn proofs(store: borrow dyn AuthStore) -> Result<void, TestFailure> {
+    let a = await add(store, 1, "a@x")?;
+    let b = await add(store, 2, "b@x")?;
+    await open(store, a, 1, 0)?;
+    await open(store, b, 2, 0)?;
+    // Without a second factor.
+    Check.isTrue(await enter(store, a, 3, Proof.Code(200))? == Opened.BadCode, "no code is right without one")?;
+    Check.isTrue(await enter(store, a, 3, Proof.Recovery(digest(20)))? == Opened.BadCode, "nor a recovery code")?;
+    Check.isFalse(await live(store, 3, 1000)?, "nothing is opened")?;
+    await turnedOn(store, a, "a@x", 1, 20)?;
+    await turnedOn(store, b, "b@x", 2, 30)?;
+
+    // Opening a session.
+    Check.isTrue(await enter(store, a, 3, Proof.Password)? == Opened.NeedsCode, "the password is not enough")?;
+    for (step in [100i64, 99, 0, -1]) {
+        Check.isTrue(await enter(store, a, 3, Proof.Code(step))? == Opened.BadCode, "a code is newer than the last")?;
+    }
+    Check.isTrue(await enter(store, a, 3, Proof.Recovery(digest(30)))? == Opened.BadCode, "a code is its user's")?;
+    Check.isFalse(await live(store, 3, 1000)?, "nothing is opened")?;
+    Check.isTrue(await enter(store, a, 3, Proof.Code(101))? == Opened.Done, "a new code opens a session")?;
+    Check.isTrue(await live(store, 3, 1000)?, "it is open")?;
+    Check.isTrue(await enter(store, a, 4, Proof.Code(101))? == Opened.BadCode, "once")?;
+    Check.isTrue(await enter(store, b, 5, Proof.Code(101))? == Opened.Done, "another user's codes are others")?;
+
+    // What is refused for another reason uses nothing up.
+    let epoch = ok(await store.createSession(visit(a, 4)?, 1, Proof.Code(102)))?;
+    Check.isTrue(epoch == Opened.Refused, "another epoch opens nothing")?;
+    let stale = ok(await store.renewSession(renewal(3, 6, 2000), Proof.Code(102)))?;
+    Check.isTrue(stale == Opened.Refused, "a session that is over is not renewed")?;
+    let other = ok(await store.setPassword(a, 0, "new", Some(renewal(5, 6, 1000)), Some(Proof.Code(102))))?;
+    Check.isTrue(other == Opened.Refused, "a password is not changed from another user's session")?;
+    let none = ok(await store.setPassword(a, 0, "new", Some(renewal(9, 6, 1000)), Some(Proof.Code(102))))?;
+    Check.isTrue(none == Opened.Refused, "nor from none")?;
+    let recovery = ok(await store.createSession(visit(a, 4)?, 1, Proof.Recovery(digest(20))))?;
+    Check.isTrue(recovery == Opened.Refused && await left(store, a)? == 3, "nor is a recovery code used up")?;
+
+    // Renewing one.
+    let bare = ok(await store.renewSession(renewal(3, 6, 1100), Proof.Password))?;
+    Check.isTrue(bare == Opened.NeedsCode, "the password is not enough")?;
+    let used = ok(await store.renewSession(renewal(3, 6, 1100), Proof.Code(101)))?;
+    Check.isTrue(used == Opened.BadCode, "nor is a used code")?;
+    let s = ok(await store.session(digest(3), 1100))? ?? { return Check.fail("the session is as it was"); };
+    Check.equalI64(1000, s.authenticatedAt)?;
+    let renewed = ok(await store.renewSession(renewal(3, 6, 1100), Proof.Code(102)))?;
+    Check.isTrue(renewed == Opened.Done && await live(store, 6, 1100)?, "a new code renews it")?;
+
+    // Changing the password.
+    let keep = renewal(6, 7, 1200);
+    let bareChange = ok(await store.setPassword(a, 0, "new", Some(keep), Some(Proof.Password)))?;
+    Check.isTrue(bareChange == Opened.NeedsCode, "the password is not enough")?;
+    let usedChange = ok(await store.setPassword(a, 0, "new", Some(keep), Some(Proof.Code(102))))?;
+    Check.isTrue(usedChange == Opened.BadCode, "nor is a used code")?;
+    let before = await user(store, a)?;
+    hasHash(borrow before, "old")?;
+    Check.isTrue(before.epoch == 0 && await live(store, 6, 1200)?, "nothing has changed")?;
+    let changed = ok(await store.setPassword(a, 0, "new", Some(keep), Some(Proof.Code(103))))?;
+    Check.isTrue(changed == Opened.Done, "a new code changes it")?;
+    hasHash(borrow await user(store, a)?, "new")?;
+    Check.isFalse(await live(store, 6, 1200)?, "the session's old token opens nothing")?;
+    let kept = ok(await store.session(digest(7), 1200))? ?? { return Check.fail("the session has its new token"); };
+    Check.equalI64(1200, kept.authenticatedAt)?;
+    Check.isTrue(await live(store, 5, 1200)?, "another user's session stays")?;
+
+    // Somebody who proved more than a password needs no link to the old address.
+    Check.isTrue(await giveWith(store, a, 50, Purpose.VerifyEmail, "new@x", null)?, "a new address needs no link")?;
+    Check.isFalse(await giveWith(store, a, 51, Purpose.ResetPassword, "new@x", null)?, "a reset goes nowhere else")?;
+
+    // Off again.
+    Check.isTrue(ok(await store.dropSecondFactor(a))?, "it is turned off")?;
+    Check.isFalse(ok(await store.dropSecondFactor(a))?, "once")?;
+    Check.isTrue(ok(await store.secondFactor(a))?.isNull(), "it is gone")?;
+    let after = ok(await store.createSession(visit(a, 8)?, 1, Proof.Password))?;
+    Check.isTrue(after == Opened.Done, "the password is enough")?;
+    let code = ok(await store.createSession(visit(a, 9)?, 1, Proof.Recovery(digest(21))))?;
+    Check.isTrue(code == Opened.BadCode, "its recovery codes are gone")?;
+    Check.isFalse(
+        await giveWith(store, a, 52, Purpose.VerifyEmail, "new2@x", null)?,
+        "a new address needs a link again",
+    )?;
+    Check.equalU64(3, await left(store, b)? as u64)?;
+
+    // A reset does not turn it off, and disabling and enabling neither.
+    Check.isTrue(await give(store, b, 53, Purpose.ResetPassword, "b@x")?, "a token is kept")?;
+    Check.isTrue(ok(await store.resetPassword(digest(53), "new", 1000))? == Some(b), "the password is reset")?;
+    Check.isTrue(ok(await store.setDisabled(b, true))? && ok(await store.setDisabled(b, false))?, "off and on")?;
+    let still = ok(await store.createSession(visit(b, 10)?, 2, Proof.Password))?;
+    Check.isTrue(still == Opened.NeedsCode, "the second factor stays")?;
+    Check.isTrue(ok(await store.deleteUser(b))? == Change.Done, "a user with a second factor is deleted")?;
+    Check.isTrue(ok(await store.secondFactor(b))?.isNull(), "and it with them")?;
+    let _ = await add(store, 2, "b@x")?;
+    let reborn = await enter(store, b, 11, Proof.Recovery(digest(30)))?;
+    return Check.isTrue(reborn == Opened.BadCode, "with its recovery codes");
+}
+
+async fn counted(store: borrow dyn AuthStore, owner: Id, expected: u32) -> Result<void, TestFailure> {
+    match (ok(await store.takeCodeTry(owner, 3))?) {
+        CodeTry.Taken(t) => { return Check.equalU64(expected as u64, t.tries as u64); }
+        _ => { return Check.fail("a try is counted"); }
+    }
+}
+
+async fn codeTries(store: borrow dyn AuthStore) -> Result<void, TestFailure> {
+    let a = await add(store, 1, "a@x")?;
+    let b = await add(store, 2, "b@x")?;
+    await open(store, a, 1, 0)?;
+    await open(store, b, 2, 0)?;
+    Check.isTrue(ok(await store.takeCodeTry(a, 3))? == CodeTry.None, "there is nothing to try")?;
+    await turnedOn(store, a, "a@x", 1, 20)?;
+    await turnedOn(store, b, "b@x", 2, 30)?;
+    match (ok(await store.takeCodeTry(a, 3))?) {
+        CodeTry.Taken(t) => { Check.isTrue(t.secret == sealed(1) && t.tries == 1, "the secret and the count")?; }
+        _ => { return Check.fail("a try is counted"); }
+    }
+    await counted(store, a, 2)?;
+    Check.isTrue(await enter(store, a, 3, Proof.Code(100))? == Opened.BadCode, "a used code")?;
+    await counted(store, a, 3)?;
+    Check.isTrue(ok(await store.takeCodeTry(a, 3))? == CodeTry.Stopped, "so many and no more")?;
+    Check.isTrue(ok(await store.takeCodeTry(a, 3))? == CodeTry.Stopped, "and none after that")?;
+    await counted(store, b, 1)?;
+    // Neither a recovery code nor a new password gives them back.
+    Check.isTrue(await enter(store, a, 3, Proof.Recovery(digest(20)))? == Opened.Done, "a recovery code is good")?;
+    Check.isTrue(ok(await store.takeCodeTry(a, 3))? == CodeTry.Stopped, "it gives no tries back")?;
+    Check.isTrue(ok(await store.setPassword(a, 0, "new", null, null))? == Opened.Done, "the password changes")?;
+    Check.isTrue(ok(await store.takeCodeTry(a, 3))? == CodeTry.Stopped, "it gives no tries back")?;
+    // A code that is right, which a login had read before the last try, does.
+    let right = ok(await store.createSession(visit(a, 4)?, 1, Proof.Code(101)))?;
+    Check.isTrue(right == Opened.Done, "a right code")?;
+    await counted(store, a, 1)?;
+    return await counted(store, b, 2);
+}
+
+async fn recoveryCodes(store: borrow dyn AuthStore) -> Result<void, TestFailure> {
+    let a = await add(store, 1, "a@x")?;
+    let b = await add(store, 2, "b@x")?;
+    await open(store, a, 1, 0)?;
+    await open(store, b, 2, 0)?;
+    let others = [digest(40), digest(41)];
+    Check.isFalse(ok(await store.replaceRecoveryCodes(a, others[..]))?, "there are none without a second factor")?;
+    await turnedOn(store, a, "a@x", 1, 20)?;
+    // Two users with the same code: it is each one's own.
+    await turnedOn(store, b, "b@x", 2, 20)?;
+    Check.isTrue(await enter(store, a, 3, Proof.Recovery(digest(20)))? == Opened.Done, "a recovery code is good")?;
+    Check.isTrue(await enter(store, a, 4, Proof.Recovery(digest(20)))? == Opened.BadCode, "once")?;
+    Check.isTrue(await enter(store, a, 4, Proof.Recovery(digest(29)))? == Opened.BadCode, "and no other is")?;
+    Check.isTrue(await left(store, a)? == 2 && await left(store, b)? == 3, "one is used up")?;
+    Check.isTrue(ok(await store.replaceRecoveryCodes(a, others[..]))?, "there are others")?;
+    Check.isTrue(await enter(store, a, 4, Proof.Recovery(digest(21)))? == Opened.BadCode, "the earlier ones end")?;
+    Check.isTrue(await left(store, a)? == 2 && await left(store, b)? == 3, "for this user")?;
+    let renewed = ok(await store.renewSession(renewal(3, 5, 1000), Proof.Recovery(digest(41))))?;
+    Check.isTrue(renewed == Opened.Done && await left(store, a)? == 1, "they renew a session too")?;
+    // A code of the app is not used up by one of these, nor the other way round.
+    Check.isTrue(await enter(store, a, 6, Proof.Code(101))? == Opened.Done, "the app's codes go on")?;
+    return Check.equalU64(1, await left(store, a)? as u64);
+}
+
+/// What several callers do at once with one user's second factor.
+enum Guess {
+    Code,
+    Recovery,
+    Try,
+}
+
+async fn guessers(store: borrow Box<dyn AuthStore + Send + Share>, what: Guess) -> Result<u64, TestFailure> {
+    let won = AtomicU64.create(0);
+    let count = borrow won;
+    let a = Id.fromU64(1);
+    await Async.scope(TestFailure.create("out of memory"), (s) => {
+        for (n in 0..8u8) {
+            s.spawnSend(async move () => {
+                let got = match (what) {
+                    Guess.Code => await enter(store, a, 100 + n, Proof.Code(101))? == Opened.Done,
+                    Guess.Recovery => await enter(store, a, 110 + n, Proof.Recovery(digest(20)))? == Opened.Done,
+                    Guess.Try => ok(await store.takeCodeTry(a, 3))? is CodeTry.Taken(_),
+                };
+                if (got) {
+                    let _ = count.fetchAdd(1);
+                }
+                return Ok();
+            });
+        }
+    })?;
+    return Ok(won.load());
+}
+
+async fn factorRaces(store: borrow Box<dyn AuthStore + Send + Share>) -> Result<void, TestFailure> {
+    let a = await add(store, 1, "a@x")?;
+    await open(store, a, 1, 0)?;
+    await turnedOn(store, a, "a@x", 1, 20)?;
+    Check.equalU64(1, await guessers(store, Guess.Code)?)?;
+    Check.equalU64(1, await guessers(store, Guess.Recovery)?)?;
+    Check.equalU64(2, await left(store, a)? as u64)?;
+    Check.equalU64(3, await guessers(store, Guess.Try)?)?;
+
+    // Logins with the password alone while a second factor is turned on, before, during and after it: none is left open.
+    let b = await add(store, 2, "b@x")?;
+    await open(store, b, 2, 0)?;
+    await drafted(store, b, "b@x", 2)?;
+    await Async.scope(TestFailure.create("out of memory"), (s) => {
+        for (n in 0..8u8) {
+            s.spawnSend(async move () => {
+                if (n == 4) {
+                    let codes = [digest(30)];
+                    let on = ok(await store.turnOnSecondFactor(b, sealed(2), 100, codes[..], renewal(2, 3, 1000)))?;
+                    Check.isTrue(on, "it is turned on")?;
+                } else {
+                    let _ = await enter(store, b, 60 + n, Proof.Password)?;
+                }
+                return Ok();
+            });
+        }
+    })?;
+    let open = ok(await store.sessionsOf(b, 1000))?;
+    return Check.isTrue(open.length == 1 && open[0].token == digest(3), "only the session that turned it on is open");
+}

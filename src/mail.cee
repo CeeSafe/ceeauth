@@ -15,6 +15,17 @@ public enum MailKind {
     ChangeEmail,
     /// To the new address of a user who is changing it, or theirs to verify: a link with the token.
     VerifyEmail,
+    /// To the address that the user has: a link with the token, to set an authenticator app up. The text should say what
+    /// somebody has to do who did not ask for it: change their password, since somebody else is logged in.
+    SecondFactor,
+    /// The user needs a code to log in from now on.
+    SecondFactorOn,
+    /// The user needs no code any more. Whoever did not do it should change their password.
+    SecondFactorOff,
+    /// Somebody has the right password, and types codes that are wrong. Whoever it was not should change their password.
+    CodesRefused,
+    /// Somebody logged in with a recovery code; `Mail.codesLeft` are left.
+    RecoveryCodeUsed,
     /// The password was changed. Whoever did not do it should reset it.
     PasswordChanged,
     /// To the old address: the account has another one now.
@@ -29,6 +40,8 @@ public struct Mail {
     public token: String?;
     /// When the token ends.
     public expiresAt: i64?;
+    /// For `RecoveryCodeUsed`: how many are not used up.
+    public codesLeft: u32?;
 }
 
 /// Sends mail.

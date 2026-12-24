@@ -1,7 +1,6 @@
 # ceeauth ADR 0005 — A second factor
 
-- Status: accepted by the owner 2026-12-24, with the first answer to each question in §6. §2.5 is built, the rest is
-  not.
+- Status: accepted by the owner 2026-12-24, with the first answer to each question in §6. Built, as §7 says.
 - Scope: phase 3 of decision 0001: codes from an authenticator app (TOTP, RFC 6238), and recovery codes.
 
 ## 1 Context
@@ -140,8 +139,8 @@ factor of everybody in it.
 
 - **In the core, and not in `ceeauth_mfa`,** which changes §2.1 of decision 0001. A login has to know of it, and it
   needs the standard library only.
-- `AuthStore` gets seven methods, and three change (§2.2). Both databases get two tables, with one more step of
-  `migrate`.
+- `AuthStore` gets seven methods, and three change (§2.2). Both databases get three tables, with one more step
+  of `migrate`.
 - `ceeauth_http` gets routes, and `/login`, `/confirm-login` and `/change-password` take a `code`:
 
 | Route | Answers when it worked |
@@ -222,3 +221,44 @@ The first answer to each is what §2 describes. The owner accepted all five on 2
    mailbox and patience in.
 4. The code in the same call as the password (§2.3), or a half-open login between the two?
 5. A key that the application has to give (§2.9), or the secrets as they are?
+
+## 7 As built
+
+All of it is there: the flows in `ceeauth`, both databases (version 2 of their tables), the routes, and the example.
+
+**What §2 does not say, or has otherwise:**
+
+- **An application's own `setPassword` and `resetPassword` need no proof.** The first is told `null` for it. The
+  second is the link from a mail. Neither opens a session: `choosePassword` asks for one afterwards, and does not get it.
+- **What is refused uses no code up.** The store asks for the proof last, once the session, the epoch and the user are
+  known to be right.
+- The try is counted before the secret is read, and the pace before that. A code that was used already counts as a wrong
+  one, but only the store finds that out, so it is not told of in the mail.
+- **A right code gives the tries back also when the login is the hundredth,** since a login may have read the secret
+  before another one stopped the codes.
+- Codes are read with or without spaces and dashes. `O` is read as 0 in a recovery code, and `I` and `L` as 1.
+- **A key that does not open a user's secret looks to the user like stopped codes** (`CodesStopped`): a recovery code
+  gets them in, and setting the app up again seals a new secret with the present key.
+- `POST /password` answers 204, without a cookie, to a user who has to log in after it. `/login` answers `needs-code`,
+  `code-refused` and `codes-stopped` with 401, and `/confirm-login` and `/change-password` with 403 (0004 §7).
+- One code more: `not-set-up` (501), if the application gave no key.
+- A link that is used or old is `needs-link` here, as in `/change-email`.
+- The picture is black on white whatever the page's colours are, with four modules around it, and has no script, style
+  or address in it. The example shows it without loosening its `Content-Security-Policy`.
+- The mails for this count with the others to one address. Whoever sets an app up, resets a password and changes an
+  address within a few minutes may have to wait for the last one.
+
+**Tested:**
+
+| What | How |
+|---|---|
+| The codes | the vectors of RFC 6238 and RFC 2202, and base32's of RFC 4648 |
+| Each row of §2.2, for all three stores | five rules more in `ceeauth_conformance`, 31 in all; eight callers at once with one code, with one recovery code and with the last three tries; logins with the password while the second factor is turned on |
+| The flows | each way to a session with the second factor on and no code; a password thief who wants to turn it on; guessing up to the hundredth; keys changed, lost and missing |
+| The databases | version 1 brought up to date, with its users; what the tables refuse; turning it on with every allocation failing in turn (200) and every wait cancelled (11 in SQLite, 154 in PostgreSQL) |
+| Several processes | `tools/store_race.py`: six processes, 200 rounds, one winner of each code and each recovery code, and ten tries out of 1200 |
+| The picture | read back by the reader in `qrcode`, and each module compared |
+| A real browser | the whole way in the example, in Chrome |
+| The tests | `tools/mutate.py` breaks each of these rules, for each store |
+
+**Not tested:** an authenticator app on a real phone.

@@ -6,10 +6,36 @@ struct Tries {
     until: i64;
 }
 
+/// A second factor.
+struct Factor {
+    user: Id;
+    secret: SealedSecret;
+    /// The last time step that a code was used for.
+    step: i64;
+    /// How many codes were tried since one was right.
+    tries: u32;
+    since: i64;
+}
+
+/// A second factor that is not confirmed.
+struct Draft {
+    user: Id;
+    secret: SealedSecret;
+    until: i64;
+}
+
+struct RecoveryCode {
+    user: Id;
+    code: Digest;
+}
+
 struct Tables {
     users: Vector<User>;
     sessions: Vector<Session>;
     tokens: Vector<OneTimeToken>;
+    factors: Vector<Factor>;
+    drafts: Vector<Draft>;
+    codes: Vector<RecoveryCode>;
     organizations: Vector<Organization>;
     members: Vector<Member>;
     invitations: Vector<Invitation>;
@@ -30,6 +56,9 @@ impl MemoryStore {
             users: Vector<User>.create(),
             sessions: Vector<Session>.create(),
             tokens: Vector<OneTimeToken>.create(),
+            factors: Vector<Factor>.create(),
+            drafts: Vector<Draft>.create(),
+            codes: Vector<RecoveryCode>.create(),
             organizations: Vector<Organization>.create(),
             members: Vector<Member>.create(),
             invitations: Vector<Invitation>.create(),
@@ -122,6 +151,11 @@ impl Tables {
         return ended;
     }
 
+    fn renew(borrow mut this, at: usize, renewal: Renewal) {
+        this.sessions[at].token = renewal.next;
+        this.sessions[at].authenticatedAt = renewal.now;
+    }
+
     fn organizationAt(borrow this, id: Id) -> usize? {
         for (i in 0..this.organizations.length) {
             if (this.organizations[i].id == id) {
@@ -202,6 +236,76 @@ impl Tables {
         return null;
     }
 
+    fn factorAt(borrow this, user: Id) -> usize? {
+        for (i in 0..this.factors.length) {
+            if (this.factors[i].user == user) {
+                return Some(i);
+            }
+        }
+        return null;
+    }
+
+    fn draftAt(borrow this, user: Id) -> usize? {
+        for (i in 0..this.drafts.length) {
+            if (this.drafts[i].user == user) {
+                return Some(i);
+            }
+        }
+        return null;
+    }
+
+    /// Whether `proof` is enough for `user`; what is good once is used up with it.
+    fn prove(borrow mut this, user: Id, proof: Proof) -> Opened {
+        let at = this.factorAt(user);
+        match (proof) {
+            Proof.Password => { return if (at.isNull()) Opened.Done else Opened.NeedsCode; }
+            Proof.Code(step) => {
+                let i = at ?? { return Opened.BadCode; };
+                if (step <= this.factors[i].step) {
+                    return Opened.BadCode;
+                }
+                this.factors[i].step = step;
+                this.factors[i].tries = 0;
+                return Opened.Done;
+            }
+            Proof.Recovery(code) => {
+                for (i in 0..this.codes.length) {
+                    if (this.codes[i].user == user && this.codes[i].code == code) {
+                        let _ = this.codes.swapRemove(i);
+                        return Opened.Done;
+                    }
+                }
+                return Opened.BadCode;
+            }
+        }
+    }
+
+    fn dropCodes(borrow mut this, user: Id) {
+        var i: usize = 0;
+        while (i < this.codes.length) {
+            if (this.codes[i].user == user) {
+                let _ = this.codes.swapRemove(i);
+            } else {
+                i += 1;
+            }
+        }
+    }
+
+    fn dropDraft(borrow mut this, user: Id) {
+        if (this.draftAt(user) is Some(i)) {
+            let _ = this.drafts.swapRemove(i);
+        }
+    }
+
+    /// Whether `user` had a second factor. They have none now.
+    fn dropFactor(borrow mut this, user: Id) -> bool {
+        this.dropCodes(user);
+        this.dropDraft(user);
+        let i = this.factorAt(user) ?? { return false; };
+        let _ = this.factors.swapRemove(i);
+        return true;
+    }
+
     /// Ends `user`'s tokens for `purpose`, or for every purpose when it is null.
     fn dropTokens(borrow mut this, user: Id, purpose: Purpose?) {
         var i: usize = 0;
@@ -246,21 +350,42 @@ impl AuthStore for MemoryStore {
         user: Id,
         epoch: u64,
         passwordHash: StringView,
-        keep: Digest?,
-    ) -> Result<bool, StoreError> {
+        keep: Renewal?,
+        proof: Proof?,
+    ) -> Result<Opened, StoreError> {
         let hash = String.from(passwordHash).mapErr(storeMemory)?;
         var guard = await this.lock()?;
         let t = guard.data();
-        let i = t.userAt(user) ?? { return Ok(false); };
+        let i = t.userAt(user) ?? { return Ok(Opened.Refused); };
         if (t.users[i].epoch != epoch) {
-            return Ok(false);
+            return Ok(Opened.Refused);
+        }
+        var kept: usize? = null;
+        if (keep is Some(k)) {
+            let at = t.liveAt(k.token, k.now) ?? { return Ok(Opened.Refused); };
+            if (t.sessions[at].user != user) {
+                return Ok(Opened.Refused);
+            }
+            kept = Some(at);
+        }
+        if (proof is Some(p)) {
+            let enough = t.prove(user, p);
+            if (enough != Opened.Done) {
+                return Ok(enough);
+            }
+        }
+        var stays: Digest? = null;
+        if (keep is Some(k) && kept is Some(at)) {
+            t.renew(at, k);
+            stays = Some(k.next);
         }
         t.users[i].passwordHash = Some(hash);
         t.users[i].epoch += 1;
-        let _ = t.dropSessions(user, keep);
+        let _ = t.dropSessions(user, stays);
         t.dropTokens(user, Some(Purpose.ResetPassword));
         t.dropTokens(user, Some(Purpose.ChangeEmail));
-        return Ok(true);
+        t.dropTokens(user, Some(Purpose.SecondFactor));
+        return Ok(Opened.Done);
     }
 
     async fn upgradePasswordHash(borrow this, user: Id, old: StringView, new: StringView) -> Result<bool, StoreError> {
@@ -287,6 +412,7 @@ impl AuthStore for MemoryStore {
             t.users[i].epoch += 1;
             let _ = t.dropSessions(user, null);
             t.dropTokens(user, null);
+            t.dropDraft(user);
             t.dropInvitationsBy(user, null, Role.Member);
         }
         return Ok(true);
@@ -305,6 +431,7 @@ impl AuthStore for MemoryStore {
         let _ = t.users.swapRemove(i);
         let _ = t.dropSessions(user, null);
         t.dropTokens(user, null);
+        let _ = t.dropFactor(user);
         t.dropInvitationsBy(user, null, Role.Member);
         var k: usize = 0;
         while (k < t.members.length) {
@@ -317,15 +444,19 @@ impl AuthStore for MemoryStore {
         return Ok(Change.Done);
     }
 
-    async fn createSession(borrow this, session: Session, epoch: u64) -> Result<bool, StoreError> {
+    async fn createSession(borrow this, session: Session, epoch: u64, proof: Proof) -> Result<Opened, StoreError> {
         var guard = await this.lock()?;
         let t = guard.data();
-        let i = t.userAt(session.user) ?? { return Ok(false); };
+        let i = t.userAt(session.user) ?? { return Ok(Opened.Refused); };
         if (t.users[i].disabled || t.users[i].epoch != epoch) {
-            return Ok(false);
+            return Ok(Opened.Refused);
         }
-        t.sessions.push(session).mapErr(storeMemory)?;
-        return Ok(true);
+        t.sessions.reserve(1).mapErr(storeMemory)?;
+        let enough = t.prove(session.user, proof);
+        if (enough == Opened.Done) {
+            t.sessions.push(session).mapErr(storeMemory)?;
+        }
+        return Ok(enough);
     }
 
     async fn session(borrow this, token: Digest, now: i64) -> Result<Session?, StoreError> {
@@ -348,13 +479,15 @@ impl AuthStore for MemoryStore {
         return Ok(true);
     }
 
-    async fn renewSession(borrow this, token: Digest, next: Digest, now: i64) -> Result<bool, StoreError> {
+    async fn renewSession(borrow this, renewal: Renewal, proof: Proof) -> Result<Opened, StoreError> {
         var guard = await this.lock()?;
         let t = guard.data();
-        let i = t.liveAt(token, now) ?? { return Ok(false); };
-        t.sessions[i].token = next;
-        t.sessions[i].authenticatedAt = now;
-        return Ok(true);
+        let i = t.liveAt(renewal.token, renewal.now) ?? { return Ok(Opened.Refused); };
+        let enough = t.prove(t.sessions[i].user, proof);
+        if (enough == Opened.Done) {
+            t.renew(i, renewal);
+        }
+        return Ok(enough);
     }
 
     async fn endSession(borrow this, token: Digest) -> Result<bool, StoreError> {
@@ -409,10 +542,12 @@ impl AuthStore for MemoryStore {
             if (token.purpose != Purpose.VerifyEmail) {
                 return Ok(false);
             }
-            let shown = proof ?? { return Ok(false); };
-            let k = t.tokenAt(shown, Purpose.ChangeEmail, now) ?? { return Ok(false); };
-            if (t.tokens[k].user != token.user) {
-                return Ok(false);
+            if (t.factorAt(token.user).isNull()) {
+                let shown = proof ?? { return Ok(false); };
+                let k = t.tokenAt(shown, Purpose.ChangeEmail, now) ?? { return Ok(false); };
+                if (t.tokens[k].user != token.user) {
+                    return Ok(false);
+                }
             }
         }
         t.tokens.reserve(1).mapErr(storeMemory)?;
@@ -446,6 +581,7 @@ impl AuthStore for MemoryStore {
                 t.users[at].email = used.email;
                 t.dropTokens(user, Some(Purpose.ResetPassword));
                 t.dropTokens(user, Some(Purpose.ChangeEmail));
+                t.dropTokens(user, Some(Purpose.SecondFactor));
             }
         }
         t.users[at].emailVerifiedAt = Some(now);
@@ -467,7 +603,108 @@ impl AuthStore for MemoryStore {
         let _ = t.dropSessions(user, null);
         t.dropTokens(user, Some(Purpose.ResetPassword));
         t.dropTokens(user, Some(Purpose.ChangeEmail));
+        t.dropTokens(user, Some(Purpose.SecondFactor));
         return Ok(Some(user));
+    }
+
+    async fn draftSecondFactor(
+        borrow this,
+        token: Digest,
+        secret: SealedSecret,
+        now: i64,
+        until: i64,
+    ) -> Result<Id?, StoreError> {
+        var guard = await this.lock()?;
+        let t = guard.data();
+        let i = t.tokenAt(token, Purpose.SecondFactor, now) ?? { return Ok(null); };
+        let user = t.tokens[i].user;
+        t.drafts.reserve(1).mapErr(storeMemory)?;
+        t.dropTokens(user, Some(Purpose.SecondFactor));
+        t.dropDraft(user);
+        t.drafts.push(Draft { user: user, secret: secret, until: until }).mapErr(storeMemory)?;
+        return Ok(Some(user));
+    }
+
+    async fn secondFactorDraft(borrow this, user: Id, now: i64) -> Result<SealedSecret?, StoreError> {
+        var guard = await this.lock()?;
+        let t = guard.data();
+        let i = t.draftAt(user) ?? { return Ok(null); };
+        return Ok(if (now < t.drafts[i].until) Some(t.drafts[i].secret) else null);
+    }
+
+    async fn turnOnSecondFactor(
+        borrow this,
+        user: Id,
+        secret: SealedSecret,
+        step: i64,
+        codes: Slice<Digest>,
+        keep: Renewal,
+    ) -> Result<bool, StoreError> {
+        var guard = await this.lock()?;
+        let t = guard.data();
+        let i = t.draftAt(user) ?? { return Ok(false); };
+        if (t.drafts[i].secret != secret || keep.now >= t.drafts[i].until) {
+            return Ok(false);
+        }
+        let at = t.liveAt(keep.token, keep.now) ?? { return Ok(false); };
+        if (t.sessions[at].user != user) {
+            return Ok(false);
+        }
+        t.factors.reserve(1).mapErr(storeMemory)?;
+        t.codes.reserve(codes.length).mapErr(storeMemory)?;
+        let _ = t.dropFactor(user);
+        let made = Factor { user: user, secret: secret, step: step, tries: 0, since: keep.now };
+        t.factors.push(made).mapErr(storeMemory)?;
+        for (code in codes) {
+            t.codes.push(RecoveryCode { user: user, code: code }).mapErr(storeMemory)?;
+        }
+        t.renew(at, keep);
+        let _ = t.dropSessions(user, Some(keep.next));
+        return Ok(true);
+    }
+
+    async fn secondFactor(borrow this, user: Id) -> Result<SecondFactor?, StoreError> {
+        var guard = await this.lock()?;
+        let t = guard.data();
+        let i = t.factorAt(user) ?? { return Ok(null); };
+        var left: u32 = 0;
+        for (k in 0..t.codes.length) {
+            if (t.codes[k].user == user) {
+                left += 1;
+            }
+        }
+        return Ok(Some(SecondFactor { since: t.factors[i].since, codesLeft: left }));
+    }
+
+    async fn takeCodeTry(borrow this, user: Id, most: u32) -> Result<CodeTry, StoreError> {
+        var guard = await this.lock()?;
+        let t = guard.data();
+        let i = t.factorAt(user) ?? { return Ok(CodeTry.None); };
+        if (t.factors[i].tries >= most) {
+            return Ok(CodeTry.Stopped);
+        }
+        t.factors[i].tries += 1;
+        return Ok(CodeTry.Taken(CodeTaken { secret: t.factors[i].secret, tries: t.factors[i].tries }));
+    }
+
+    async fn replaceRecoveryCodes(borrow this, user: Id, codes: Slice<Digest>) -> Result<bool, StoreError> {
+        var guard = await this.lock()?;
+        let t = guard.data();
+        if (t.factorAt(user).isNull()) {
+            return Ok(false);
+        }
+        t.codes.reserve(codes.length).mapErr(storeMemory)?;
+        t.dropCodes(user);
+        for (code in codes) {
+            t.codes.push(RecoveryCode { user: user, code: code }).mapErr(storeMemory)?;
+        }
+        return Ok(true);
+    }
+
+    async fn dropSecondFactor(borrow this, user: Id) -> Result<bool, StoreError> {
+        var guard = await this.lock()?;
+        let t = guard.data();
+        return Ok(t.dropFactor(user));
     }
 
     async fn createOrganization(borrow this, organization: Organization, owner: Id) -> Result<bool, StoreError> {
@@ -793,6 +1030,15 @@ impl AuthStore for MemoryStore {
                 i += 1;
             } else {
                 let _ = t.tokens.swapRemove(i);
+                gone += 1;
+            }
+        }
+        i = 0;
+        while (i < t.drafts.length) {
+            if (now < t.drafts[i].until) {
+                i += 1;
+            } else {
+                let _ = t.drafts.swapRemove(i);
                 gone += 1;
             }
         }

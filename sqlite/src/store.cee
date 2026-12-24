@@ -120,11 +120,14 @@ impl AuthStore for SqliteStore {
         user: Id,
         epoch: u64,
         passwordHash: StringView,
-        keep: Digest?,
-    ) -> Result<bool, StoreError> {
+        keep: Renewal?,
+        proof: Proof?,
+    ) -> Result<Opened, StoreError> {
         var guard = await this.writing()?;
         let w = guard.data();
-        return await Async.blocking(() => whole<bool>(w, (c) => setPassword(c, user, epoch, passwordHash, keep)));
+        return await Async.blocking(
+            () => whole<Opened>(w, (c) => setPassword(c, user, epoch, passwordHash, keep, proof)),
+        );
     }
 
     async fn upgradePasswordHash(borrow this, user: Id, old: StringView, new: StringView) -> Result<bool, StoreError> {
@@ -149,10 +152,10 @@ impl AuthStore for SqliteStore {
         return await Async.blocking(() => whole<Change>(w, (c) => deleteUser(c, user)));
     }
 
-    async fn createSession(borrow this, session: Session, epoch: u64) -> Result<bool, StoreError> {
+    async fn createSession(borrow this, session: Session, epoch: u64, proof: Proof) -> Result<Opened, StoreError> {
         var guard = await this.writing()?;
         let w = guard.data();
-        return await Async.blocking(() => whole<bool>(w, (c) => createSession(c, borrow session, epoch)));
+        return await Async.blocking(() => whole<Opened>(w, (c) => createSession(c, borrow session, epoch, proof)));
     }
 
     async fn session(borrow this, token: Digest, now: i64) -> Result<Session?, StoreError> {
@@ -171,14 +174,10 @@ impl AuthStore for SqliteStore {
         )? > 0)));
     }
 
-    async fn renewSession(borrow this, token: Digest, next: Digest, now: i64) -> Result<bool, StoreError> {
+    async fn renewSession(borrow this, renewal: Renewal, proof: Proof) -> Result<Opened, StoreError> {
         var guard = await this.writing()?;
         let w = guard.data();
-        return await Async.blocking(() => whole<bool>(w, (c) => Ok(run(
-            c,
-            "UPDATE ceeauth_sessions SET token = ?2, authenticated_at = ?3 WHERE token = ?1 AND ?3 < idle_until AND ?3 < expires_at",
-            Args.none().digest(token)?.digest(next)?.integer(now)?,
-        )? > 0)));
+        return await Async.blocking(() => whole<Opened>(w, (c) => renewSession(c, renewal, proof)));
     }
 
     async fn endSession(borrow this, token: Digest) -> Result<bool, StoreError> {
@@ -236,6 +235,63 @@ impl AuthStore for SqliteStore {
         var guard = await this.writing()?;
         let w = guard.data();
         return await Async.blocking(() => whole<Id?>(w, (c) => resetPassword(c, token, passwordHash, now)));
+    }
+
+    async fn draftSecondFactor(
+        borrow this,
+        token: Digest,
+        secret: SealedSecret,
+        now: i64,
+        until: i64,
+    ) -> Result<Id?, StoreError> {
+        var guard = await this.writing()?;
+        let w = guard.data();
+        return await Async.blocking(() => whole<Id?>(w, (c) => draftSecondFactor(c, token, secret, now, until)));
+    }
+
+    async fn secondFactorDraft(borrow this, user: Id, now: i64) -> Result<SealedSecret?, StoreError> {
+        var lease = await this.reading()?;
+        let c = lease.get().blocking();
+        return await Async.blocking(() => secondFactorDraft(c, user, now));
+    }
+
+    async fn turnOnSecondFactor(
+        borrow this,
+        user: Id,
+        secret: SealedSecret,
+        step: i64,
+        codes: Slice<Digest>,
+        keep: Renewal,
+    ) -> Result<bool, StoreError> {
+        var guard = await this.writing()?;
+        let w = guard.data();
+        return await Async.blocking(
+            () => whole<bool>(w, (c) => turnOnSecondFactor(c, user, secret, step, codes, keep)),
+        );
+    }
+
+    async fn secondFactor(borrow this, user: Id) -> Result<SecondFactor?, StoreError> {
+        var lease = await this.reading()?;
+        let c = lease.get().blocking();
+        return await Async.blocking(() => secondFactor(c, user));
+    }
+
+    async fn takeCodeTry(borrow this, user: Id, most: u32) -> Result<CodeTry, StoreError> {
+        var guard = await this.writing()?;
+        let w = guard.data();
+        return await Async.blocking(() => whole<CodeTry>(w, (c) => takeCodeTry(c, user, most)));
+    }
+
+    async fn replaceRecoveryCodes(borrow this, user: Id, codes: Slice<Digest>) -> Result<bool, StoreError> {
+        var guard = await this.writing()?;
+        let w = guard.data();
+        return await Async.blocking(() => whole<bool>(w, (c) => replaceRecoveryCodes(c, user, codes)));
+    }
+
+    async fn dropSecondFactor(borrow this, user: Id) -> Result<bool, StoreError> {
+        var guard = await this.writing()?;
+        let w = guard.data();
+        return await Async.blocking(() => whole<bool>(w, (c) => dropSecondFactor(c, user)));
     }
 
     async fn createOrganization(borrow this, organization: Organization, owner: Id) -> Result<bool, StoreError> {

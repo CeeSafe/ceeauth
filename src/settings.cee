@@ -24,6 +24,13 @@ public struct AuthSettings {
     public mailsByAddress: Pace;
     /// Mails to one address that anybody can ask for.
     public mailsByAccount: Pace;
+    /// Codes from the app of one user, after a right password.
+    public codesByAccount: Pace;
+    /// After so many wrong codes in a row the app's codes are not looked at any more, until the user sets the app up again.
+    /// 100 is the most that NIST SP 800-63B-4 §3.2.2 allows.
+    public codesInARow: u32;
+    /// How long a user may take to scan the picture and type the first code.
+    public setupMs: i64;
     /// Requests that send mail are answered no sooner than after this, whether there was one to send or not.
     public answerMs: u32;
 }
@@ -43,6 +50,9 @@ impl AuthSettings {
         loginsByAccount: Pace { intervalMs: 30000, burst: 10 },
         mailsByAddress: Pace { intervalMs: 60000, burst: 10 },
         mailsByAccount: Pace { intervalMs: 600000, burst: 3 },
+        codesByAccount: Pace { intervalMs: 60000, burst: 5 },
+        codesInARow: 100,
+        setupMs: 600000,
         answerMs: 500,
     };
 }

@@ -98,6 +98,41 @@ impl User {
     }
 }
 
+/// The secret that a user's authenticator app has too, encrypted under a key of the application (`SecretKey`).
+@derive(Equal)
+public struct SealedSecret {
+    public bytes: [u8; 53];
+}
+
+/// A user's second factor, as far as it may be shown.
+@derive(Equal)
+public struct SecondFactor {
+    /// When it was turned on.
+    public since: i64;
+    /// How many recovery codes are not used up.
+    public codesLeft: u32;
+}
+
+/// What a user has proven, for a store to compare with what they have to prove.
+@derive(Equal)
+public enum Proof {
+    /// That they know the password, or can read the mailbox: enough without a second factor.
+    Password,
+    /// That and a code from their app, for this time step (RFC 6238). It is good once.
+    Code(i64),
+    /// That and the recovery code with this digest, which is used up.
+    Recovery(Digest),
+}
+
+/// A new token for a session, whose user has just proven who they are again.
+public struct Renewal {
+    /// The digest of the session's token until now.
+    public token: Digest;
+    /// The digest of the one that it gets.
+    public next: Digest;
+    public now: i64;
+}
+
 /// A login on one device.
 public struct Session {
     /// The digest of the token in the client's cookie.
@@ -146,6 +181,9 @@ public enum Purpose {
     /// Sent to the address that the user has, and lets them ask for another one: whoever knows only the password cannot
     /// take the account to a mailbox of their own.
     ChangeEmail,
+    /// Sent to the address that the user has, and lets them set an authenticator app up: whoever knows only the password
+    /// cannot keep the owner out with one.
+    SecondFactor,
 }
 
 /// A secret mailed to a user, good once.
@@ -257,6 +295,12 @@ public enum EventKind {
     MemberJoined,
     MemberRemoved,
     RoleChanged,
+    SecondFactorOn,
+    SecondFactorOff,
+    /// A password was right, and the code with it was not.
+    CodeRefused,
+    RecoveryCodeUsed,
+    RecoveryCodesReplaced,
 }
 
 /// A line of the audit log. It must hold no secret: no password, no token, not even one that was refused.

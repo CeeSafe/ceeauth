@@ -1,0 +1,164 @@
+// What the methods about a second factor do inside their transaction.
+import ceeauth;
+import sqlite.Connection;
+
+/// Whether `proof` is enough for `user`; what is good once is used up with it. It is asked last, when nothing else can
+/// refuse the change any more.
+fn prove(c: borrow mut Connection, user: Id, proof: Proof) -> Result<Opened, StoreError> {
+    match (proof) {
+        Proof.Password => {
+            return Ok(if (secondFactor(c, user)?.isNull()) Opened.Done else Opened.NeedsCode);
+        }
+        Proof.Code(step) => {
+            let taken = run(
+                c,
+                "UPDATE ceeauth_second_factors SET step = ?2, tries = 0 WHERE user_id = ?1 AND step < ?2",
+                Args.none().id(user)?.integer(step)?,
+            )?;
+            return Ok(if (taken > 0) Opened.Done else Opened.BadCode);
+        }
+        Proof.Recovery(code) => {
+            let taken = run(
+                c,
+                "DELETE FROM ceeauth_recovery_codes WHERE user_id = ?1 AND code = ?2",
+                Args.none().id(user)?.digest(code)?,
+            )?;
+            return Ok(if (taken > 0) Opened.Done else Opened.BadCode);
+        }
+    }
+}
+
+/// Gives a session that is live its new token; false if it is not live, or not one of `user`'s.
+fn renew(c: borrow mut Connection, user: Id, r: Renewal) -> Result<bool, StoreError> => Ok(run(
+    c,
+    "UPDATE ceeauth_sessions SET token = ?2, authenticated_at = ?3 WHERE token = ?1 AND user_id = ?4 AND ?3 < idle_until AND ?3 < expires_at",
+    Args.none().digest(r.token)?.digest(r.next)?.integer(r.now)?.id(user)?,
+)? > 0);
+
+fn renewSession(c: borrow mut Connection, r: Renewal, proof: Proof) -> Result<Opened, StoreError> {
+    let s = liveSession(c, r.token, r.now)? ?? { return Ok(Opened.Refused); };
+    let enough = prove(c, s.user, proof)?;
+    if (enough == Opened.Done) {
+        let _ = renew(c, s.user, r)?;
+    }
+    return Ok(enough);
+}
+
+fn dropDraft(c: borrow mut Connection, user: Id) -> Result<void, StoreError> {
+    let _ = run(c, "DELETE FROM ceeauth_second_factor_drafts WHERE user_id = ?1", Args.none().id(user)?)?;
+    return Ok();
+}
+
+fn dropCodes(c: borrow mut Connection, user: Id) -> Result<void, StoreError> {
+    let _ = run(c, "DELETE FROM ceeauth_recovery_codes WHERE user_id = ?1", Args.none().id(user)?)?;
+    return Ok();
+}
+
+fn putCodes(c: borrow mut Connection, user: Id, codes: Slice<Digest>) -> Result<void, StoreError> {
+    for (code in codes) {
+        let _ = run(
+            c,
+            "INSERT INTO ceeauth_recovery_codes (user_id, code) VALUES (?1, ?2)",
+            Args.none().id(user)?.digest(code)?,
+        )?;
+    }
+    return Ok();
+}
+
+/// Whether `user` had a second factor. They have none now.
+fn dropSecondFactor(c: borrow mut Connection, user: Id) -> Result<bool, StoreError> {
+    dropCodes(c, user)?;
+    dropDraft(c, user)?;
+    return Ok(run(c, "DELETE FROM ceeauth_second_factors WHERE user_id = ?1", Args.none().id(user)?)? > 0);
+}
+
+fn draftSecondFactor(
+    c: borrow mut Connection,
+    token: Digest,
+    secret: SealedSecret,
+    now: i64,
+    until: i64,
+) -> Result<Id?, StoreError> {
+    let user = tokenOwner(c, token, Purpose.SecondFactor, now)? ?? { return Ok(null); };
+    dropToken(c, user, Purpose.SecondFactor)?;
+    dropDraft(c, user)?;
+    let _ = run(
+        c,
+        "INSERT INTO ceeauth_second_factor_drafts (user_id, secret, until) VALUES (?1, ?2, ?3)",
+        Args.none().id(user)?.sealed(secret)?.integer(until)?,
+    )?;
+    return Ok(Some(user));
+}
+
+fn secondFactorDraft(c: borrow mut Connection, user: Id, now: i64) -> Result<SealedSecret?, StoreError> {
+    let r = row(
+        c,
+        "SELECT secret FROM ceeauth_second_factor_drafts WHERE user_id = ?1 AND ?2 < until",
+        Args.none().id(user)?.integer(now)?,
+    )? ?? { return Ok(null); };
+    return Ok(Some(sealedAt(borrow r, 0)?));
+}
+
+fn turnOnSecondFactor(
+    c: borrow mut Connection,
+    user: Id,
+    secret: SealedSecret,
+    step: i64,
+    codes: Slice<Digest>,
+    keep: Renewal,
+) -> Result<bool, StoreError> {
+    if (secondFactorDraft(c, user, keep.now)? != Some(secret)) {
+        return Ok(false);
+    }
+    if (!renew(c, user, keep)?) {
+        return Ok(false);
+    }
+    let _ = dropSecondFactor(c, user)?;
+    let _ = run(
+        c,
+        "INSERT INTO ceeauth_second_factors (user_id, secret, step, tries, since) VALUES (?1, ?2, ?3, 0, ?4)",
+        Args.none().id(user)?.sealed(secret)?.integer(step)?.integer(keep.now)?,
+    )?;
+    putCodes(c, user, codes)?;
+    let _ = dropSessions(c, user, Some(keep.next))?;
+    return Ok(true);
+}
+
+fn secondFactor(c: borrow mut Connection, user: Id) -> Result<SecondFactor?, StoreError> {
+    let r = row(
+        c,
+        "SELECT since, (SELECT count(*) FROM ceeauth_recovery_codes WHERE user_id = ?1) FROM ceeauth_second_factors WHERE user_id = ?1",
+        Args.none().id(user)?,
+    )? ?? { return Ok(null); };
+    return Ok(
+        Some(SecondFactor { since: integerAt(borrow r, 0)?, codesLeft: truncate<u32>(integerAt(borrow r, 1)?) }),
+    );
+}
+
+fn takeCodeTry(c: borrow mut Connection, user: Id, most: u32) -> Result<CodeTry, StoreError> {
+    let taken = run(
+        c,
+        "UPDATE ceeauth_second_factors SET tries = tries + 1 WHERE user_id = ?1 AND tries < ?2",
+        Args.none().id(user)?.integer(most as i64)?,
+    )?;
+    let r = row(
+        c,
+        "SELECT secret, tries FROM ceeauth_second_factors WHERE user_id = ?1",
+        Args.none().id(user)?,
+    )? ?? { return Ok(CodeTry.None); };
+    if (taken == 0) {
+        return Ok(CodeTry.Stopped);
+    }
+    return Ok(
+        CodeTry.Taken(CodeTaken { secret: sealedAt(borrow r, 0)?, tries: truncate<u32>(integerAt(borrow r, 1)?) }),
+    );
+}
+
+fn replaceRecoveryCodes(c: borrow mut Connection, user: Id, codes: Slice<Digest>) -> Result<bool, StoreError> {
+    if (secondFactor(c, user)?.isNull()) {
+        return Ok(false);
+    }
+    dropCodes(c, user)?;
+    putCodes(c, user, codes)?;
+    return Ok(true);
+}

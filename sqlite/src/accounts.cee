@@ -66,6 +66,7 @@ fn dropToken(c: borrow mut Connection, user: Id, purpose: Purpose) -> Result<voi
 fn dropTokens(c: borrow mut Connection, user: Id) -> Result<void, StoreError> {
     dropToken(c, user, Purpose.VerifyEmail)?;
     dropToken(c, user, Purpose.ChangeEmail)?;
+    dropToken(c, user, Purpose.SecondFactor)?;
     return dropToken(c, user, Purpose.ResetPassword);
 }
 
@@ -74,20 +75,40 @@ fn setPassword(
     user: Id,
     epoch: u64,
     hash: StringView,
-    keep: Digest?,
-) -> Result<bool, StoreError> {
-    let changed = run(
-        c,
-        "UPDATE ceeauth_users SET password_hash = ?3, epoch = ?4 WHERE id = ?1 AND epoch = ?2",
-        Args.none().id(user)?.integer(truncate<i64>(epoch))?.text(hash)?.integer(truncate<i64>(epoch.wrappingAdd(1)))?,
-    )?;
-    if (changed == 0) {
-        return Ok(false);
+    keep: Renewal?,
+    proof: Proof?,
+) -> Result<Opened, StoreError> {
+    let present = userById(c, user)? ?? { return Ok(Opened.Refused); };
+    if (present.epoch != epoch) {
+        return Ok(Opened.Refused);
     }
-    let _ = dropSessions(c, user, keep)?;
+    var stays: Digest? = null;
+    if (keep is Some(k)) {
+        let s = liveSession(c, k.token, k.now)? ?? { return Ok(Opened.Refused); };
+        if (s.user != user) {
+            return Ok(Opened.Refused);
+        }
+        stays = Some(k.next);
+    }
+    if (proof is Some(p)) {
+        let enough = prove(c, user, p)?;
+        if (enough != Opened.Done) {
+            return Ok(enough);
+        }
+    }
+    if (keep is Some(k)) {
+        let _ = renew(c, user, k)?;
+    }
+    let _ = run(
+        c,
+        "UPDATE ceeauth_users SET password_hash = ?2, epoch = epoch + 1 WHERE id = ?1",
+        Args.none().id(user)?.text(hash)?,
+    )?;
+    let _ = dropSessions(c, user, stays)?;
     dropToken(c, user, Purpose.ResetPassword)?;
     dropToken(c, user, Purpose.ChangeEmail)?;
-    return Ok(true);
+    dropToken(c, user, Purpose.SecondFactor)?;
+    return Ok(Opened.Done);
 }
 
 fn setDisabled(c: borrow mut Connection, user: Id, disabled: bool) -> Result<bool, StoreError> {
@@ -99,6 +120,7 @@ fn setDisabled(c: borrow mut Connection, user: Id, disabled: bool) -> Result<boo
     }
     let _ = dropSessions(c, user, null)?;
     dropTokens(c, user)?;
+    dropDraft(c, user)?;
     dropInvitationsBy(c, user, null, Role.Member)?;
     return Ok(true);
 }
@@ -116,6 +138,7 @@ fn deleteUser(c: borrow mut Connection, user: Id) -> Result<Change, StoreError> 
     }
     let _ = dropSessions(c, user, null)?;
     dropTokens(c, user)?;
+    let _ = dropSecondFactor(c, user)?;
     dropInvitationsBy(c, user, null, Role.Member)?;
     let _ = run(c, "DELETE FROM ceeauth_members WHERE user_id = ?1", Args.none().id(user)?)?;
     let _ = run(c, "DELETE FROM ceeauth_users WHERE id = ?1", Args.none().id(user)?)?;
@@ -124,10 +147,14 @@ fn deleteUser(c: borrow mut Connection, user: Id) -> Result<Change, StoreError> 
 
 // ---- Sessions
 
-fn createSession(c: borrow mut Connection, s: borrow Session, epoch: u64) -> Result<bool, StoreError> {
-    let user = userById(c, s.user)? ?? { return Ok(false); };
+fn createSession(c: borrow mut Connection, s: borrow Session, epoch: u64, proof: Proof) -> Result<Opened, StoreError> {
+    let user = userById(c, s.user)? ?? { return Ok(Opened.Refused); };
     if (user.disabled || user.epoch != epoch) {
-        return Ok(false);
+        return Ok(Opened.Refused);
+    }
+    let enough = prove(c, s.user, proof)?;
+    if (enough != Opened.Done) {
+        return Ok(enough);
     }
     let args = Args.none().digest(s.token)?.id(s.id)?.id(s.user)?.text(s.device.view())?.integer(s.createdAt)?;
     let _ = run(
@@ -135,7 +162,7 @@ fn createSession(c: borrow mut Connection, s: borrow Session, epoch: u64) -> Res
         "INSERT INTO ceeauth_sessions (token, id, user_id, device, created_at, authenticated_at, seen_at, idle_until, expires_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
         args.integer(s.authenticatedAt)?.integer(s.seenAt)?.integer(s.idleUntil)?.integer(s.expiresAt)?,
     )?;
-    return Ok(true);
+    return Ok(Opened.Done);
 }
 
 fn liveSession(c: borrow mut Connection, token: Digest, now: i64) -> Result<Session?, StoreError> {
@@ -170,9 +197,11 @@ fn putToken(
         if (t.purpose != Purpose.VerifyEmail) {
             return Ok(false);
         }
-        let shown = proof ?? { return Ok(false); };
-        if (tokenOwner(c, shown, Purpose.ChangeEmail, now)? != Some(t.user)) {
-            return Ok(false);
+        if (secondFactor(c, t.user)?.isNull()) {
+            let shown = proof ?? { return Ok(false); };
+            if (tokenOwner(c, shown, Purpose.ChangeEmail, now)? != Some(t.user)) {
+                return Ok(false);
+            }
         }
     }
     dropToken(c, t.user, t.purpose)?;
@@ -215,6 +244,7 @@ fn verifyEmail(c: borrow mut Connection, token: Digest, now: i64) -> Result<Veri
             )?;
             dropToken(c, user, Purpose.ResetPassword)?;
             dropToken(c, user, Purpose.ChangeEmail)?;
+            dropToken(c, user, Purpose.SecondFactor)?;
         }
     }
     let _ = run(
@@ -235,6 +265,7 @@ fn resetPassword(c: borrow mut Connection, token: Digest, hash: StringView, now:
     let _ = dropSessions(c, user, null)?;
     dropToken(c, user, Purpose.ResetPassword)?;
     dropToken(c, user, Purpose.ChangeEmail)?;
+    dropToken(c, user, Purpose.SecondFactor)?;
     return Ok(Some(user));
 }
 
@@ -275,6 +306,7 @@ fn purge(c: borrow mut Connection, now: i64) -> Result<u64, StoreError> {
         Args.none().integer(now)?,
     )?;
     gone += run(c, "DELETE FROM ceeauth_tokens WHERE expires_at <= ?1", Args.none().integer(now)?)?;
+    gone += run(c, "DELETE FROM ceeauth_second_factor_drafts WHERE until <= ?1", Args.none().integer(now)?)?;
     gone += run(c, "DELETE FROM ceeauth_invitations WHERE expires_at <= ?1", Args.none().integer(now)?)?;
     gone += run(c, "DELETE FROM ceeauth_throttles WHERE until <= ?1", Args.none().integer(now)?)?;
     return Ok(truncate<u64>(gone));

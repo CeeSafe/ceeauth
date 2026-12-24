@@ -72,11 +72,15 @@ class Served:
         raise SystemExit(f"FAILED: transactions are left open: {left}")
 
 
+# What each process says after a round, in this order: whether it was the one to get it.
+NAMES = ("address", "session", "token", "try", "code", "recovery code", "guess")
+
+
 def races(databases, rounds):
     for n in range(20):
         file = databases.new(f"m{n}")
         finish([start("migrate", file) for _ in range(PROCESSES)])
-        expect("versions", [("1",)], databases.rows(file, "SELECT version FROM ceeauth_schema"))
+        expect("versions", [("2",)], databases.rows(file, "SELECT version FROM ceeauth_schema"))
     print(f"{PROCESSES} processes migrate one new database, 20 times: ok")
 
     file = databases.new("race")
@@ -84,27 +88,29 @@ def races(databases, rounds):
     finish([start("prepare", file, rounds)])
     began = time.monotonic()
     processes = [start("race", file, rounds, n) for n in range(PROCESSES)]
-    winners = [[0] * PROCESSES for _ in range(4)]
+    winners = [[0] * PROCESSES for _ in NAMES]
     for r in range(rounds):
         for p in processes:
             p.stdin.write("\n")
             p.stdin.flush()
         said = [p.stdout.readline().split() for p in processes]
-        if any(len(s) != 4 for s in said):
-            raise SystemExit(f"FAILED: a process gave up: {[p.stderr.read() for p, s in zip(processes, said) if len(s) != 4]}")
-        for what, name in enumerate(("address", "session", "token", "try")):
+        if any(len(s) != len(NAMES) for s in said):
+            raise SystemExit(f"FAILED: a process gave up: {[p.stderr.read() for p, s in zip(processes, said) if len(s) != len(NAMES)]}")
+        for what, name in enumerate(NAMES):
             won = [n for n, s in enumerate(said) if s[what] == "true"]
-            if name != "try":
+            if name not in ("try", "guess"):
                 expect(f"winners of the {name} in round {r}", 1, len(won))
             for n in won:
                 winners[what][n] += 1
     finish(processes)
     took = time.monotonic() - began
-    expect("tries taken", min(10, rounds * PROCESSES), sum(winners[3]))
+    for name in ("try", "guess"):
+        expect(f"taken of the kind {name}", min(10, rounds * PROCESSES), sum(winners[NAMES.index(name)]))
+    single = [w for w, name in zip(winners, NAMES) if name not in ("try", "guess")]
     databases.sound(file)
-    if any(sum(1 for n in w if n > 0) < 2 for w in winners[:3]):
+    if any(sum(1 for n in w if n > 0) < 2 for w in single):
         raise SystemExit(f"FAILED: one process won everything, so nothing raced: {winners}")
-    print(f"{PROCESSES} processes, {rounds} rounds, {took:.1f} s: one winner each time; who won how often: {winners[:3]}")
+    print(f"{PROCESSES} processes, {rounds} rounds, {took:.1f} s: one winner each time; who won how often: {single}")
 
 
 def kills(databases, times):

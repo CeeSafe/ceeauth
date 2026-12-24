@@ -1,0 +1,314 @@
+// Codes from an authenticator app (RFC 6238), recovery codes, and how the app's secret is kept.
+
+/// The seconds that a code is for, in milliseconds. Apps take no other, or ignore that it is another.
+const STEP_MS: i64 = 30000;
+
+/// The bytes of a secret: what RFC 4226 §4 recommends.
+const SECRET_LENGTH: usize = 20;
+
+/// The characters of a recovery code: five random bits each.
+const RECOVERY_LENGTH: usize = 16;
+
+/// The first byte of a sealed secret: how it was sealed.
+const SEAL: u8 = 1;
+
+/// The bytes of a sealed secret: `SEAL`, 16 that its key was made with, the secret, and a tag of 16.
+const SEALED_LENGTH: usize = 53;
+
+/// RFC 4648's alphabet, which apps read a secret in.
+const BASE32: StringView = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+
+/// Crockford's alphabet, which leaves out I, L, O and U: people write recovery codes down.
+const RECOVERY: StringView = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+
+/// A key of the application that the secrets of second factors are encrypted with in the store. It must not be kept in
+/// the same database, or a thief of that has both.
+public struct SecretKey {
+    private bytes: [u8; 32];
+
+    drop {
+        Secret.wipe(mut this.bytes);
+    }
+}
+
+impl SecretKey {
+    /// The key that `hex` writes with 64 hexadecimal digits, such as `openssl rand -hex 32` prints; null if it is not
+    /// that.
+    public fn parse(hex: StringView) -> SecretKey? {
+        let text = hex.trim();
+        if (text.length != 64) {
+            return null;
+        }
+        var key = SecretKey { bytes: [0u8; 32] };
+        for (i in 0..64usize) {
+            let c = text.byteAt(i) | 32;
+            let digit = if (c >= 48 && c <= 57) c - 48 else if (c >= 97 && c <= 102) c - 87 else 16;
+            if (digit > 15) {
+                return null;
+            }
+            key.bytes[i / 2] = key.bytes[i / 2] * 16 + digit;
+        }
+        return Some(key);
+    }
+
+    /// The cipher for the secret of `user` that was sealed with `salt`. Each secret has a key of its own, so that no nonce
+    /// is ever used twice.
+    fn cipher(borrow this, user: Id, salt: Slice<u8>) -> ChaCha20Poly1305? {
+        var mac = HmacSha256.create(this.bytes[..]);
+        mac.update("ceeauth second factor\0".bytes());
+        mac.update(user.bytes[..]);
+        mac.update(salt);
+        var key = mac.finish();
+        let made = ChaCha20Poly1305.create(key[..]);
+        Secret.wipe(mut key);
+        return made;
+    }
+
+    /// `secret` as the store keeps it.
+    fn seal(borrow this, user: Id, secret: borrow [u8; SECRET_LENGTH]) -> Result<SealedSecret, AuthError> {
+        var out = [0u8; SEALED_LENGTH];
+        out[0] = SEAL;
+        Random.fill(mut out[1..17]).mapErr((e) => AuthError.NoRandom)?;
+        for (i in 0..SECRET_LENGTH) {
+            out[17 + i] = secret[i];
+        }
+        let cipher = this.cipher(user, out[1..17]) ?? { return Err(AuthError.Corrupt); };
+        let tag = cipher.seal([0u8; 12], user.bytes[..], mut out[17..17 + SECRET_LENGTH]);
+        for (i in 0..16usize) {
+            out[17 + SECRET_LENGTH + i] = tag[i];
+        }
+        return Ok(SealedSecret { bytes: out });
+    }
+
+    /// The secret in `sealed`; null if this key, for this user, did not seal it.
+    fn open(borrow this, user: Id, kept: borrow SealedSecret) -> [u8; SECRET_LENGTH]? {
+        let sealed = kept.bytes[..];
+        if (sealed[0] != SEAL) {
+            return null;
+        }
+        let cipher = this.cipher(user, sealed[1..17]) ?? { return null; };
+        var secret = [0u8; SECRET_LENGTH];
+        for (i in 0..SECRET_LENGTH) {
+            secret[i] = sealed[17 + i];
+        }
+        var tag = [0u8; 16];
+        for (i in 0..16usize) {
+            tag[i] = sealed[17 + SECRET_LENGTH + i];
+        }
+        return if (cipher.open([0u8; 12], user.bytes[..], mut secret[..], tag)) Some(secret) else null;
+    }
+}
+
+/// A new secret for an app.
+fn newSecret() -> Result<[u8; SECRET_LENGTH], AuthError> {
+    var secret = [0u8; SECRET_LENGTH];
+    Random.fill(mut secret[..]).mapErr((e) => AuthError.NoRandom)?;
+    return Ok(secret);
+}
+
+/// HMAC-SHA1 (RFC 2104). What is broken in SHA-1 is that two texts with one digest can be made, which is of no use
+/// against this.
+fn hmacSha1(key: Slice<u8>, message: Slice<u8>) -> [u8; 20] {
+    var inner = [0x36u8; 64];
+    var outer = [0x5cu8; 64];
+    let short = Sha1.of(key);
+    let used = if (key.length > 64) short[..] else key;
+    for (i in 0..used.length) {
+        inner[i] = inner[i] ^ used[i];
+        outer[i] = outer[i] ^ used[i];
+    }
+    var first = Sha1.create();
+    first.update(inner[..]);
+    first.update(message);
+    let middle = first.finish();
+    var second = Sha1.create();
+    second.update(outer[..]);
+    second.update(middle[..]);
+    Secret.wipe(mut inner);
+    Secret.wipe(mut outer);
+    return second.finish();
+}
+
+/// The last `digits` digits, at most 8, of the code for `step` (RFC 4226 §5.3).
+fn codeAt(secret: Slice<u8>, step: i64, digits: u32) -> u32 {
+    var message = [0u8; 8];
+    ByteOrder.writeU64BE(mut message[..], 0, truncate<u64>(step));
+    let mac = hmacSha1(secret, message[..]);
+    let at = (mac[19] & 15) as usize;
+    let whole = ByteOrder.readU32BE(mac[..], at) & 0x7fffffffu32;
+    var modulus: u32 = 1;
+    for (i in 0..digits) {
+        modulus *= 10;
+    }
+    return whole % modulus;
+}
+
+/// The time step that `code` is for, of those that are good at `now`: the present one, the one before and the one after,
+/// for clocks that differ. The latest, if it is for several; null if it is for none.
+fn stepOf(secret: Slice<u8>, code: u32, now: i64) -> i64? {
+    let present = now / STEP_MS;
+    var found: i64? = null;
+    for (step in present - 1..present + 2) {
+        if (codeAt(secret, step, 6) == code) {
+            found = Some(step);
+        }
+    }
+    return found;
+}
+
+/// What somebody typed where a code is asked for.
+enum Typed {
+    Nothing,
+    /// Six digits, from the app.
+    App(u32),
+    /// The digest of a recovery code.
+    Recovery(Digest),
+    /// Neither.
+    Other,
+}
+
+/// `text` without the spaces and dashes that people type, read as a code of `user`.
+fn typedCode(user: Id, text: StringView) -> Typed {
+    var kept = [0u8; RECOVERY_LENGTH];
+    var length: usize = 0;
+    for (b in text.bytes()) {
+        if (b == ' ' || b == '-') {
+            continue;
+        }
+        if (length == RECOVERY_LENGTH) {
+            return Typed.Other;
+        }
+        kept[length] = b;
+        length += 1;
+    }
+    if (length == 0) {
+        return Typed.Nothing;
+    }
+    if (length == 6) {
+        var n: u32 = 0;
+        for (b in kept[..6]) {
+            if (b < '0' || b > '9') {
+                return Typed.Other;
+            }
+            n = n * 10 + (b - '0') as u32;
+        }
+        return Typed.App(n);
+    }
+    if (length != RECOVERY_LENGTH) {
+        return Typed.Other;
+    }
+    for (i in 0..RECOVERY_LENGTH) {
+        let c = if (kept[i] >= 'a' && kept[i] <= 'z') kept[i] - 32 else kept[i];
+        // As Crockford has it: what is easily mistaken is read as what it was.
+        kept[i] = if (c == 'O') '0' else if (c == 'I' || c == 'L') '1' else c;
+        if (RECOVERY.indexOf(StringView.fromUtf8(kept[i..i + 1]) ?? "?").isNull()) {
+            return Typed.Other;
+        }
+    }
+    return Typed.Recovery(recoveryDigest(user, kept[..]));
+}
+
+/// What the store knows a recovery code by. The user is in it, so that a guess is one at one user's codes.
+fn recoveryDigest(user: Id, code: Slice<u8>) -> Digest {
+    var h = Sha256.create();
+    h.update("ceeauth recovery\0".bytes());
+    h.update(user.bytes[..]);
+    h.update(code);
+    return Digest { bytes: h.finish() };
+}
+
+/// A new recovery code, with dashes.
+fn newRecoveryCode() -> Result<String, AuthError> {
+    var random = [0u8; RECOVERY_LENGTH];
+    Random.fill(mut random[..]).mapErr((e) => AuthError.NoRandom)?;
+    var out = String.withCapacity(RECOVERY_LENGTH + 3).mapErr(noMemory)?;
+    for (i in 0..RECOVERY_LENGTH) {
+        if (i > 0 && i % 4 == 0) {
+            out.append("-").mapErr(noMemory)?;
+        }
+        let at = (random[i] & 31) as usize;
+        out.append(RECOVERY[at..at + 1]).mapErr(noMemory)?;
+    }
+    Secret.wipe(mut random);
+    return Ok(out);
+}
+
+/// `bytes` in base32 without padding (RFC 4648 §6).
+fn base32(bytes: Slice<u8>) -> Result<String, AllocError> {
+    var out = String.withCapacity((bytes.length * 8 + 4) / 5)?;
+    var held: u32 = 0;
+    var bits: u32 = 0;
+    for (b in bytes) {
+        held = (held << 8 | b as u32) & 0xfffu32;
+        bits += 8;
+        while (bits >= 5) {
+            bits -= 5;
+            let at = (held >> bits & 31) as usize;
+            out.append(BASE32[at..at + 1])?;
+        }
+    }
+    if (bits > 0) {
+        let at = (held << (5 - bits) & 31) as usize;
+        out.append(BASE32[at..at + 1])?;
+    }
+    return Ok(out);
+}
+
+/// What an app scans: `secret`, in base32, for the account `email` at `issuer`.
+fn scanned(issuer: StringView, email: StringView, secret: StringView) -> Result<String, AllocError> {
+    var out = String.from("otpauth://totp/")?;
+    escape(mut out, issuer)?;
+    out.append(":")?;
+    escape(mut out, email)?;
+    out.append("?secret=")?;
+    out.append(secret)?;
+    out.append("&issuer=")?;
+    escape(mut out, issuer)?;
+    return Ok(out);
+}
+
+/// Appends `text` with everything but RFC 3986's unreserved characters escaped.
+fn escape(out: borrow mut String, text: StringView) -> Result<void, AllocError> {
+    for (i in 0..text.length) {
+        let b = text.byteAt(i);
+        let plain = b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b >= '0' && b <= '9';
+        if (plain || b == '-' || b == '.' || b == '_' || b == '~') {
+            out.append(text[i..i + 1])?;
+        } else {
+            out.append("%")?;
+            out.appendHex(b as u64, 2, true)?;
+        }
+    }
+    return Ok();
+}
+
+@test
+fn codesAreThoseOfTheStandard() -> Result<void, TestFailure> {
+    // RFC 6238, appendix B.
+    let secret = "12345678901234567890".bytes();
+    let times: [i64; 6] = [59, 1111111109, 1111111111, 1234567890, 2000000000, 20000000000];
+    let codes: [u32; 6] = [94287082, 7081804, 14050471, 89005924, 69279037, 65353130];
+    for (i in 0..6usize) {
+        Check.equalU64(codes[i] as u64, codeAt(secret, times[i] / 30, 8) as u64)?;
+    }
+    return Ok();
+}
+
+@test
+fn hmacIsThatOfTheStandard() -> Result<void, TestFailure> {
+    // RFC 2202, test cases 1, 2 and 6: the last has a key that is longer than a block.
+    let first = hmacSha1(([0x0bu8; 20])[..], "Hi There".bytes());
+    Check.equalText("b617318655057264e28bc0b6fb378c8ef146be00", hex(first)?.view())?;
+    let long = hmacSha1(([0xaau8; 80])[..], "Test Using Larger Than Block-Size Key - Hash Key First".bytes());
+    Check.equalText("aa4ae5e15272d00e95705637ce8a3b55ed402112", hex(long)?.view())?;
+    let jefe = hmacSha1("Jefe".bytes(), "what do ya want for nothing?".bytes());
+    return Check.equalText("effcdf6ae5eb2fa2d27416d5f184df9c259a7c79", hex(jefe)?.view());
+}
+
+fn hex(bytes: [u8; 20]) -> Result<String, TestFailure> {
+    var out = String.create();
+    for (b in bytes[..]) {
+        out.appendHex(b as u64, 2, false).mapErr((e) => TestFailure.create("out of memory"))?;
+    }
+    return Ok(out);
+}

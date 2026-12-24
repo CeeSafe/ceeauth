@@ -192,6 +192,45 @@ async fn migratingAgainChangesNothingIn(place: borrow Place) -> Result<void, Tes
     return Check.isTrue(kept.id == Id.fromU64(1), "the same user");
 }
 
+/// A file of version 1, the first that was released, has none of the tables of a second factor.
+@test
+fn aFileOfVersionOneIsBroughtUpToDate() -> Result<void, TestFailure> {
+    let place = Place.create()?;
+    return Async.run(aFileOfVersionOneIsBroughtUpToDateIn(borrow place));
+}
+
+async fn aFileOfVersionOneIsBroughtUpToDateIn(place: borrow Place) -> Result<void, TestFailure> {
+    let path = await place.migrated()?;
+    {
+        let store = done(await SqliteStore.open(path.view(), 1))?;
+        Check.isTrue(ok(await store.createUser(person(1, "a@x")?))? == Created.Done, "a user")?;
+    }
+    for (sql in [
+        "DROP TABLE ceeauth_second_factors",
+        "DROP TABLE ceeauth_second_factor_drafts",
+        "DROP TABLE ceeauth_recovery_codes",
+        "UPDATE ceeauth_schema SET version = 1",
+    ]) {
+        Check.isTrue(await meddle(path.view(), sql)?, sql)?;
+    }
+    Check.isTrue((await SqliteStore.open(path.view(), 1)) is Err(OpenError.OldSchema(1)), "it is older")?;
+    done(await SqliteStore.migrate(path.view()))?;
+    let store = done(await SqliteStore.open(path.view(), 1))?;
+    let kept = ok(await store.userByEmail("a@x"))? ?? { return Check.fail("the user is there"); };
+    Check.isTrue(kept.id == Id.fromU64(1), "the same user")?;
+    let token = Digest { bytes: [5u8; 32] };
+    let link = OneTimeToken {
+        token: token,
+        user: Id.fromU64(1),
+        purpose: Purpose.SecondFactor,
+        email: String.from("a@x").mapErr(memory)?,
+        expiresAt: 100,
+    };
+    Check.isTrue(ok(await store.putToken(link, null, 1))?, "a link")?;
+    let whose = ok(await store.draftSecondFactor(token, SealedSecret { bytes: [7u8; 53] }, 1, 50))?;
+    return Check.isTrue(whose == Some(Id.fromU64(1)), "the new tables are there");
+}
+
 /// The tables refuse by themselves what the store never writes.
 @test
 fn theTablesRefuseNonsense() -> Result<void, TestFailure> {
@@ -217,6 +256,12 @@ async fn theTablesRefuseNonsenseIn(place: borrow Place) -> Result<void, TestFail
         "PRAGMA foreign_keys = ON; INSERT INTO ceeauth_sessions VALUES (randomblob(32), randomblob(16), randomblob(16), '', 0, 0, 0, 0, 0)",
         "PRAGMA foreign_keys = ON; INSERT INTO ceeauth_members VALUES (randomblob(16), zeroblob(16), 1, 0)",
         "INSERT INTO ceeauth_tokens VALUES (randomblob(32), zeroblob(16), 1, 'a@x', 0), (randomblob(32), zeroblob(16), 1, 'a@x', 0)",
+        "INSERT INTO ceeauth_second_factors VALUES (zeroblob(16), zeroblob(52), 0, 0, 0)",
+        "INSERT INTO ceeauth_second_factors VALUES (zeroblob(16), zeroblob(53), 'x', 0, 0)",
+        "PRAGMA foreign_keys = ON; INSERT INTO ceeauth_second_factors VALUES (randomblob(16), zeroblob(53), 0, 0, 0)",
+        "PRAGMA foreign_keys = ON; INSERT INTO ceeauth_second_factor_drafts VALUES (randomblob(16), zeroblob(53), 0)",
+        "PRAGMA foreign_keys = ON; INSERT INTO ceeauth_recovery_codes VALUES (randomblob(16), zeroblob(32))",
+        "INSERT INTO ceeauth_recovery_codes VALUES (zeroblob(16), zeroblob(31))",
         "INSERT INTO ceeauth_schema VALUES (2, 1)",
     ];
     for (i in 0..refused.length) {
@@ -246,7 +291,7 @@ async fn unknownValuesAreCorruptIn(place: borrow Place) -> Result<void, TestFail
     Check.isTrue((await store.organizationsOf(a)) is Err(StoreError.Corrupt), "organizationsOf")?;
     Check.isTrue((await store.setRole(org, a, Role.Admin, null)) is Err(StoreError.Corrupt), "setRole")?;
 
-    let event = "INSERT INTO ceeauth_events (at, kind, user_id, address) VALUES (1, 22, (SELECT id FROM ceeauth_users), '')";
+    let event = "INSERT INTO ceeauth_events (at, kind, user_id, address) VALUES (1, 27, (SELECT id FROM ceeauth_users), '')";
     Check.isTrue(await meddle(path.view(), event)?, "an event of the future")?;
     Check.isTrue((await store.eventsOf(a, 9)) is Err(StoreError.Corrupt), "eventsOf")?;
     Check.isTrue(await meddle(path.view(), "UPDATE ceeauth_events SET kind = 1, by_id = x'0102'")?, "an id that is short")?;
@@ -301,8 +346,8 @@ async fn aChangeIsWholeOrReportedIn(place: borrow Place) -> Result<void, TestFai
         idleUntil: 1000,
         expiresAt: 1000,
     };
-    Check.isTrue(ok(await store.createSession(visit, 0))?, "a session")?;
-    let changed = await store.setPassword(a, 0, "hash", null);
+    Check.isTrue(ok(await store.createSession(visit, 0, Proof.Password))? == Opened.Done, "a session")?;
+    let changed = await store.setPassword(a, 0, "hash", null, null);
     let user = ok(await store.userById(a))? ?? { return Check.fail("the user is there"); };
     let sessions = ok(await store.sessionsOf(a, 1))?;
     if (changed.isOk()) {
@@ -311,6 +356,53 @@ async fn aChangeIsWholeOrReportedIn(place: borrow Place) -> Result<void, TestFai
         Check.isTrue(user.epoch == 0 && sessions.length == 1, "a change that failed is not there")?;
     }
     ok(await store.endSessions(a, null))?;
+    return Ok();
+}
+
+/// For the sweeps too: a second factor is on with its codes and the session's new token, or is not on at all.
+@test
+fn turningItOnIsWholeOrReported() -> Result<void, TestFailure> {
+    let place = Place.create()?;
+    return Async.run(turningItOnIsWholeOrReportedIn(borrow place));
+}
+
+async fn turningItOnIsWholeOrReportedIn(place: borrow Place) -> Result<void, TestFailure> {
+    let path = await place.migrated()?;
+    let store = done(await SqliteStore.open(path.view(), 1))?;
+    let a = Id.fromU64(1);
+    let _ = ok(await store.createUser(person(1, "a@x")?))?;
+    let visit = Session {
+        token: Digest { bytes: [7u8; 32] },
+        id: Id.fromU64(2),
+        user: a,
+        device: String.create(),
+        createdAt: 1,
+        authenticatedAt: 1,
+        seenAt: 1,
+        idleUntil: 1000,
+        expiresAt: 1000,
+    };
+    Check.isTrue(ok(await store.createSession(visit, 0, Proof.Password))? == Opened.Done, "a session")?;
+    let link = Digest { bytes: [5u8; 32] };
+    let email = String.from("a@x").mapErr(memory)?;
+    let token = OneTimeToken { token: link, user: a, purpose: Purpose.SecondFactor, email: email, expiresAt: 100 };
+    Check.isTrue(ok(await store.putToken(token, null, 1))?, "a link")?;
+    let secret = SealedSecret { bytes: [9u8; 53] };
+    Check.isTrue(ok(await store.draftSecondFactor(link, secret, 1, 50))? == Some(a), "a secret")?;
+    let codes = [Digest { bytes: [1u8; 32] }, Digest { bytes: [2u8; 32] }];
+    let old = Digest { bytes: [7u8; 32] };
+    let next = Digest { bytes: [8u8; 32] };
+    let on = await store.turnOnSecondFactor(a, secret, 100, codes[..], Renewal { token: old, next: next, now: 2 });
+    let factor = ok(await store.secondFactor(a))?;
+    let was = ok(await store.session(old, 2))?.isSome();
+    let isNow = ok(await store.session(next, 2))?.isSome();
+    if (on.isOk()) {
+        Check.isTrue(factor is Some(f) && f.codesLeft == 2 && !was && isNow, "what is reported is whole")?;
+    } else {
+        Check.isTrue(factor.isNull() && was && !isNow, "what failed is not there")?;
+        Check.isTrue(ok(await store.secondFactorDraft(a, 2))? == Some(secret), "and can be tried again")?;
+    }
+    Check.isTrue(ok(await store.dropSecondFactor(a))? == on.isOk(), "it is turned off")?;
     return Ok();
 }
 

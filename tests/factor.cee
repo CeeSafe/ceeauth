@@ -1,0 +1,520 @@
+// The second factor.
+
+/// An authenticator app.
+struct App {
+    secret: Vector<u8>;
+}
+
+impl App {
+    /// The app that was told `text`, in base32.
+    fn told(text: StringView) -> Result<App, TestFailure> {
+        var bytes = Vector<u8>.create();
+        var held: u32 = 0;
+        var bits: u32 = 0;
+        for (c in text.bytes()) {
+            let digit = if (c >= 'A' && c <= 'Z') c - 65 else if (c >= '2' && c <= '7') c - 24 else 99;
+            Check.isTrue(digit < 32, "a secret is in base32")?;
+            held = (held << 5 | digit as u32) & 0xffffu32;
+            bits += 5;
+            if (bits >= 8) {
+                bits -= 8;
+                bytes.push(truncate<u8>(held >> bits)).mapErr(memory)?;
+            }
+        }
+        return Ok(App { secret: bytes });
+    }
+
+    /// What it shows when its clock is `steps` steps of 30 seconds ahead of the server's.
+    fn shows(borrow this, w: borrow World, steps: i64) -> Result<String, TestFailure> {
+        let now = truncate<i64>(w.ms.get().load());
+        let code = codeAt(this.secret.view(), now / 30000 + steps, 6);
+        return String.format($"{code:06}").mapErr(memory);
+    }
+}
+
+impl World {
+    /// The same with other keys of the application.
+    fn withKeys(this, keys: Vector<SecretKey>) -> Result<World, TestFailure> {
+        let issuer = String.from("Kim & Co").mapErr(memory)?;
+        return Ok(World {
+            auth: this.auth.withSecondFactor(issuer, keys),
+            mails: this.mails,
+            ms: this.ms,
+            asked: this.asked,
+            client: this.client,
+        });
+    }
+}
+
+/// A user with a second factor, and what they have.
+struct Careful {
+    token: String;
+    app: App;
+    codes: Vector<String>;
+}
+
+fn factored<T>(r: FactorResult<T>) -> Result<T, TestFailure> => match (r) {
+    FactorResult.Done(v) => Ok(v),
+    FactorResult.NoSession => Err(TestFailure.create("there is no session")),
+    FactorResult.LoginAgain => Err(TestFailure.create("the login is old")),
+    FactorResult.NeedsLink => Err(TestFailure.create("a link is needed")),
+    FactorResult.WrongCode => Err(TestFailure.create("the code is refused")),
+    FactorResult.Off => Err(TestFailure.create("there is no second factor")),
+    FactorResult.NotSetUp => Err(TestFailure.create("there is no key")),
+};
+
+/// The link that the user of `token`, whose address is `email`, sets an app up with.
+async fn factorLink(w: borrow World, token: StringView, email: StringView) -> Result<String, TestFailure> {
+    let asked = ok(await w.auth.requestSecondFactor(token, borrow w.client))?;
+    Check.isTrue(asked == MailResult.Sent, "a link to set an app up")?;
+    return await w.mail(MailKind.SecondFactor, email);
+}
+
+/// Turns a second factor on, from the session `token`.
+async fn turnOn(w: borrow World, token: StringView, email: StringView) -> Result<Careful, TestFailure> {
+    let link = await factorLink(w, token, email)?;
+    let setup = factored(ok(await w.auth.beginSecondFactor(token, link.view()))?)?;
+    let app = App.told(setup.secret.view())?;
+    let code = app.shows(w, 0)?;
+    let on = factored(ok(await w.auth.confirmSecondFactor(token, code.view(), borrow w.client))?)?;
+    let _ = await w.mail(MailKind.SecondFactorOn, email)?;
+    // So that the next code is another one.
+    w.pass(30000);
+    return Ok(Careful { token: on.login.token, app: app, codes: on.codes });
+}
+
+async fn enter(
+    w: borrow World,
+    email: StringView,
+    password: StringView,
+    code: StringView,
+) -> Result<LoginResult, TestFailure> =>
+    ok(await w.auth.login(email, password, Some(code), borrow w.client));
+
+@test
+async fn turningASecondFactorOn() -> Result<void, TestFailure> {
+    let w = world(0, 0)?;
+    let ann = await w.join("ann+1@x.org", LONG)?;
+    let phone = entered(await w.login("ann+1@x.org", LONG)?)?;
+    let bob = await w.join("bob@x.org", LONG)?;
+    let none = ok(await w.auth.secondFactor(ann.view()))?;
+    Check.isTrue(none is FactorResult.Off, "it is off until somebody turns it on")?;
+
+    // Whoever has the password, and not the mailbox, cannot turn it on.
+    let his = await factorLink(borrow w, bob.view(), "bob@x.org")?;
+    for (link in ["", "nothing", his.view()]) {
+        let r = ok(await w.auth.beginSecondFactor(ann.view(), link))?;
+        Check.isTrue(r is FactorResult.NeedsLink, "it takes the link from the user's mailbox")?;
+    }
+    let link = await factorLink(borrow w, ann.view(), "ann+1@x.org")?;
+    let setup = factored(ok(await w.auth.beginSecondFactor(ann.view(), link.view()))?)?;
+    let again = ok(await w.auth.beginSecondFactor(ann.view(), link.view()))?;
+    Check.isTrue(again is FactorResult.NeedsLink, "a link is good once")?;
+    let secret = setup.secret.view();
+    Check.equalU64(32, secret.length as u64)?;
+    let uri =
+        String.format($"otpauth://totp/Kim%20%26%20Co:ann%2B1%40x.org?secret={secret}&issuer=Kim%20%26%20Co").mapErr(
+            memory,
+        )?;
+    Check.equalText(uri.view(), setup.uri.view())?;
+
+    // Nothing is on before a code shows that the app has it.
+    let _ = entered(await w.login("ann+1@x.org", LONG)?)?;
+    let app = App.told(secret)?;
+    let old = app.shows(borrow w, -2)?;
+    for (code in ["", "12345", "abcdef", "ABCD-EFGH-JKMN-PQRS", old.view()]) {
+        let r = ok(await w.auth.confirmSecondFactor(ann.view(), code, borrow w.client))?;
+        Check.isTrue(r is FactorResult.WrongCode, "only the app's code turns it on")?;
+    }
+    let first = app.shows(borrow w, 0)?;
+    let theirs = ok(await w.auth.confirmSecondFactor(bob.view(), first.view(), borrow w.client))?;
+    Check.isTrue(theirs is FactorResult.NeedsLink, "and only for its user")?;
+    let on = factored(ok(await w.auth.confirmSecondFactor(ann.view(), first.view(), borrow w.client))?)?;
+    let _ = await w.mail(MailKind.SecondFactorOn, "ann+1@x.org")?;
+    Check.equalU64(10, on.codes.length as u64)?;
+    for (i in 0..on.codes.length) {
+        Check.equalU64(19, on.codes[i].length as u64)?;
+        for (k in 0..i) {
+            Check.isFalse(on.codes[i].view() == on.codes[k].view(), "each recovery code is another")?;
+        }
+    }
+    Check.isFalse(await w.live(borrow phone)?, "every other session ends: a password was enough for them")?;
+    Check.isFalse(await w.live(borrow ann)?, "the old token opens nothing")?;
+    Check.isTrue(await w.live(borrow on.login.token)?, "the new one does")?;
+    let shown = factored(ok(await w.auth.secondFactor(on.login.token.view()))?)?;
+    Check.equalU64(10, shown.codesLeft as u64)?;
+    return Check.isTrue(await w.live(borrow bob)?, "another user notices nothing");
+}
+
+@test
+async fn loggingInWithACode() -> Result<void, TestFailure> {
+    let w = world(0, 0)?;
+    let ann = await w.join("ann@x.org", LONG)?;
+    let c = await turnOn(borrow w, ann.view(), "ann@x.org")?;
+    Check.isTrue(await w.login("ann@x.org", LONG)? is LoginResult.NeedsCode, "the password is not enough")?;
+    Check.isTrue(await enter(borrow w, "ann@x.org", LONG, " ")? is LoginResult.NeedsCode, "nor is nothing")?;
+    denied(await w.login("ann@x.org", OTHER)?, "a wrong password does not say that there is a second factor")?;
+    let code = c.app.shows(borrow w, 0)?;
+    denied(await enter(borrow w, "ann@x.org", OTHER, code.view())?, "nor with a right code")?;
+    for (wrong in ["1", "12345a", "ABCD-EFGH-JKMN-PQRS", "UUUU-UUUU-UUUU-UUUU", "0123456789012345678901234567890"]) {
+        Check.isTrue(await enter(borrow w, "ann@x.org", LONG, wrong)? is LoginResult.WrongCode, "this is no code")?;
+    }
+    // Those were ten tries at the password.
+    w.pass(600000);
+    let good = c.app.shows(borrow w, 0)?;
+    let old = c.app.shows(borrow w, -2)?;
+    let early = c.app.shows(borrow w, 2)?;
+    for (wrong in [old.view(), early.view()]) {
+        Check.isTrue(await enter(borrow w, "ann@x.org", LONG, wrong)? is LoginResult.WrongCode, "a code has its time")?;
+    }
+    let (front, back) = (good[..3], good[3..]);
+    let spaced = String.format($"{front} {back}").mapErr(memory)?;
+    let s = entered(await enter(borrow w, "ann@x.org", LONG, spaced.view())?)?;
+    Check.isTrue(await w.live(borrow s)?, "the code opens a session")?;
+    let twice = await enter(borrow w, "ann@x.org", LONG, good.view())?;
+    Check.isTrue(twice is LoginResult.WrongCode, "a code is good once")?;
+    let before = c.app.shows(borrow w, -1)?;
+    let earlier = await enter(borrow w, "ann@x.org", LONG, before.view())?;
+    Check.isTrue(earlier is LoginResult.WrongCode, "and those before it are over")?;
+    let ahead = c.app.shows(borrow w, 1)?;
+    let _ = entered(await enter(borrow w, "ann@x.org", LONG, ahead.view())?)?;
+    // A slow phone.
+    w.pass(90000);
+    let behind = c.app.shows(borrow w, -1)?;
+    let _ = entered(await enter(borrow w, "ann@x.org", LONG, behind.view())?)?;
+    let user = kept(await w.auth.store().userByEmail("ann@x.org"))? ?? { return Check.fail("the user is there"); };
+    var refused: u64 = 0;
+    let events = kept(await w.auth.store().eventsOf(user.id, 100))?;
+    for (i in 0..events.length) {
+        if (events[i].kind == EventKind.CodeRefused) {
+            refused += 1;
+        }
+    }
+    return Check.equalU64(9, refused);
+}
+
+@test
+async fn recoveryCodesLogIn() -> Result<void, TestFailure> {
+    let w = world(0, 0)?;
+    let ann = await w.join("ann@x.org", LONG)?;
+    let c = await turnOn(borrow w, ann.view(), "ann@x.org")?;
+    let _ = entered(await enter(borrow w, "ann@x.org", LONG, c.codes[0].view())?)?;
+    var mails = await w.takeMails()?;
+    let told = mails.pop() ?? { return Check.fail("the user is told"); };
+    Check.isTrue(told.kind == MailKind.RecoveryCodeUsed && told.codesLeft == Some(9), "with how many are left")?;
+    let twice = await enter(borrow w, "ann@x.org", LONG, c.codes[0].view())?;
+    Check.isTrue(twice is LoginResult.WrongCode, "a recovery code is good once")?;
+    // As somebody types it who wrote it down.
+    var typed = String.create();
+    for (b in c.codes[1].view().bytes()) {
+        let small = if (b >= 'A' && b <= 'Z') b + 32 else b;
+        let written = if (b == '0') 111 else if (b == '1') 108 else small;
+        if (b != '-') {
+            let _ = typed.appendChar(written as u32).mapErr(memory)?;
+        }
+    }
+    let s = entered(await enter(borrow w, "ann@x.org", LONG, typed.view())?)?;
+    let _ = await w.mail(MailKind.RecoveryCodeUsed, "ann@x.org")?;
+    let fresh = factored(ok(await w.auth.newRecoveryCodes(s.view(), borrow w.client))?)?;
+    Check.equalU64(10, fresh.length as u64)?;
+    let old = await enter(borrow w, "ann@x.org", LONG, c.codes[2].view())?;
+    Check.isTrue(old is LoginResult.WrongCode, "new ones end the old ones")?;
+    let _ = entered(await enter(borrow w, "ann@x.org", LONG, fresh[0].view())?)?;
+
+    // One user's codes are nothing for another.
+    let _ = await w.takeMails()?;
+    let bob = await w.join("bob@x.org", LONG)?;
+    let b = await turnOn(borrow w, bob.view(), "bob@x.org")?;
+    let hers = await enter(borrow w, "bob@x.org", LONG, fresh[1].view())?;
+    Check.isTrue(hers is LoginResult.WrongCode, "a code is its user's")?;
+    w.pass(15 * 60000);
+    let late = ok(await w.auth.newRecoveryCodes(b.token.view(), borrow w.client))?;
+    return Check.isTrue(late is FactorResult.LoginAgain, "new ones take a recent login");
+}
+
+/// Whatever makes a login recent asks for all of it, or a stolen session and password would turn the second factor off.
+@test
+async fn whatAsksForThePasswordAsksForTheCode() -> Result<void, TestFailure> {
+    let w = world(0, 0)?;
+    let ann = await w.join("ann@x.org", LONG)?;
+    let c = await turnOn(borrow w, ann.view(), "ann@x.org")?;
+    w.pass(15 * 60000);
+    let t = c.token.view();
+    let off = ok(await w.auth.turnOffSecondFactor(t, borrow w.client))?;
+    Check.isTrue(off is FactorResult.LoginAgain, "turning it off takes a recent login")?;
+    let bare = ok(await w.auth.confirmLogin(t, LONG, null, borrow w.client))?;
+    Check.isTrue(bare is LoginResult.NeedsCode, "which takes a code")?;
+    let bad = ok(await w.auth.confirmLogin(t, LONG, Some("ABCD-EFGH-JKMN-PQRS"), borrow w.client))?;
+    Check.isTrue(bad is LoginResult.WrongCode, "a right one")?;
+    let unchanged = ok(await w.auth.changePassword(t, LONG, OTHER, null, borrow w.client))?;
+    Check.isTrue(unchanged is PasswordResult.NeedsCode, "and so does a new password")?;
+    let wrong = ok(await w.auth.changePassword(t, LONG, OTHER, Some("ABCD-EFGH-JKMN-PQRS"), borrow w.client))?;
+    Check.isTrue(wrong is PasswordResult.WrongCode, "a right one")?;
+    let still = ok(await w.auth.session(t))? ?? { return Check.fail("the session stays"); };
+    Check.isFalse(w.auth.isRecent(borrow still), "and is as old as before")?;
+
+    let code = c.app.shows(borrow w, 0)?;
+    let again = entered(ok(await w.auth.confirmLogin(t, LONG, Some(code.view()), borrow w.client))?)?;
+    let used = ok(await w.auth.changePassword(again.view(), LONG, OTHER, Some(code.view()), borrow w.client))?;
+    Check.isTrue(used is PasswordResult.WrongCode, "one code is not good for both")?;
+    w.pass(30000);
+    let next = c.app.shows(borrow w, 0)?;
+    let changed = opened(ok(await w.auth.changePassword(
+        again.view(),
+        LONG,
+        OTHER,
+        Some(next.view()),
+        borrow w.client,
+    ))?)?;
+    let _ = await w.mail(MailKind.PasswordChanged, "ann@x.org")?;
+    Check.isFalse(await w.live(borrow again)?, "the session has a new token")?;
+
+    // An address is changed without a link to the old one, which a user may have lost: the login was more than a password.
+    let moved = ok(await w.auth.changeEmail(changed.view(), null, "ann@y.org", borrow w.client))?;
+    Check.isTrue(moved == MailResult.Sent, "an address needs no link then")?;
+    let verify = await w.mail(MailKind.VerifyEmail, "ann@y.org")?;
+    let done = ok(await w.auth.confirmEmail(changed.view(), verify.view(), borrow w.client))?;
+    Check.isTrue(done == EmailResult.Done, "it is changed")?;
+    let _ = await w.mail(MailKind.EmailChanged, "ann@x.org")?;
+
+    let gone = factored(ok(await w.auth.turnOffSecondFactor(changed.view(), borrow w.client))?)?;
+    Check.isTrue(gone, "it is off")?;
+    let _ = await w.mail(MailKind.SecondFactorOff, "ann@y.org")?;
+    let twice = ok(await w.auth.turnOffSecondFactor(changed.view(), borrow w.client))?;
+    Check.isTrue(twice is FactorResult.Off, "it was off already")?;
+    let codes = ok(await w.auth.newRecoveryCodes(changed.view(), borrow w.client))?;
+    Check.isTrue(codes is FactorResult.Off, "there are no codes without it")?;
+    let _ = entered(await w.login("ann@y.org", OTHER)?)?;
+    return Ok();
+}
+
+@test
+async fn aMailboxIsNotEnough() -> Result<void, TestFailure> {
+    let w = world(0, 0)?;
+    let ann = await w.join("ann@x.org", LONG)?;
+    let c = await turnOn(borrow w, ann.view(), "ann@x.org")?;
+    let _ = ok(await w.auth.requestPasswordReset("ann@x.org", borrow w.client))?;
+    let link = await w.mail(MailKind.ResetPassword, "ann@x.org")?;
+    let reset = ok(await w.auth.choosePassword(link.view(), OTHER, borrow w.client))?;
+    Check.isTrue(reset is PasswordResult.LogIn, "the password is new, and nobody is logged in")?;
+    let _ = await w.mail(MailKind.PasswordChanged, "ann@x.org")?;
+    Check.isFalse(await w.live(borrow c.token)?, "every session has ended")?;
+    Check.isTrue(await w.login("ann@x.org", OTHER)? is LoginResult.NeedsCode, "a code is still needed")?;
+    let code = c.app.shows(borrow w, 0)?;
+    let _ = entered(await enter(borrow w, "ann@x.org", OTHER, code.view())?)?;
+    return Ok();
+}
+
+/// A code that is none of those good now.
+fn wrongCode(c: borrow Careful, w: borrow World) -> Result<String, TestFailure> {
+    for (n in 0..4u32) {
+        let text = String.format($"{n:06}").mapErr(memory)?;
+        var right = false;
+        for (step in -1..2i64) {
+            if (c.app.shows(w, step)?.view() == text.view()) {
+                right = true;
+            }
+        }
+        if (!right) {
+            return Ok(text);
+        }
+    }
+    return Err(TestFailure.create("one of four is wrong"));
+}
+
+@test
+async fn guessingCodes() -> Result<void, TestFailure> {
+    let w = world(0, 0)?;
+    let ann = await w.join("ann@x.org", LONG)?;
+    let c = await turnOn(borrow w, ann.view(), "ann@x.org")?;
+    // Four wrong ones and a right one: that happens to everybody.
+    for (round in 0..2u32) {
+        for (i in 0..4u32) {
+            let r = await enter(borrow w, "ann@x.org", LONG, wrongCode(borrow c, borrow w)?.view())?;
+            Check.isTrue(r is LoginResult.WrongCode, "a wrong code")?;
+        }
+        let code = c.app.shows(borrow w, 0)?;
+        let _ = entered(await enter(borrow w, "ann@x.org", LONG, code.view())?)?;
+        w.pass(600000);
+    }
+    await w.noMail()?;
+    for (i in 0..5u32) {
+        await w.noMail()?;
+        let r = await enter(borrow w, "ann@x.org", LONG, wrongCode(borrow c, borrow w)?.view())?;
+        Check.isTrue(r is LoginResult.WrongCode, "a wrong code")?;
+    }
+    let _ = await w.mail(MailKind.CodesRefused, "ann@x.org")?;
+    let right = c.app.shows(borrow w, 0)?;
+    waits(await enter(borrow w, "ann@x.org", LONG, right.view())?, 60000)?;
+    let _ = entered(await enter(borrow w, "ann@x.org", LONG, c.codes[0].view())?)?;
+    let _ = await w.mail(MailKind.RecoveryCodeUsed, "ann@x.org")?;
+
+    // At the pace that is allowed, there is an end to it.
+    for (i in 5..100u32) {
+        w.pass(60000);
+        let r = await enter(borrow w, "ann@x.org", LONG, wrongCode(borrow c, borrow w)?.view())?;
+        Check.isTrue(r is LoginResult.WrongCode, "a wrong code")?;
+    }
+    await w.noMail()?;
+    w.pass(60000);
+    let late = c.app.shows(borrow w, 0)?;
+    let stopped = await enter(borrow w, "ann@x.org", LONG, late.view())?;
+    Check.isTrue(stopped is LoginResult.CodesStopped, "after a hundred, not even a right one")?;
+    let s = entered(await enter(borrow w, "ann@x.org", LONG, c.codes[1].view())?)?;
+    let _ = await w.mail(MailKind.RecoveryCodeUsed, "ann@x.org")?;
+    w.pass(60000);
+    let after = c.app.shows(borrow w, 0)?;
+    let still = await enter(borrow w, "ann@x.org", LONG, after.view())?;
+    Check.isTrue(still is LoginResult.CodesStopped, "a recovery code does not give them back")?;
+    // Setting the app up again does.
+    let n = await turnOn(borrow w, s.view(), "ann@x.org")?;
+    w.pass(60000);
+    let fresh = n.app.shows(borrow w, 0)?;
+    let _ = entered(await enter(borrow w, "ann@x.org", LONG, fresh.view())?)?;
+    let old = c.app.shows(borrow w, 1)?;
+    let gone = await enter(borrow w, "ann@x.org", LONG, old.view())?;
+    return Check.isTrue(gone is LoginResult.WrongCode, "the old app shows nothing that is good");
+}
+
+@test
+async fn keysAreChangedAndLost() -> Result<void, TestFailure> {
+    var w = world(0, 0)?;
+    let ann = await w.join("ann@x.org", LONG)?;
+    let c = await turnOn(borrow w, ann.view(), "ann@x.org")?;
+    var both = Vector<SecretKey>.create();
+    both.push(secretKey(2)?).mapErr(memory)?;
+    both.push(secretKey(1)?).mapErr(memory)?;
+    w = w.withKeys(both)?;
+    let code = c.app.shows(borrow w, 0)?;
+    let _ = entered(await enter(borrow w, "ann@x.org", LONG, code.view())?)?;
+    w.pass(30000);
+    var other = Vector<SecretKey>.create();
+    other.push(secretKey(2)?).mapErr(memory)?;
+    w = w.withKeys(other)?;
+    let next = c.app.shows(borrow w, 0)?;
+    let lost = await enter(borrow w, "ann@x.org", LONG, next.view())?;
+    Check.isTrue(lost is LoginResult.CodesStopped, "without its key a secret is lost")?;
+    let s = entered(await enter(borrow w, "ann@x.org", LONG, c.codes[0].view())?)?;
+    let _ = await w.takeMails()?;
+
+    // An application without a key.
+    let link = await factorLink(borrow w, s.view(), "ann@x.org")?;
+    w = w.withKeys(Vector<SecretKey>.create())?;
+    let asked = ok(await w.auth.requestSecondFactor(s.view(), borrow w.client))?;
+    Check.isTrue(asked == MailResult.NotSetUp, "it says so")?;
+    let begun = ok(await w.auth.beginSecondFactor(s.view(), link.view()))?;
+    return Check.isTrue(begun is FactorResult.NotSetUp, "and makes no secret");
+}
+
+@test
+async fn settingUpHasAnEnd() -> Result<void, TestFailure> {
+    let w = world(0, 0)?;
+    let ann = await w.join("ann@x.org", LONG)?;
+    let link = await factorLink(borrow w, ann.view(), "ann@x.org")?;
+    let setup = factored(ok(await w.auth.beginSecondFactor(ann.view(), link.view()))?)?;
+    let app = App.told(setup.secret.view())?;
+    w.pass(600000);
+    let code = app.shows(borrow w, 0)?;
+    let late = ok(await w.auth.confirmSecondFactor(ann.view(), code.view(), borrow w.client))?;
+    Check.isTrue(late is FactorResult.NeedsLink, "ten minutes are enough")?;
+    w.pass(300000);
+    let asked = ok(await w.auth.requestSecondFactor(ann.view(), borrow w.client))?;
+    Check.isTrue(asked == MailResult.LoginAgain, "the link takes a recent login")?;
+    let begun = ok(await w.auth.beginSecondFactor(ann.view(), link.view()))?;
+    Check.isTrue(begun is FactorResult.LoginAgain, "and so does the secret")?;
+    let confirmed = ok(await w.auth.confirmSecondFactor(ann.view(), code.view(), borrow w.client))?;
+    Check.isTrue(confirmed is FactorResult.LoginAgain, "and the first code")?;
+    let nobody = ok(await w.auth.beginSecondFactor("", link.view()))?;
+    return Check.isTrue(nobody is FactorResult.NoSession, "and a session");
+}
+
+@test
+fn aSealedSecretIsItsUsers() -> Result<void, TestFailure> {
+    let key = secretKey(1)?;
+    let a = Id.fromU64(1);
+    let secret = [9u8; 20];
+    let sealed = ok(key.seal(a, borrow secret))?;
+    Check.isTrue(key.open(a, borrow sealed) == Some(secret), "it opens for its user")?;
+    Check.isTrue(key.open(Id.fromU64(2), borrow sealed).isNull(), "and for nobody else")?;
+    Check.isTrue(secretKey(2)?.open(a, borrow sealed).isNull(), "nor with another key")?;
+    for (i in 0..53usize) {
+        var changed = sealed;
+        changed.bytes[i] = changed.bytes[i] ^ 1;
+        Check.isTrue(key.open(a, borrow changed).isNull(), "nor when it was changed")?;
+    }
+    let again = ok(key.seal(a, borrow secret))?;
+    Check.isFalse(again == sealed, "the same secret is sealed in another way each time")?;
+    let digits = "0123456789abcdef0123456789ABCDEF0123456789abcdef0123456789abcde";
+    Check.isTrue(SecretKey.parse(digits).isNull(), "a key has 64 digits")?;
+    Check.isTrue(SecretKey.parse("g123456789abcdef0123456789ABCDEF0123456789abcdef0123456789abcdef").isNull(), "hexadecimal ones")?;
+    return Check.isTrue(SecretKey.parse(" 0123456789abcdef0123456789ABCDEF0123456789abcdef0123456789abcdef\n").isSome(), "a file may end its line");
+}
+
+/// What `text` is read as, for the user `n`, if it is a recovery code.
+fn recovery(n: u64, text: StringView) -> Digest? => match (typedCode(Id.fromU64(n), text)) {
+    Typed.Recovery(digest) => Some(digest),
+    _ => null,
+};
+
+@test
+fn whatPeopleType() -> Result<void, TestFailure> {
+    let code = "0101-ABCD-0101-WXYZ";
+    let digest = recovery(1, code);
+    Check.isTrue(digest.isSome(), "a recovery code")?;
+    for (same in ["0101abcd0101wxyz", " oIoL aBcD 0l0i-wxyz ", "OiOl-ABCD--OLOI-WXYZ"]) {
+        Check.isTrue(recovery(1, same) == digest, same)?;
+    }
+    Check.isFalse(recovery(1, "0101-ABCD-0101-WXYV") == digest, "another code")?;
+    Check.isFalse(recovery(2, code) == digest, "the same code is another for another user")?;
+    for (none in ["0101-ABCD-0101-WXYU", "0101-ABCD-0101-WXY", "0101-ABCD-0101-WXYZ0", "0101-ABCD-0101-WXY!", "123456"]) {
+        Check.isTrue(recovery(1, none).isNull(), none)?;
+    }
+    for (six in ["123456", "123 456", " 12-34-56 "]) {
+        Check.isTrue(typedCode(Id.fromU64(1), six) is Typed.App(123456), six)?;
+    }
+    for (none in ["12345", "1234567", "12345a", "１２"]) {
+        Check.isTrue(typedCode(Id.fromU64(1), none) is Typed.Other, none)?;
+    }
+    return Check.isTrue(typedCode(Id.fromU64(1), " - ") is Typed.Nothing, "nothing");
+}
+
+@test
+fn base32IsThatOfTheStandard() -> Result<void, TestFailure> {
+    // RFC 4648 §10, without the padding.
+    let texts = ["", "f", "fo", "foo", "foob", "fooba", "foobar"];
+    let coded = ["", "MY", "MZXQ", "MZXW6", "MZXW6YQ", "MZXW6YTB", "MZXW6YTBOI"];
+    for (i in 0..7usize) {
+        Check.equalText(coded[i], base32(texts[i].bytes()).mapErr(memory)?.view())?;
+    }
+    return Ok();
+}
+
+/// For the sweeps: whatever fails while a second factor is set up, the user is in none or in a whole one, and has a way in.
+@test
+async fn settingUpIsWholeOrNothing() -> Result<void, TestFailure> {
+    let w = world(0, 0)?;
+    let ann = await w.join("ann@x.org", LONG)?;
+    let link = await factorLink(borrow w, ann.view(), "ann@x.org")?;
+    let setup = factored(ok(await w.auth.beginSecondFactor(ann.view(), link.view()))?)?;
+    let app = App.told(setup.secret.view())?;
+    let code = app.shows(borrow w, 0)?;
+    let on = await w.auth.confirmSecondFactor(ann.view(), code.view(), borrow w.client);
+    w.pass(30000);
+    let bare = await w.login("ann@x.org", LONG)?;
+    match (on) {
+        Ok(r) => {
+            let done = factored(r)?;
+            Check.isTrue(bare is LoginResult.NeedsCode, "it is on")?;
+            let _ = entered(await enter(borrow w, "ann@x.org", LONG, done.codes[0].view())?)?;
+        }
+        Err(_) => {
+            let next = app.shows(borrow w, 0)?;
+            if (bare is LoginResult.NeedsCode) {
+                let _ = entered(await enter(borrow w, "ann@x.org", LONG, next.view())?)?;
+            } else {
+                let _ = entered(bare)?;
+            }
+        }
+    }
+    return Ok();
+}

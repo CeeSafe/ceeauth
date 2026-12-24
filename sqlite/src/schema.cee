@@ -25,7 +25,7 @@ fn unopened(e: SqliteError) -> OpenError => match (e.messageText()) {
 /// The steps, each of which takes the tables from the version of its place to the next. One that has been released is
 /// never changed: databases have been through it. The `typeof` checks say what STRICT does: the original SQLite keeps to
 /// STRICT, and the engine this is built on reads the word and does not.
-const STEPS: [StringView; 1] = [
+const STEPS: [StringView; 2] = [
     """
     CREATE TABLE ceeauth_users (
         id BLOB NOT NULL PRIMARY KEY CHECK (typeof(id) = 'blob' AND length(id) = 16),
@@ -95,6 +95,25 @@ const STEPS: [StringView; 1] = [
     CREATE INDEX ceeauth_events_user ON ceeauth_events (user_id);
     CREATE INDEX ceeauth_events_organization ON ceeauth_events (organization_id);
     CREATE INDEX ceeauth_events_at ON ceeauth_events (at);
+    """,
+    """
+    CREATE TABLE ceeauth_second_factors (
+        user_id BLOB NOT NULL PRIMARY KEY REFERENCES ceeauth_users (id) CHECK (typeof(user_id) = 'blob'),
+        secret BLOB NOT NULL CHECK (typeof(secret) = 'blob' AND length(secret) = 53),
+        step INTEGER NOT NULL CHECK (typeof(step) = 'integer'),
+        tries INTEGER NOT NULL CHECK (typeof(tries) = 'integer'),
+        since INTEGER NOT NULL CHECK (typeof(since) = 'integer')
+    ) STRICT;
+    CREATE TABLE ceeauth_second_factor_drafts (
+        user_id BLOB NOT NULL PRIMARY KEY REFERENCES ceeauth_users (id) CHECK (typeof(user_id) = 'blob'),
+        secret BLOB NOT NULL CHECK (typeof(secret) = 'blob' AND length(secret) = 53),
+        until INTEGER NOT NULL CHECK (typeof(until) = 'integer')
+    ) STRICT;
+    CREATE TABLE ceeauth_recovery_codes (
+        user_id BLOB NOT NULL REFERENCES ceeauth_users (id) CHECK (typeof(user_id) = 'blob'),
+        code BLOB NOT NULL CHECK (typeof(code) = 'blob' AND length(code) = 32),
+        PRIMARY KEY (user_id, code)
+    ) STRICT;
     """,
 ];
 

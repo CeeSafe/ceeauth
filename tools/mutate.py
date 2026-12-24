@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Checks the tests themselves: each mutation below breaks one rule in a copy of the sources, and the tests must fail on
-every one of them. STORE breaks the in-memory store, and the conformance suite must notice; AUTH breaks the login flows,
-PASSWORD the hasher, SQLITE and POSTGRES the stores, HTTP the middleware and routes, and the tests of their packages must.
+every one of them. STORE breaks the in-memory store, and the conformance suite must notice; AUTH breaks the login flows, TOTP
+what they do with codes, PASSWORD the hasher, SQLITE and POSTGRES the stores, HTTP the middleware and routes, and the tests of their packages must.
 
 usage: python3 tools/mutate.py [TEXT]     only the mutations whose name contains TEXT
        python3 tools/postgres.py python3 tools/mutate.py postgres:
@@ -17,8 +17,8 @@ STORE = [
     ("an id may be taken twice", "t.userAt(user.id).isSome() || ", "", 0),
     ("setPassword ignores the epoch", "if (t.users[i].epoch != epoch) {", "if (false) {", 0),
     ("setPassword leaves the epoch", "t.users[i].epoch += 1;", "", 0),
-    ("setPassword keeps every session", "let _ = t.dropSessions(user, keep);", "", 0),
-    ("setPassword keeps no session", "let _ = t.dropSessions(user, keep);", "let _ = t.dropSessions(user, null);", 0),
+    ("setPassword keeps every session", "let _ = t.dropSessions(user, stays);", "", 0),
+    ("setPassword keeps no session", "let _ = t.dropSessions(user, stays);", "let _ = t.dropSessions(user, null);", 0),
     ("setPassword leaves reset tokens", "t.dropTokens(user, Some(Purpose.ResetPassword));", "", 0),
     ("setPassword drops every token", "t.dropTokens(user, Some(Purpose.ResetPassword));", "t.dropTokens(user, null);", 0),
     ("upgrade replaces any hash", "Some(h) => h.view() == old,", "Some(h) => true,", 0),
@@ -32,8 +32,8 @@ STORE = [
     ("sessions never expire", "return if (this.sessions[i].liveAt(now)) Some(i) else null;", "return Some(i);", 0),
     ("touch takes seenAt back", "if (now > t.sessions[i].seenAt) {", "if (true) {", 0),
     ("touch takes idleUntil back", "if (idleUntil > t.sessions[i].idleUntil) {", "if (true) {", 0),
-    ("renewing leaves authenticatedAt", "t.sessions[i].authenticatedAt = now;", "", 0),
-    ("renewing keeps the old token", "t.sessions[i].token = next;", "", 0),
+    ("renewing leaves authenticatedAt", "this.sessions[at].authenticatedAt = renewal.now;", "", 0),
+    ("renewing keeps the old token", "this.sessions[at].token = renewal.next;", "", 0),
     ("anyone ends a session", " && t.sessions[i].user == user) {\n                let _", ") {\n                let _", 0),
     ("the list has dead sessions", "t.sessions[i].user == user && t.sessions[i].liveAt(now)", "t.sessions[i].user == user", 0),
     ("the list has others' sessions", "t.sessions[i].user == user && t.sessions[i].liveAt(now)", "t.sessions[i].liveAt(now)", 0),
@@ -66,6 +66,46 @@ STORE = [
     ("events are everybody's", "if (t.events[i].user == Some(user)) {", "if (true) {", 0),
     ("purge takes live sessions", "if (t.sessions[i].liveAt(now)) {\n                i += 1;", "if (false) {\n                i += 1;", 0),
     ("purge leaves tokens", "if (now < t.tokens[i].expiresAt) {", "if (true) {", 0),
+    ("factor: a password is enough", "return if (at.isNull()) Opened.Done else Opened.NeedsCode;", "return Opened.Done;", 0),
+    ("factor: a code is good twice", "if (step <= this.factors[i].step) {", "if (step < this.factors[i].step) {", 0),
+    ("factor: an older code is good", "if (step <= this.factors[i].step) {", "if (step == this.factors[i].step) {", 0),
+    ("factor: a used code is not noted", "this.factors[i].step = step;", "", 0),
+    ("factor: a right code gives no tries back", "this.factors[i].tries = 0;", "", 0),
+    ("factor: anybody's recovery code is good", "if (this.codes[i].user == user && this.codes[i].code == code) {", "if (this.codes[i].code == code) {", 0),
+    ("factor: any recovery code is good", "if (this.codes[i].user == user && this.codes[i].code == code) {", "if (this.codes[i].user == user) {", 0),
+    ("factor: a recovery code is good twice", "let _ = this.codes.swapRemove(i);\n                        return", "return", 0),
+    ("factor: turning it off leaves the recovery codes", "this.dropCodes(user);", "", 0),
+    ("factor: everybody's recovery codes end", "if (this.codes[i].user == user) {", "if (true) {", 0),
+    ("factor: turning it on leaves the secret to confirm", "this.dropDraft(user);", "", 0),
+    ("factor: a password changes without proof", "let enough = t.prove(user, p);", "let enough = Opened.Done;", 0),
+    ("factor: a session of another is kept", "if (t.sessions[at].user != user) {", "if (false) {", 0),
+    ("factor: a password changes and the token stays", "t.renew(at, k);\n            stays = Some(k.next);", "stays = Some(k.token);", 0),
+    ("factor: a session opens without proof", "let enough = t.prove(session.user, proof);", "let enough = Opened.Done;", 0),
+    ("factor: a session is renewed without proof", "let enough = t.prove(t.sessions[i].user, proof);", "let enough = Opened.Done;", 0),
+    ("factor: a new password leaves the link", "t.dropTokens(user, Some(Purpose.SecondFactor));", "", 0),
+    ("factor: a new address leaves the link", "t.dropTokens(user, Some(Purpose.SecondFactor));", "", 1),
+    ("factor: a reset leaves the link", "t.dropTokens(user, Some(Purpose.SecondFactor));", "", 2),
+    ("factor: the link is good twice", "t.dropTokens(user, Some(Purpose.SecondFactor));", "", 3),
+    ("factor: any link will do", "t.tokenAt(token, Purpose.SecondFactor, now)", "t.tokenAt(token, Purpose.VerifyEmail, now)", 0),
+    ("factor: an old link will do", "t.tokenAt(token, Purpose.SecondFactor, now)", "t.tokenAt(token, Purpose.SecondFactor, 0)", 0),
+    ("factor: disabling leaves the secret to confirm", "            t.dropDraft(user);\n", "", 0),
+    ("factor: deleting leaves it", "        let _ = t.dropFactor(user);\n", "", 0),
+    ("factor: a second secret is not the one", "        t.dropDraft(user);\n        t.drafts.push", "        t.drafts.push", 0),
+    ("factor: a secret can be confirmed for ever", "return Ok(if (now < t.drafts[i].until)", "return Ok(if (true)", 0),
+    ("factor: a secret is confirmed too late", " || keep.now >= t.drafts[i].until", "", 0),
+    ("factor: another secret is turned on", "t.drafts[i].secret != secret || ", "", 0),
+    ("factor: turning it on leaves the sessions", "let _ = t.dropSessions(user, Some(keep.next));", "", 0),
+    ("factor: turning it on leaves the token", "t.renew(at, keep);\n        let _ = t.dropSessions(user, Some(keep.next));", "let _ = t.dropSessions(user, Some(keep.token));", 0),
+    ("factor: turning it on from another's session", "let at = t.liveAt(keep.token, keep.now) ?? { return Ok(false); };\n        if (t.sessions[at].user != user) {", "let at = t.liveAt(keep.token, keep.now) ?? { return Ok(false); };\n        if (false) {", 0),
+    ("factor: everybody's codes are counted", "if (t.codes[k].user == user) {", "if (true) {", 0),
+    ("factor: tries have no end", "if (t.factors[i].tries >= most) {", "if (false) {", 0),
+    ("factor: one try too many", "if (t.factors[i].tries >= most) {", "if (t.factors[i].tries > most) {", 0),
+    ("factor: tries are not counted", "t.factors[i].tries += 1;", "", 0),
+    ("factor: new recovery codes leave the old ones", "t.dropCodes(user);", "", 0),
+    ("factor: recovery codes without it", "if (t.factorAt(user).isNull()) {\n            return Ok(false);", "if (false) {\n            return Ok(false);", 0),
+    ("factor: a new address needs a link", "if (t.factorAt(token.user).isNull()) {", "if (true) {", 0),
+    ("factor: purge leaves secrets", "if (now < t.drafts[i].until) {", "if (true) {", 0),
+    ("factor: purge takes good secrets", "if (now < t.drafts[i].until) {", "if (false) {", 0),
     # Those that look in one transaction and act in another: only callers at the same moment can tell.
     ("race: a reset looks, then acts",
      """        var guard = await this.lock()?;
@@ -95,14 +135,14 @@ STORE = [
     ("race: a login looks, then acts",
      """        var guard = await this.lock()?;
         let t = guard.data();
-        let i = t.userAt(session.user) ?? { return Ok(false); };
+        let i = t.userAt(session.user) ?? { return Ok(Opened.Refused); };
         if (t.users[i].disabled || t.users[i].epoch != epoch) {
-            return Ok(false);
+            return Ok(Opened.Refused);
         }
 """,
-     """        let found = await this.userById(session.user)? ?? { return Ok(false); };
+     """        let found = await this.userById(session.user)? ?? { return Ok(Opened.Refused); };
         if (found.disabled || found.epoch != epoch) {
-            return Ok(false);
+            return Ok(Opened.Refused);
         }
         let _ = await Timer.sleep(5);
         var guard = await this.lock()?;
@@ -187,7 +227,7 @@ AUTH = [
     ("auth: an old hash is kept", "if (await this.passwords.hash(password) is Ok(fresh)) {", "if (false && await this.passwords.hash(password) is Ok(fresh)) {", 0),
     ("auth: accounts are not throttled", "if (wait == 0) {", "if (false) {", 0),
     ("auth: addresses are not throttled", "if (client.address.length == 0) {", "if (true) {", 0),
-    ("auth: a login gives no tries back", '        await this.forget("login to", address.view());\n', "", 0),
+    ("auth: a login gives no tries back", "await this.forget(\"login to\", user.email.view());", "", 0),
     ("auth: a new password gives no tries back", '        await this.forget("login to", user.email.view());\n        if (before', "        if (before", 0),
     ("auth: a login does not wait", "return Ok(LoginResult.Wait(wait));", "", 0),
     ("auth: confirming does not wait", "return Ok(LoginResult.Wait(wait));", "", 1),
@@ -205,22 +245,56 @@ AUTH = [
     ("auth: sessions last for ever", "expiresAt: now + this.settings.sessionMs,", "expiresAt: now + 100 * this.settings.sessionMs,", 0),
     ("auth: every login is recent", "this.clock.now() - session.authenticatedAt < this.settings.recentMs", "true", 0),
     ("auth: confirming proves nothing", "if (!await this.proves(borrow user, password)?) {", "if (false) {", 0),
-    ("auth: confirming keeps the token", "(await this.accounts.renewSession(old, digest, now)).mapErr(stored)?", "(await this.accounts.touchSession(old, now, now + 1000000)).mapErr(stored)?", 0),
+    ("auth: confirming keeps the token", "(await this.accounts.renewSession(renewal, proof)).mapErr(stored)?", "if ((await this.accounts.touchSession(session.token, now, now + 1000000)).mapErr(stored)?) Opened.Done else Opened.Refused", 0),
     ("auth: logging out does nothing", "let ended = (await this.accounts.endSession(digest)).mapErr(stored)?;", "let ended = true;", 0),
     ("auth: the others go on", "let _ = (await this.accounts.endSessions(own.user, Some(own.token))).mapErr(stored)?;", "", 0),
     ("auth: the present password is not asked", "if (!await this.proves(borrow user, present)?) {", "if (false) {", 0),
-    ("auth: a change ends this session", "let kept = Some(session.token);", "let kept: Digest? = null;", 0),
+    ("auth: a change ends this session", "            Some(renewal),\n            Some(proof),", "            null,\n            Some(proof),", 0),
     ("auth: an address changes without asking", "if (!this.isRecent(borrow session)) {", "if (false) {", 1),
     ("auth: a taken address gets a link", "if (holder.id != session.user) {", "if (false) {", 0),
     ("auth: anybody confirms an address", "if (owner != Some(session.user)) {", "if (false) {", 1),
     ("auth: a link is not asked for", "if (owner != Some(session.user)) {\n                return Ok(MailResult.NeedsLink);", "if (false) {\n                return Ok(MailResult.NeedsLink);", 0),
-    ("auth: no link is needed", "if (email.view() != user.email.view()) {", "if (false) {", 0),
-    ("auth: the same address needs a link", "if (email.view() != user.email.view()) {", "if (true) {", 0),
+    ("auth: no link is needed", "if (email.view() != user.email.view() && second.isNull()) {", "if (false) {", 0),
+    ("auth: the same address needs a link", "if (email.view() != user.email.view() && second.isNull()) {", "if (second.isNull()) {", 0),
     ("auth: a link to change the address for an old login", "if (!this.isRecent(borrow session)) {", "if (false) {", 0),
     ("auth: links to change the address without end", "if (full > 0) {", "if (false) {", 0),
     ("auth: the old address is not told", "if (after.email.view() != before.email.view()) {", "if (false) {", 0),
-    ("auth: a login outlives its password", "(await this.accounts.createSession(kept, user.epoch)).mapErr(stored)?", "(await this.accounts.createSession(kept, (await this.accounts.userById(user.id)).mapErr(stored)?!.epoch)).mapErr(stored)?", 0),
+    ("auth: a login outlives its password", "createSession(kept, user.epoch, proof)", "createSession(kept, (await this.accounts.userById(user.id)).mapErr(stored)?!.epoch, proof)", 0),
+    ("auth: a new address needs a link with a second factor too", " && second.isNull()", "", 0),
+    ("auth: a second factor without a key", "if (this.keys.length == 0) {", "if (false) {", 0),
+    ("auth: an old login begins a second factor", "if (!this.isRecent(borrow session)) {", "if (false) {", 2),
+    ("auth: an old login confirms one", "if (!this.isRecent(borrow session)) {", "if (false) {", 3),
+    ("auth: an old login gets recovery codes", "if (!this.isRecent(borrow session)) {", "if (false) {", 4),
+    ("auth: an old login turns it off", "if (!this.isRecent(borrow session)) {", "if (false) {", 5),
+    ("auth: another's link begins a second factor", "if (owner != Some(session.user)) {", "if (false) {", 1),
+    ("auth: a second factor is confirmed for ever", "now + this.settings.setupMs", "now + 100 * this.settings.setupMs", 0),
+    ("auth: any code turns it on", "let used = step ?? { return Ok(FactorResult.WrongCode); };", "let used = step ?? 0;", 0),
+    ("auth: turning it on is not told", "await this.tellUser(MailKind.SecondFactorOn, session.user)?;", "", 0),
+    ("auth: turning it off is not told", "await this.tellUser(MailKind.SecondFactorOff, session.user)?;", "", 0),
+    ("auth: only the first key opens", "for (i in 0..this.keys.length) {", "for (i in 0..1usize) {", 0),
+    ("auth: codes without a pace", "if (wait > 0) {\n            return Ok(Second.Wait(wait));", "if (false) {\n            return Ok(Second.Wait(wait));", 0),
+    ("auth: codes have no end", "takeCodeTry(user.id, this.settings.codesInARow)", "takeCodeTry(user.id, 1000000)", 0),
+    ("auth: a wrong code is right", "return Ok(Second.WrongCode);\n    }\n\n    /// What there is", "return Ok(Second.Proven(Proof.Code(now / 30000)));\n    }\n\n    /// What there is", 0),
+    ("auth: a wrong code is not noted", "await this.note(EventKind.CodeRefused, Some(user.id), client, now);", "", 1),
+    ("auth: a used code is not noted", "await this.note(EventKind.CodeRefused, Some(user.id), client, now);", "", 2),
+    ("auth: guessed codes are not told", "if (taken.tries == WRONG_CODES_TOLD) {", "if (false) {", 0),
+    ("auth: every wrong code is told", "if (taken.tries == WRONG_CODES_TOLD) {", "if (true) {", 0),
+    ("auth: a right code gives no tries back", "await this.forget(\"code of\", user.email.view());", "", 0),
+    ("auth: a recovery code is not told", "if (user.email.clone() is Ok(to)) {", "if (user.email.clone() is Ok(to) && false) {", 0),
+    ("auth: the recovery codes left are not told", "codesLeft: left }", "codesLeft: null }", 0),
     ("auth: the log is empty", "let _ = await this.accounts.record(event);", "", 0),
+]
+
+TOTP = [
+    ("totp: codes of the present only", "for (step in present - 1..present + 2) {", "for (step in present..present + 1) {", 0),
+    ("totp: codes of five steps", "for (step in present - 1..present + 2) {", "for (step in present - 2..present + 3) {", 0),
+    ("totp: the tag is not looked at", "mut secret[..], tag)) Some(secret) else null;", "mut secret[..], tag) || true) Some(secret) else null;", 0),
+    ("totp: any seal", "if (sealed[0] != SEAL) {", "if (false) {", 0),
+    ("totp: a key of any length", "if (text.length != 64) {", "if (text.length < 63) {", 0),
+    ("totp: letters are no recovery code's", "if (c == 'O') '0' else if", "if (false) '0' else if", 0),
+    ("totp: a recovery code is for every user", "h.update(user.bytes[..]);", "", 0),
+    ("totp: the account's name is not escaped", "escape(mut out, email)?;", "out.append(email)?;", 0),
+    ("totp: small letters are none", "kept[i] - 32 else kept[i]", "kept[i] else kept[i]", 0),
 ]
 
 PASSWORD = [
@@ -247,10 +321,10 @@ SQLITE_ACCOUNTS = [
     ("sqlite: a taken address fails otherwise", "WHERE id = ?1 OR email = ?2", "WHERE id = ?1 AND ?2 = ?2", 0),
     ("sqlite: a taken id fails otherwise", "WHERE id = ?1 OR email = ?2", "WHERE ?1 = ?1 AND email = ?2", 0),
     ("sqlite: any email is a pattern", "FROM ceeauth_users WHERE email = ?1", "FROM ceeauth_users WHERE email LIKE ?1", 0),
-    ("sqlite: setPassword ignores the epoch", "WHERE id = ?1 AND epoch = ?2", "WHERE id = ?1 AND ?2 = ?2", 0),
-    ("sqlite: setPassword leaves the epoch", "password_hash = ?3, epoch = ?4 WHERE", "password_hash = ?3, epoch = ?4 - 1 WHERE", 0),
-    ("sqlite: setPassword keeps no session", "dropSessions(c, user, keep)?;", "dropSessions(c, user, null)?;", 0),
-    ("sqlite: setPassword keeps every session", "let _ = dropSessions(c, user, keep)?;", "", 0),
+    ("sqlite: setPassword ignores the epoch", "if (present.epoch != epoch) {", "if (false) {", 0),
+    ("sqlite: setPassword leaves the epoch", "SET password_hash = ?2, epoch = epoch + 1 WHERE", "SET password_hash = ?2 WHERE", 0),
+    ("sqlite: setPassword keeps no session", "dropSessions(c, user, stays)?;", "dropSessions(c, user, null)?;", 0),
+    ("sqlite: setPassword keeps every session", "let _ = dropSessions(c, user, stays)?;", "", 0),
     ("sqlite: setPassword leaves reset tokens", "dropToken(c, user, Purpose.ResetPassword)?;", "", 0),
     ("sqlite: disabling leaves the epoch", "disabled = 1, epoch = epoch + 1", "disabled = 1", 0),
     ("sqlite: disabling leaves sessions", "let _ = dropSessions(c, user, null)?;", "", 0),
@@ -268,7 +342,7 @@ SQLITE_ACCOUNTS = [
     ("sqlite: the list is the wrong way round", "ORDER BY seen_at DESC, rowid", "ORDER BY seen_at, rowid", 0),
     ("sqlite: a disabled user gets a token", "if (user.disabled) {", "if (false) {", 0),
     ("sqlite: a reset token for an old address", "if (t.purpose != Purpose.VerifyEmail) {", "if (false) {", 0),
-    ("sqlite: an address changes with no link", "let shown = proof ?? { return Ok(false); };\n        if (", "let shown = proof ?? t.token;\n        if (proof.isSome() && ", 0),
+    ("sqlite: an address changes with no link", "let shown = proof ?? { return Ok(false); };\n            if (", "let shown = proof ?? t.token;\n            if (proof.isSome() && ", 0),
     ("sqlite: an address changes with any link", "tokenOwner(c, shown, Purpose.ChangeEmail, now)", "tokenOwner(c, shown, Purpose.ResetPassword, now)", 0),
     ("sqlite: an address changes with an old link", "tokenOwner(c, shown, Purpose.ChangeEmail, now)", "tokenOwner(c, shown, Purpose.ChangeEmail, 0)", 0),
     ("sqlite: an address changes with another's link", "now)? != Some(t.user)) {", "now)?.isNull()) {", 0),
@@ -292,6 +366,49 @@ SQLITE_ACCOUNTS = [
     ("sqlite: purge takes live tokens", "ceeauth_tokens WHERE expires_at <= ?1", "ceeauth_tokens WHERE ?1 = ?1", 0),
     ("sqlite: purge takes live invitations", "ceeauth_invitations WHERE expires_at <= ?1", "ceeauth_invitations WHERE ?1 = ?1", 0),
     ("sqlite: purge takes live throttles", "ceeauth_throttles WHERE until <= ?1", "ceeauth_throttles WHERE ?1 = ?1", 0),
+    ("sqlite: factor: a password changes without proof", "let enough = prove(c, user, p)?;", "let enough = Opened.Done;", 0),
+    ("sqlite: factor: a session of another is kept", "if (s.user != user) {", "if (false) {", 0),
+    ("sqlite: factor: a session opens without proof", "let enough = prove(c, s.user, proof)?;", "let enough = Opened.Done;", 0),
+    ("sqlite: factor: disabling leaves the link", "dropToken(c, user, Purpose.SecondFactor)?;", "", 0),
+    ("sqlite: factor: a new password leaves the link", "dropToken(c, user, Purpose.SecondFactor)?;", "", 1),
+    ("sqlite: factor: a new address leaves the link", "dropToken(c, user, Purpose.SecondFactor)?;", "", 2),
+    ("sqlite: factor: a reset leaves the link", "dropToken(c, user, Purpose.SecondFactor)?;", "", 3),
+    ("sqlite: factor: disabling leaves the secret to confirm", "dropDraft(c, user)?;", "", 0),
+    ("sqlite: factor: deleting leaves it", "let _ = dropSecondFactor(c, user)?;", "", 0),
+    ("sqlite: factor: a new address needs a link", "if (secondFactor(c, t.user)?.isNull()) {", "if (true) {", 0),
+    ("sqlite: purge takes good secrets", "drafts WHERE until <= ?1", "drafts WHERE ?1 = ?1", 0),
+    ("sqlite: purge leaves secrets", "drafts WHERE until <= ?1", "drafts WHERE until < 0 AND ?1 = ?1", 0),
+]
+SQLITE_FACTORS = [
+    ("sqlite: renewing leaves authenticatedAt", "SET token = ?2, authenticated_at = ?3 WHERE", "SET token = ?2 WHERE", 0),
+    ("sqlite: factor: a password is enough", "Opened.Done else Opened.NeedsCode", "Opened.Done else Opened.Done", 0),
+    ("sqlite: factor: a code is good twice", "AND step < ?2", "AND step <= ?2", 0),
+    ("sqlite: factor: an older code is good", "AND step < ?2", "AND step <> ?2", 0),
+    ("sqlite: factor: everybody's codes are used", "WHERE user_id = ?1 AND step < ?2", "WHERE ?1 = ?1 AND step < ?2", 0),
+    ("sqlite: factor: a used code is not noted", "SET step = ?2, tries = 0", "SET step = step, tries = 0", 0),
+    ("sqlite: factor: a right code gives no tries back", "SET step = ?2, tries = 0", "SET step = ?2", 0),
+    ("sqlite: factor: anybody's recovery code is good", "WHERE user_id = ?1 AND code = ?2", "WHERE ?1 = ?1 AND code = ?2", 0),
+    ("sqlite: factor: any recovery code is good", "WHERE user_id = ?1 AND code = ?2", "WHERE user_id = ?1 AND ?2 = ?2", 0),
+    ("sqlite: factor: a session is renewed without proof", "let enough = prove(c, s.user, proof)?;", "let enough = Opened.Done;", 0),
+    ("sqlite: factor: turning it on from another's session", "WHERE token = ?1 AND user_id = ?4", "WHERE token = ?1 AND ?4 = ?4", 0),
+    ("sqlite: factor: turning it on from a dead session", " AND ?3 < idle_until AND ?3 < expires_at", "", 0),
+    ("sqlite: factor: turning it off leaves the recovery codes", "dropCodes(c, user)?;", "", 0),
+    ("sqlite: factor: everybody's recovery codes end", "FROM ceeauth_recovery_codes WHERE user_id = ?1\"", "FROM ceeauth_recovery_codes WHERE ?1 = ?1\"", 0),
+    ("sqlite: factor: turning it on leaves the secret to confirm", "dropDraft(c, user)?;", "", 0),
+    ("sqlite: factor: turning it off is everybody's", "ceeauth_second_factors WHERE user_id = ?1\", Args", "ceeauth_second_factors WHERE ?1 = ?1\", Args", 0),
+    ("sqlite: factor: any link will do", "tokenOwner(c, token, Purpose.SecondFactor, now)", "tokenOwner(c, token, Purpose.VerifyEmail, now)", 0),
+    ("sqlite: factor: an old link will do", "tokenOwner(c, token, Purpose.SecondFactor, now)", "tokenOwner(c, token, Purpose.SecondFactor, 0)", 0),
+    ("sqlite: factor: the link is good twice", "dropToken(c, user, Purpose.SecondFactor)?;", "", 0),
+    ("sqlite: factor: a second secret fails", "dropDraft(c, user)?;", "", 1),
+    ("sqlite: factor: a secret can be confirmed for ever", "WHERE user_id = ?1 AND ?2 < until", "WHERE user_id = ?1 AND ?2 = ?2", 0),
+    ("sqlite: factor: another secret is turned on", "!= Some(secret)) {", "is null) {", 0),
+    ("sqlite: factor: turning it on leaves the sessions", "let _ = dropSessions(c, user, Some(keep.next))?;", "", 0),
+    ("sqlite: factor: everybody's codes are counted", "FROM ceeauth_recovery_codes WHERE user_id = ?1)", "FROM ceeauth_recovery_codes)", 0),
+    ("sqlite: factor: tries have no end", "AND tries < ?2", "AND ?2 = ?2", 0),
+    ("sqlite: factor: one try too many", "AND tries < ?2", "AND tries <= ?2", 0),
+    ("sqlite: factor: tries are not counted", "SET tries = tries + 1", "SET tries = tries", 0),
+    ("sqlite: factor: new recovery codes leave the old ones", "dropCodes(c, user)?;", "", 1),
+    ("sqlite: factor: recovery codes without it", "if (secondFactor(c, user)?.isNull()) {", "if (false) {", 0),
 ]
 SQLITE_ORGANIZATIONS = [
     ("sqlite: a page begins with the last", "AND user_id > ?2 ORDER BY", "AND user_id >= ?2 ORDER BY", 0),
@@ -333,8 +450,6 @@ SQLITE_STORE = [
     ("sqlite: touch takes seenAt back", "seen_at = max(seen_at, ?2)", "seen_at = ?2", 0),
     ("sqlite: touch takes idleUntil back", "idle_until = max(idle_until, ?3)", "idle_until = ?3", 0),
     ("sqlite: touch wakes a dead session", "WHERE token = ?1 AND ?2 < idle_until AND ?2 < expires_at", "WHERE token = ?1", 0),
-    ("sqlite: renewing leaves authenticatedAt", "SET token = ?2, authenticated_at = ?3 WHERE", "SET token = ?2 WHERE", 0),
-    ("sqlite: renewing wakes a dead session", "WHERE token = ?1 AND ?3 < idle_until AND ?3 < expires_at", "WHERE token = ?1", 0),
     ("sqlite: anyone ends a session", "WHERE id = ?1 AND user_id = ?2", "WHERE id = ?1 AND ?2 = ?2", 0),
     ("sqlite: events in the wrong order", "WHERE user_id = ?1 ORDER BY id DESC", "WHERE user_id = ?1 ORDER BY id", 0),
     ("sqlite: purgeEvents takes one too many", "WHERE at < ?1", "WHERE at <= ?1", 0),
@@ -351,7 +466,8 @@ SQLITE_SCHEMA = [
 def for_postgres(mutations, others):
     def sql(t):
         t = re.sub(r"\?(\d)", r"$\1", t)
-        return re.sub(r"(?<![\w.])(dropSessions|dropTokens?|dropInvitationsBy|dropInvitation|ownedWithout|enabled|may)\(c,",
+        return re.sub(r"(?<![\w.])(dropSessions|dropTokens?|dropInvitationsBy|dropInvitation|ownedWithout|enabled|may|"
+                      r"prove|secondFactor|dropSecondFactor|dropDraft|dropCodes)\(c,",
                       r"await \1(c,", t)
     out = []
     for name, old, new, nth in mutations:
@@ -370,16 +486,28 @@ POSTGRES_ACCOUNTS = for_postgres(SQLITE_ACCOUNTS, {
     "deleting ignores the last owner": ("if (m.role == Role.Owner && !await ownedWithout", "if (false && !await ownedWithout"),
     "a try is not counted": ("SET until = $3 WHERE key = $1 AND until = $2", "SET until = $2 WHERE key = $1 AND $3 = $3"),
     **{f"purge {what}": None for what in ("leaves idle sessions", "leaves old sessions", "takes live tokens",
-                                          "takes live invitations", "takes live throttles")},
+                                          "takes live invitations", "takes live throttles", "takes good secrets",
+                                          "leaves secrets")},
 }) + [
     ("postgres: a try that others took is taken", "WHERE key = $1 AND until = $2", "WHERE key = $1 AND $2 = $2", 0),
 ]
+POSTGRES_FACTORS = for_postgres(SQLITE_FACTORS, {
+    # A parameter has to have a type, which only its use gives it.
+    "factor: everybody's codes are used": ("WHERE user_id = $1 AND step < $2", "WHERE $1::uuid = $1 AND step < $2"),
+    "factor: anybody's recovery code is good": ("WHERE user_id = $1 AND code = $2", "WHERE $1::uuid = $1 AND code = $2"),
+    "factor: any recovery code is good": ("WHERE user_id = $1 AND code = $2", "WHERE user_id = $1 AND $2::bytea = $2"),
+    "factor: turning it on from another's session": ("WHERE token = $1 AND user_id = $4", "WHERE token = $1 AND $4::uuid = $4"),
+    "factor: everybody's recovery codes end": ('FROM ceeauth_recovery_codes WHERE user_id = $1"', 'FROM ceeauth_recovery_codes WHERE $1::uuid = $1"'),
+    "factor: turning it off is everybody's": ('ceeauth_second_factors WHERE user_id = $1", Args', 'ceeauth_second_factors WHERE $1::uuid = $1", Args'),
+    "factor: a secret can be confirmed for ever": ("WHERE user_id = $1 AND $2 < until", "WHERE user_id = $1 AND $2::bigint = $2"),
+    "factor: tries have no end": ("AND tries < $2", "AND $2::bigint = $2"),
+})
 POSTGRES_ORGANIZATIONS = for_postgres(SQLITE_ORGANIZATIONS, {
     "a page begins with the last": ("user_id > $2::uuid)", "user_id >= $2::uuid)"),
     "a disabled owner counts": ("AND NOT u.disabled LIMIT 1", "LIMIT 1"),
     "the last owner leaves": ("if (m.role == Role.Owner && !await ownedWithout", "if (false && !await ownedWithout"),
     "invitations go everywhere": ("($3::uuid IS NULL OR organization_id = $3::uuid)", "($3::uuid IS NULL OR $3::uuid = $3::uuid)"),
-    "invitations in no order": ("ORDER BY email", 'ORDER BY email COLLATE "en_US"'),
+    "invitations in no order": ("ORDER BY email", 'ORDER BY email COLLATE \\"en_US\\"'),
 })
 POSTGRES_STORE = [(name.replace("purgeEvents takes one too many", "purgeEvents takes too many"), old, new, nth)
                   for name, old, new, nth in for_postgres(SQLITE_STORE[5:], {
@@ -395,6 +523,8 @@ POSTGRES_STORE = [(name.replace("purgeEvents takes one too many", "purgeEvents t
     ("postgres: purge leaves old sessions", "WHERE idle_until <= $1 OR expires_at <= $1", "WHERE idle_until <= $1", 0),
     ("postgres: purge takes live tokens", "ceeauth_tokens WHERE expires_at <= $1", "ceeauth_tokens WHERE $1 = $1", 0),
     ("postgres: purge takes live invitations", "ceeauth_invitations WHERE expires_at <= $1", "ceeauth_invitations WHERE $1 = $1", 0),
+    ("postgres: purge takes good secrets", "drafts WHERE until <= $1", "drafts WHERE $1 = $1", 0),
+    ("postgres: purge leaves secrets", "drafts WHERE until <= $1", "drafts WHERE until < 0 AND $1 = $1", 0),
     ("postgres: purge takes live throttles", "ceeauth_throttles WHERE until <= $1", "ceeauth_throttles WHERE $1 = $1", 0),
 ]
 POSTGRES_RUN = [
@@ -461,6 +591,16 @@ HTTP_ROUTES = [
     ("http: a wait of no seconds", "let seconds = ms / 1000 + 1;", "let seconds = ms / 1000 * 0;", 0),
     ("http: any session is the current one", "w.bool(all[i].id == mine)?;", "w.bool(true)?;", 0),
     ("http: a bad address is told of", '"bad-address"', '"refused"', 0),
+    ("http: a login's code is not passed on", "login(email, password, this.text(\"code\"), this.client)", "login(email, password, null, this.client)", 0),
+    ("http: a confirmed login's code is not passed on", "confirmLogin(this.token, password, this.text(\"code\"), this.client)", "confirmLogin(this.token, password, null, this.client)", 0),
+    ("http: a changed password's code is not passed on", "present, password, this.text(\"code\"), this.client)", "present, password, null, this.client)", 0),
+    ("http: the page is not told that a code is needed", "\"needs-code\"", "\"refused\"", 0),
+    ("http: a refused code looks like a login", "await stopped(exchange, 403, borrow r)", "await stopped(exchange, 401, borrow r)", 0),
+    ("http: recovery codes come without the new cookie", "this.site.admit(exchange, borrow done.login)?;", "", 0),
+]
+HTTP_PICTURE = [
+    ("http: a picture without a margin", "const QUIET: usize = 4;", "const QUIET: usize = 0;", 0),
+    ("http: a picture with a row left out", "for (y in 0..code.size) {", "for (y in 1..code.size) {", 0),
 ]
 # This one passes the token on, for the mutation above.
 HTTP_ROUTES = [m if m[0] != "http: a token in a body" else (m[0], [
@@ -472,13 +612,16 @@ HTTP_ROUTES = [m if m[0] != "http: a token in a body" else (m[0], [
 SETS = [
     (STORE, "src/memory.cee", "conformance", ["--filter", "theMemoryStoreKeepsTheRules"]),
     (AUTH, "src/auth.cee", ".", []),
+    (TOTP, "src/totp.cee", ".", []),
     (PASSWORD, "password/src/hasher.cee", "password", []),
     (PHC, "password/src/phc.cee", "password", []),
     (SQLITE_ACCOUNTS, "sqlite/src/accounts.cee", "sqlite", ["--filter", "theSqliteStoreKeepsTheRules"]),
+    (SQLITE_FACTORS, "sqlite/src/factors.cee", "sqlite", ["--filter", "theSqliteStoreKeepsTheRules"]),
     (SQLITE_ORGANIZATIONS, "sqlite/src/organizations.cee", "sqlite", ["--filter", "theSqliteStoreKeepsTheRules"]),
     (SQLITE_STORE, "sqlite/src/store.cee", "sqlite", []),
     (SQLITE_SCHEMA, "sqlite/src/schema.cee", "sqlite", []),
     (POSTGRES_ACCOUNTS, "postgres/src/accounts.cee", "postgres", ["--filter", "thePostgresStoreKeepsTheRules"]),
+    (POSTGRES_FACTORS, "postgres/src/factors.cee", "postgres", ["--filter", "thePostgresStoreKeepsTheRules"]),
     (POSTGRES_ORGANIZATIONS, "postgres/src/organizations.cee", "postgres", ["--filter", "thePostgresStoreKeepsTheRules"]),
     (POSTGRES_STORE, "postgres/src/store.cee", "postgres", []),
     (POSTGRES_RUN, "postgres/src/run.cee", "postgres", []),
@@ -486,6 +629,7 @@ SETS = [
     (HTTP_SITE, "http/src/site.cee", "http", []),
     (HTTP_GUARD, "http/src/guard.cee", "http", []),
     (HTTP_ROUTES, "http/src/routes.cee", "http", []),
+    (HTTP_PICTURE, "http/src/picture.cee", "http", []),
 ]
 
 

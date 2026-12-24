@@ -13,7 +13,7 @@ impl AuthStore for Failing {
 
     async fn userByEmail(borrow this, email: StringView) -> Result<User?, StoreError> => Err(StoreError.Unavailable);
 
-    async fn setPassword(borrow this, user: Id, epoch: u64, passwordHash: StringView, keep: Digest?) -> Result<bool, StoreError> => Err(StoreError.Unavailable);
+    async fn setPassword(borrow this, user: Id, epoch: u64, passwordHash: StringView, keep: Renewal?, proof: Proof?) -> Result<Opened, StoreError> => Err(StoreError.Unavailable);
 
     async fn upgradePasswordHash(borrow this, user: Id, old: StringView, new: StringView) -> Result<bool, StoreError> => Err(StoreError.Unavailable);
 
@@ -21,7 +21,7 @@ impl AuthStore for Failing {
 
     async fn deleteUser(borrow this, user: Id) -> Result<Change, StoreError> => Err(StoreError.Unavailable);
 
-    async fn createSession(borrow this, session: Session, epoch: u64) -> Result<bool, StoreError> => Err(StoreError.Unavailable);
+    async fn createSession(borrow this, session: Session, epoch: u64, proof: Proof) -> Result<Opened, StoreError> => Err(StoreError.Unavailable);
 
     async fn session(borrow this, token: Digest, now: i64) -> Result<Session?, StoreError> {
         if (this.down) {
@@ -42,7 +42,7 @@ impl AuthStore for Failing {
 
     async fn touchSession(borrow this, token: Digest, now: i64, idleUntil: i64) -> Result<bool, StoreError> => Err(StoreError.Unavailable);
 
-    async fn renewSession(borrow this, token: Digest, next: Digest, now: i64) -> Result<bool, StoreError> => Err(StoreError.Unavailable);
+    async fn renewSession(borrow this, renewal: Renewal, proof: Proof) -> Result<Opened, StoreError> => Err(StoreError.Unavailable);
 
     async fn endSession(borrow this, token: Digest) -> Result<bool, StoreError> => Err(StoreError.Unavailable);
 
@@ -59,6 +59,20 @@ impl AuthStore for Failing {
     async fn verifyEmail(borrow this, token: Digest, now: i64) -> Result<Verified, StoreError> => Err(StoreError.Unavailable);
 
     async fn resetPassword(borrow this, token: Digest, passwordHash: StringView, now: i64) -> Result<Id?, StoreError> => Err(StoreError.Unavailable);
+
+    async fn draftSecondFactor(borrow this, token: Digest, secret: SealedSecret, now: i64, until: i64) -> Result<Id?, StoreError> => Err(StoreError.Unavailable);
+
+    async fn secondFactorDraft(borrow this, user: Id, now: i64) -> Result<SealedSecret?, StoreError> => Err(StoreError.Unavailable);
+
+    async fn turnOnSecondFactor(borrow this, user: Id, secret: SealedSecret, step: i64, codes: Slice<Digest>, keep: Renewal) -> Result<bool, StoreError> => Err(StoreError.Unavailable);
+
+    async fn secondFactor(borrow this, user: Id) -> Result<SecondFactor?, StoreError> => Err(StoreError.Unavailable);
+
+    async fn takeCodeTry(borrow this, user: Id, most: u32) -> Result<CodeTry, StoreError> => Err(StoreError.Unavailable);
+
+    async fn replaceRecoveryCodes(borrow this, user: Id, codes: Slice<Digest>) -> Result<bool, StoreError> => Err(StoreError.Unavailable);
+
+    async fn dropSecondFactor(borrow this, user: Id) -> Result<bool, StoreError> => Err(StoreError.Unavailable);
 
     async fn createOrganization(borrow this, organization: Organization, owner: Id) -> Result<bool, StoreError> => Err(StoreError.Unavailable);
 

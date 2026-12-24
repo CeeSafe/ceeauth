@@ -82,13 +82,35 @@ async fn opened(place: StringView) -> Box<dyn AuthStore + Send + Share> {
     Process.exit(2);
 }
 
-/// What the races are about: a session and a token to reset a password for each round.
+/// A user with a second factor and one recovery code, who is number `n`.
+async fn careful(store: borrow Box<dyn AuthStore + Send + Share>, n: u64) -> Result<void, StoreError> {
+    let who = Id.fromU64(n);
+    let _ = await store.createUser(person(n, String.format($"careful{n}@x")!))?;
+    let _ = await store.createSession(visit(who, n, digest(6, n), text("")), 0, Proof.Password)?;
+    let _ = await store.putToken(OneTimeToken {
+        token: digest(7, n),
+        user: who,
+        purpose: Purpose.SecondFactor,
+        email: String.format($"careful{n}@x")!,
+        expiresAt: 1000,
+    }, null, 0)?;
+    let secret = SealedSecret { bytes: [1u8; 53] };
+    let _ = await store.draftSecondFactor(digest(7, n), secret, 0, 1000)?;
+    let codes = [digest(8, n)];
+    let keep = Renewal { token: digest(6, n), next: digest(6, n), now: 1 };
+    if (!await store.turnOnSecondFactor(who, secret, 100, codes[..], keep)?) {
+        Process.exit(3);
+    }
+    return Ok();
+}
+
+/// What the races are about: for each round a session, a token to reset a password, and a second factor.
 async fn prepare(place: StringView, rounds: u64) -> Result<void, StoreError> {
     let store = await opened(place);
     for (r in 0..rounds) {
         let who = Id.fromU64(1000000 + r);
         let _ = await store.createUser(person(1000000 + r, String.format($"owner{r}@x")!))?;
-        let _ = await store.createSession(visit(who, r, digest(1, r), text("")), 0)?;
+        let _ = await store.createSession(visit(who, r, digest(1, r), text("")), 0, Proof.Password)?;
         let _ = await store.putToken(OneTimeToken {
             token: digest(2, r),
             user: who,
@@ -96,8 +118,9 @@ async fn prepare(place: StringView, rounds: u64) -> Result<void, StoreError> {
             email: String.format($"owner{r}@x")!,
             expiresAt: 1000,
         }, null, 0)?;
+        await careful(borrow store, 1500000 + r)?;
     }
-    return Ok();
+    return await careful(borrow store, 1499999);
 }
 
 /// Tries in every round what one process may do once, and says after each what it was the one to do. A round begins when
@@ -111,11 +134,22 @@ async fn race(place: StringView, rounds: u64, me: u64) -> Result<void, StoreErro
         });
         let mine = 2000000 + me * 1000000 + r;
         let created = await store.createUser(person(mine, String.format($"new{r}@x")!))? == Created.Done;
-        let renewed = await store.renewSession(digest(1, r), digest(3, mine), 2)?;
+        let renewed = await store.renewSession(
+            Renewal { token: digest(1, r), next: digest(3, mine), now: 2 },
+            Proof.Password,
+        )? == Opened.Done;
         let reset = (await store.resetPassword(digest(2, r), "h", 2)?).isSome();
         // A burst of 10 that never comes back.
         let tried = await store.takeTry(digest(4, 0), Pace { burst: 10, intervalMs: 100000000 }, 2)? == 0;
-        await AsyncConsole.writeLine(String.format($"{created} {renewed} {reset} {tried}")!.view())!;
+        let who = Id.fromU64(1500000 + r);
+        let first = visit(who, 20000000 + mine, digest(10, mine), text(""));
+        let coded = await store.createSession(first, 0, Proof.Code(101))? == Opened.Done;
+        let second = visit(who, 40000000 + mine, digest(11, mine), text(""));
+        let recovered = await store.createSession(second, 0, Proof.Recovery(digest(8, 1500000 + r)))? == Opened.Done;
+        let guessed = await store.takeCodeTry(Id.fromU64(1499999), 10)? is CodeTry.Taken(_);
+        await AsyncConsole.writeLine(
+            String.format($"{created} {renewed} {reset} {tried} {coded} {recovered} {guessed}")!.view(),
+        )!;
     }
     return Ok();
 }
@@ -130,11 +164,11 @@ async fn write(place: StringView) -> Result<void, StoreError> {
         null => 0,
     };
     while (true) {
-        if (!await store.setPassword(who, epoch, numbered(epoch + 1).view(), null)?) {
+        if (await store.setPassword(who, epoch, numbered(epoch + 1).view(), null, null)? != Opened.Done) {
             Process.exit(3);
         }
         epoch += 1;
-        let _ = await store.createSession(visit(who, epoch, digest(5, epoch), numbered(epoch)), epoch)?;
+        let _ = await store.createSession(visit(who, epoch, digest(5, epoch), numbered(epoch)), epoch, Proof.Password)?;
         await AsyncConsole.writeLine(numbered(epoch).view())!;
     }
     return Ok();
@@ -146,10 +180,10 @@ async fn login(store: borrow Box<dyn AuthStore + Send + Share>, who: Id, n: u64)
         null => { return Err(StoreError.Corrupt); },
     };
     if (n % 4 == 0) {
-        let _ = await store.setPassword(who, epoch, "h", null)?;
+        let _ = await store.setPassword(who, epoch, "h", null, null)?;
         return Ok();
     }
-    let _ = await store.createSession(visit(who, 10000000000 + n, digest(9, n), text("")), epoch)?;
+    let _ = await store.createSession(visit(who, 10000000000 + n, digest(9, n), text("")), epoch, Proof.Password)?;
     return Ok();
 }
 

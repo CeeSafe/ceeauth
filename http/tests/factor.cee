@@ -1,0 +1,317 @@
+// The second factor over HTTP.
+import ceeauth;
+import json;
+import qrcode;
+
+/// RFC 2104 with SHA-1, for a key of 20 bytes.
+fn mac(key: Slice<u8>, message: Slice<u8>) -> [u8; 20] {
+    var inside = [0x36u8; 64];
+    var outside = [0x5cu8; 64];
+    for (i in 0..20usize) {
+        inside[i] = inside[i] ^ key[i];
+        outside[i] = outside[i] ^ key[i];
+    }
+    var a = Sha1.create();
+    a.update(inside[..]);
+    a.update(message);
+    let first = a.finish();
+    var b = Sha1.create();
+    b.update(outside[..]);
+    b.update(first[..]);
+    return b.finish();
+}
+
+/// What an app shows that was told `secret`, `steps` steps of 30 seconds from now.
+fn shown(w: borrow World, secret: StringView, steps: i64) -> Result<String, TestFailure> {
+    var key = [0u8; 20];
+    Check.equalU64(32, secret.length as u64)?;
+    for (i in 0..32usize) {
+        let c = secret.bytes()[i];
+        let digit = if (c >= 'A') c - 65 else c - 24;
+        for (b in 0..5usize) {
+            if ((digit >> truncate<u32>(4 - b)) & 1u8 == 1) {
+                let at = 5 * i + b;
+                key[at / 8] = key[at / 8] | (128u8 >> truncate<u32>(at % 8));
+            }
+        }
+    }
+    let now = Clock.unixMillis() + truncate<i64>(w.ahead.get().load());
+    let step = truncate<u64>(now / 30000 + steps);
+    var message = [0u8; 8];
+    for (i in 0..8usize) {
+        message[i] = truncate<u8>(step >> truncate<u32>(56 - 8 * i));
+    }
+    let sum = mac(key[..], message[..]);
+    let at = (sum[19] & 15u8) as usize;
+    let n = ((sum[at] & 127u8) as u32) << 24 | (sum[at + 1] as u32) << 16 | (sum[at + 2] as u32) << 8 | sum[at + 3] as u32;
+    let code = n % 1000000;
+    return String.format($"{code:06}").mapErr(memory);
+}
+
+impl Answer {
+    fn json(borrow this) -> Result<JsonValue, TestFailure> {
+        let halves = this.all.view().splitOnce("\r\n\r\n") ?? { return Err(TestFailure.create("no body")); };
+        return Json.parse(halves.right.bytes()).mapErr((e) => TestFailure.create("the body is not JSON"));
+    }
+
+    fn text(borrow this, name: StringView) -> Result<String, TestFailure> {
+        let whole = this.json()?;
+        let value = whole.get(name) ?? { return Err(TestFailure.create(name)); };
+        return String.from(value.asStr() ?? { return Err(TestFailure.create(name)); }).mapErr(memory);
+    }
+
+    /// The token of the cookie, whose lifetime is not checked: the site takes the system's clock for that, and these tests
+    /// have moved the other one.
+    fn token(borrow this) -> Result<String, TestFailure> {
+        this.is(200)?;
+        let start = "set-cookie: __Host-session=";
+        let at = this.all.view().indexOf(start) ?? { return Err(TestFailure.create("no cookie")); };
+        return String.from(this.all.view().slice(at + start.length, at + start.length + 64)).mapErr(memory);
+    }
+
+    /// The first of the recovery codes.
+    fn code(borrow this) -> Result<String, TestFailure> {
+        let start = "{\"codes\":[\"";
+        let at = this.all.view().indexOf(start) ?? { return Err(TestFailure.create("no codes")); };
+        let first = this.all.view().slice(at + start.length, at + start.length + 19);
+        // Ten of 19 characters, each in quotes, and nine commas.
+        Check.equalU64((at + start.length - 1 + 10 * 21 + 9 + 2) as u64, this.all.length as u64)?;
+        return String.from(first).mapErr(memory);
+    }
+}
+
+fn with(name: StringView, value: StringView) -> Result<String, TestFailure> =>
+    String.format($"\{\"{name}\":\"{value}\"\}").mapErr(memory);
+
+@test
+async fn aSecondFactorsLife() -> Result<void, TestFailure> {
+    let w = world()?;
+    let token = await w.join("kim@example.org")?;
+    let t = token.view();
+    let off = await w.call("GET /auth/second-factor", t, "")?;
+    off.has("cache-control: no-store\r\n")?;
+    off.has("\r\n\r\n{\"on\":false}")?;
+    (await w.call("DELETE /auth/second-factor", t, "")?).refused(404, "not-found")?;
+    (await w.call("POST /auth/recovery-codes", t, "")?).refused(404, "not-found")?;
+    (await w.call("POST /auth/second-factor", t, "{\"token\":\"x\"}")?).refused(403, "needs-link")?;
+    (await w.call("POST /auth/second-factor", t, "{}")?).refused(400, "bad-request")?;
+    (await w.call("POST /auth/second-factor/confirm", t, "{\"code\":\"123456\"}")?).refused(403, "needs-link")?;
+    (await w.call("POST /auth/second-factor/confirm", t, "{}")?).refused(400, "bad-request")?;
+
+    (await w.call("POST /auth/second-factor/link", t, "")?).is(202)?;
+    let link = with("token", (await w.mail(MailKind.SecondFactor)?).view())?;
+    let setup = await w.call("POST /auth/second-factor", t, link.view())?;
+    setup.is(200)?;
+    setup.has("cache-control: no-store\r\n")?;
+    let secret = setup.text("secret")?;
+    Check.isTrue(setup.text("uri")?.view().contains(secret.view()), "the link has the secret")?;
+    // What an app sees.
+    Check.equalText(setup.text("uri")?.view(), scannedFrom(setup.text("picture")?.view())?.view())?;
+    (await w.call("POST /auth/second-factor", t, link.view())?).refused(403, "needs-link")?;
+
+    let old = with("code", shown(borrow w, secret.view(), -3)?.view())?;
+    (await w.call("POST /auth/second-factor/confirm", t, old.view())?).refused(403, "code-refused")?;
+    let first = with("code", shown(borrow w, secret.view(), 0)?.view())?;
+    let on = await w.call("POST /auth/second-factor/confirm", t, first.view())?;
+    on.is(200)?;
+    let recovery = on.code()?;
+    let next = on.cookie()?;
+    let _ = await w.mail(MailKind.SecondFactorOn)?;
+    (await w.call("GET /auth/session", t, "")?).refused(401, "log-in")?;
+    let state = await w.call("GET /auth/second-factor", next.view(), "")?;
+    state.has("{\"on\":true,\"since\":")?;
+    state.has(",\"codesLeft\":10}")?;
+
+    // Logging in.
+    (await w.login("kim@example.org", "wrong")?).refused(401, "refused")?;
+    (await w.login("kim@example.org", LONG)?).refused(401, "needs-code")?;
+    let _ = w.ahead.get().fetchAdd(60000);
+    let used = "{\"email\":\"kim@example.org\",\"password\":\"correct horse battery\",\"code\":\"";
+    let bad = String.format($"{used}000\"\}").mapErr(memory)?;
+    let wrong = await w.call("POST /auth/login", next.view(), bad.view())?;
+    wrong.refused(401, "code-refused")?;
+    wrong.lacks("set-cookie")?;
+    (await w.call("GET /auth/session", next.view(), "")?).is(200)?;
+    let code = shown(borrow w, secret.view(), 0)?;
+    let good = String.format($"{used}{code}\"\}").mapErr(memory)?;
+    let _ = (await w.call("POST /auth/login", "", good.view())?).token()?;
+    (await w.call("POST /auth/login", "", good.view())?).refused(401, "code-refused")?;
+    let spare = String.format($"{used}{recovery}\"\}").mapErr(memory)?;
+    let entered = (await w.call("POST /auth/login", "", spare.view())?).token()?;
+    let _ = await w.mail(MailKind.RecoveryCodeUsed)?;
+
+    // What asks for the password again, whose user is logged in.
+    let again = "{\"password\":\"correct horse battery\"}";
+    (await w.call("POST /auth/confirm-login", entered.view(), again)?).refused(403, "needs-code")?;
+    let again2 = "{\"password\":\"correct horse battery\",\"code\":\"0\"}";
+    (await w.call("POST /auth/confirm-login", entered.view(), again2)?).refused(403, "code-refused")?;
+    let change = "{\"present\":\"correct horse battery\",\"password\":\"another long password\"}";
+    (await w.call("POST /auth/change-password", entered.view(), change)?).refused(403, "needs-code")?;
+    let change2 = "{\"present\":\"correct horse battery\",\"password\":\"another long password\",\"code\":\"0\"}";
+    (await w.call("POST /auth/change-password", entered.view(), change2)?).refused(403, "code-refused")?;
+
+    // No link to the old address is needed.
+    (await w.call("POST /auth/change-email", entered.view(), "{\"email\":\"kim@example.net\"}")?).is(202)?;
+    let _ = await w.mail(MailKind.VerifyEmail)?;
+    let codes = await w.call("POST /auth/recovery-codes", entered.view(), "")?;
+    codes.is(200)?;
+    codes.has("cache-control: no-store\r\n")?;
+    Check.isFalse(codes.code()?.view() == recovery.view(), "they are others")?;
+
+    // A reset does not log in.
+    (await w.call("POST /auth/password-reset", "", "{\"email\":\"kim@example.org\"}")?).is(202)?;
+    let reset = await w.mail(MailKind.ResetPassword)?;
+    let choose = String.format($"\{\"token\":\"{reset}\",\"password\":\"{OTHER}\"\}").mapErr(memory)?;
+    let chosen = await w.call("POST /auth/password", "", choose.view())?;
+    chosen.is(204)?;
+    chosen.lacks("set-cookie")?;
+    (await w.call("GET /auth/session", entered.view(), "")?).refused(401, "log-in")?;
+    (await w.login("kim@example.org", LONG)?).refused(401, "refused")?;
+    (await w.login("kim@example.org", OTHER)?).refused(401, "needs-code")?;
+
+    let _ = w.ahead.get().fetchAdd(60000);
+    let last = shown(borrow w, secret.view(), 0)?;
+    let enter = String.format(
+        $"\{\"email\":\"kim@example.org\",\"password\":\"{OTHER}\",\"code\":\"{last}\"\}",
+    ).mapErr(memory)?;
+    let end = (await w.call("POST /auth/login", "", enter.view())?).token()?;
+    (await w.call("DELETE /auth/second-factor", end.view(), "")?).is(204)?;
+    let _ = await w.mail(MailKind.SecondFactorOff)?;
+    return (await w.login("kim@example.org", OTHER)?).is(200);
+}
+
+@test
+async fn theAppsCodesStopAfterTooManyWrongOnes() -> Result<void, TestFailure> {
+    let w = world()?;
+    let t = await w.join("kim@example.org")?;
+    (await w.call("POST /auth/second-factor/link", t.view(), "")?).is(202)?;
+    let link = with("token", (await w.mail(MailKind.SecondFactor)?).view())?;
+    let secret = (await w.call("POST /auth/second-factor", t.view(), link.view())?).text("secret")?;
+    let first = with("code", shown(borrow w, secret.view(), 0)?.view())?;
+    let entered = (await w.call("POST /auth/second-factor/confirm", t.view(), first.view())?).cookie()?;
+    let user = kept(await w.site.get().auth().store().userByEmail("kim@example.org"))? ?? {
+        return Check.fail("the user is there");
+    };
+    for (i in 0..100u32) {
+        let _ = kept(await w.site.get().auth().store().takeCodeTry(user.id, 100))?;
+    }
+    let _ = w.ahead.get().fetchAdd(60000);
+    let code = shown(borrow w, secret.view(), 0)?;
+    let enter = String.format(
+        $"\{\"email\":\"kim@example.org\",\"password\":\"{LONG}\",\"code\":\"{code}\"\}",
+    ).mapErr(memory)?;
+    (await w.call("POST /auth/login", "", enter.view())?).refused(401, "codes-stopped")?;
+    let again = String.format($"\{\"password\":\"{LONG}\",\"code\":\"{code}\"\}").mapErr(memory)?;
+    (await w.call("POST /auth/confirm-login", entered.view(), again.view())?).refused(403, "codes-stopped")?;
+    let change = String.format(
+        $"\{\"present\":\"{LONG}\",\"password\":\"{OTHER}\",\"code\":\"{code}\"\}",
+    ).mapErr(memory)?;
+    return (await w.call("POST /auth/change-password", entered.view(), change.view())?).refused(403, "codes-stopped");
+}
+
+@test
+async fn aSecondFactorTakesASessionAndAKey() -> Result<void, TestFailure> {
+    let w = world()?;
+    let token = await w.join("a@example.org")?;
+    let _ = w.ahead.get().fetchAdd(truncate<u64>(AuthSettings.defaults().recentMs));
+    let calls = [
+        "POST /auth/second-factor/link",
+        "POST /auth/recovery-codes",
+        "DELETE /auth/second-factor",
+        "POST /auth/second-factor",
+        "POST /auth/second-factor/confirm",
+        "GET /auth/second-factor",
+    ];
+    for (i in 0..calls.length) {
+        let body = if (i == 3 || i == 4) "{\"token\":\"x\",\"code\":\"123456\"}" else "";
+        (await w.call(calls[i], "", body)?).refused(401, "log-in")?;
+        let late = await w.call(calls[i], token.view(), body)?;
+        if (i == 5) {
+            late.is(200)?;
+        } else {
+            late.refused(403, "login-again")?;
+        }
+    }
+    let store: Box<dyn AuthStore + Send + Share> = Box.create(MemoryStore.create().mapErr(memory)?).mapErr(memory)?;
+    let bare = worldWith(SITE, store, "192.0.2.1:4000", false, false)?;
+    let b = await bare.join("b@example.org")?;
+    (await bare.call("POST /auth/second-factor/link", b.view(), "")?).refused(501, "not-set-up")?;
+    return (await bare.call("POST /auth/second-factor", b.view(), "{\"token\":\"x\"}")?).refused(501, "not-set-up");
+}
+
+/// Reads a number at `at` of the path, which goes to behind it.
+fn numberAt(path: Slice<u8>, at: borrow mut usize) -> usize {
+    var n: usize = 0;
+    while (at < path.length && path[at] >= '0' && path[at] <= '9') {
+        n = 10 * n + (path[at] - 48) as usize;
+        at += 1;
+    }
+    return n;
+}
+
+/// The modules that `svg` draws, row by row.
+fn modulesOf(svg: StringView) -> Result<Vector<bool>, TestFailure> {
+    let box = svg.splitOnce("viewBox=\"0 0 ") ?? { return Err(TestFailure.create("no viewBox")); };
+    var at: usize = 0;
+    let side = numberAt(box.right.bytes(), mut at);
+    let size = side - 8;
+    var modules = Vector<bool>.create();
+    for (i in 0..size * size) {
+        modules.push(false).mapErr(memory)?;
+    }
+    let drawn = svg.splitOnce("fill=\"#000\" d=\"") ?? { return Err(TestFailure.create("no code")); };
+    let path = drawn.right.bytes();
+    at = 0;
+    while (path[at] == 'M') {
+        at += 1;
+        let left = numberAt(path, mut at);
+        at += 1;
+        let top = numberAt(path, mut at);
+        at += 1;
+        let wide = numberAt(path, mut at);
+        // Back to where it began: a rectangle.
+        at += 3;
+        Check.equalU64(left as u64, numberAt(path, mut at) as u64)?;
+        Check.isTrue(path[at] == 'z', "the shape is closed")?;
+        at += 1;
+        Check.isTrue(left >= 4 && top >= 4 && left + wide <= side - 4, "there is room around the code")?;
+        for (x in left..left + wide) {
+            modules[(top - 4) * size + x - 4] = true;
+        }
+    }
+    return Ok(modules);
+}
+
+/// What is in the code that `svg` draws.
+fn scannedFrom(svg: StringView) -> Result<String, TestFailure> {
+    let modules = modulesOf(svg)?;
+    var size: usize = 0;
+    while (size * size < modules.length) {
+        size += 1;
+    }
+    let read = QrReader.readModules(modules.view(), size) ?? { return Err(TestFailure.create("nothing to read")); };
+    return String.fromUtf8(read.data).mapErr((e) => TestFailure.create("no text"));
+}
+
+@test
+fn picturesAreRead() -> Result<void, TestFailure> {
+    var text = String.create();
+    for (i in 0..60u32) {
+        let svg = picture(text.view()).mapErr(memory)? ?? { return Check.fail("it fits"); };
+        Check.equalText(text.view(), scannedFrom(svg.view())?.view())?;
+        // A reader makes up for some that are wrong.
+        let code = QrCode.encode(text.view().bytes(), Ecc.Medium) ?? { return Check.fail("it fits"); };
+        let modules = modulesOf(svg.view())?;
+        Check.equalU64((code.size * code.size) as u64, modules.length as u64)?;
+        for (y in 0..code.size) {
+            for (x in 0..code.size) {
+                Check.isTrue(modules[y * code.size + x] == code.dark(x, y), "each module is as it was")?;
+            }
+        }
+        text.append("otpauth://secret=").mapErr(memory)?;
+    }
+    for (i in 0..200u32) {
+        text.append("otpauth://secret=").mapErr(memory)?;
+    }
+    return Check.isTrue(picture(text.view()).mapErr(memory)?.isNull(), "that is too long");
+}

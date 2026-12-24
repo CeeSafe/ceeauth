@@ -11,20 +11,26 @@ import ceeauth;
 /// |---|---|---|
 /// | `POST /sign-up`, `/password-reset` | `email` | 202, whether there is an account or not |
 /// | `POST /password/check` | `token` | 200 `{"good": …}` |
-/// | `POST /password` | `token`, `password` | 200 and the cookie of a new session |
-/// | `POST /login` | `email`, `password` | 200 and the cookie of a new session |
+/// | `POST /password` | `token`, `password` | 200 and the cookie of a new session; 204 if the user has a second factor, and has to log in |
+/// | `POST /login` | `email`, `password`, and `code` after `needs-code` | 200 and the cookie of a new session |
 /// | `POST /logout` | | 204, and the cookie is gone |
 /// | `GET /session` | | 200: who is logged in |
 /// | `GET /sessions` | | 200: where they are logged in |
 /// | `DELETE /sessions/{id}`, `/sessions` | | 204; the second ends all but this one |
-/// | `POST /confirm-login` | `password` | 200 and a new cookie |
-/// | `POST /change-password` | `present`, `password` | 200 and a new cookie |
+/// | `POST /confirm-login` | `password`, `code` as for `/login` | 200 and a new cookie |
+/// | `POST /change-password` | `present`, `password`, `code` as for `/login` | 200 and a new cookie |
 /// | `POST /change-email/link` | | 202: the mail goes to the address they have |
-/// | `POST /change-email` | `email`, and `token` from that mail | 202, whether the address is somebody else's or not |
+/// | `POST /change-email` | `email`, and `token` from that mail unless they have a second factor | 202, whether the address is somebody else's or not |
 /// | `POST /confirm-email` | `token` | 204 |
+/// | `GET /second-factor` | | 200 `{"on": …}`, and if it is on `since` and `codesLeft` |
+/// | `POST /second-factor/link` | | 202: the mail goes to the address they have |
+/// | `POST /second-factor` | `token` from that mail | 200: `picture` (SVG) for an app to scan, `uri`, `secret`, `expiresAt` |
+/// | `POST /second-factor/confirm` | `code` from the app | 200, the recovery `codes`, and a new cookie |
+/// | `POST /recovery-codes` | | 200: ten other `codes` |
+/// | `DELETE /second-factor` | | 204 |
 ///
 /// What did not work is an `application/problem+json` whose `code` a program can compare: `log-in`, `login-again`,
-/// `refused`, `bad-link`, `needs-link`, `bad-address`, `too-short`, `too-long`, `taken`, `too-many` (with `Retry-After`), `not-found`,
+/// `refused`, `needs-code`, `code-refused`, `codes-stopped`, `not-set-up`, `bad-link`, `needs-link`, `bad-address`, `too-short`, `too-long`, `taken`, `too-many` (with `Retry-After`), `not-found`,
 /// `cross-site`, `bad-request`, `busy`, `unavailable`, `failed`.
 public struct AuthRoutes {
     /// Adds the routes under `prefix` (`/auth`). A hash may have to wait for its turn, so `app.timeout` should leave them
@@ -47,6 +53,10 @@ public struct AuthRoutes {
             Which.EmailLink,
             Which.ChangeEmail,
             Which.ConfirmEmail,
+            Which.FactorLink,
+            Which.BeginFactor,
+            Which.ConfirmFactor,
+            Which.RecoveryCodes,
         ];
         for (which in posts) {
             app.routeIn(group, Method.Post, pathOf(which), handler<S>(site.clone(), which)?)?;
@@ -54,6 +64,8 @@ public struct AuthRoutes {
         app.routeIn(group, Method.Get, "/session", handler<S>(site.clone(), Which.Session)?)?;
         app.routeIn(group, Method.Get, "/sessions", handler<S>(site.clone(), Which.Sessions)?)?;
         app.routeIn(group, Method.Delete, "/sessions", handler<S>(site.clone(), Which.EndOthers)?)?;
+        app.routeIn(group, Method.Get, "/second-factor", handler<S>(site.clone(), Which.SecondFactor)?)?;
+        app.routeIn(group, Method.Delete, "/second-factor", handler<S>(site.clone(), Which.EndFactor)?)?;
         return app.routeIn(group, Method.Delete, "/sessions/{id}", handler<S>(site.clone(), Which.EndSession)?);
     }
 }
@@ -78,6 +90,12 @@ enum Which {
     EmailLink,
     ChangeEmail,
     ConfirmEmail,
+    SecondFactor,
+    FactorLink,
+    BeginFactor,
+    ConfirmFactor,
+    RecoveryCodes,
+    EndFactor,
 }
 
 fn pathOf(which: Which) -> StringView => match (which) {
@@ -96,6 +114,12 @@ fn pathOf(which: Which) -> StringView => match (which) {
     Which.EmailLink => "/change-email/link",
     Which.ChangeEmail => "/change-email",
     Which.ConfirmEmail => "/confirm-email",
+    Which.SecondFactor => "/second-factor",
+    Which.FactorLink => "/second-factor/link",
+    Which.BeginFactor => "/second-factor",
+    Which.ConfirmFactor => "/second-factor/confirm",
+    Which.RecoveryCodes => "/recovery-codes",
+    Which.EndFactor => "/second-factor",
 };
 
 /// Whether a route needs a session, which is looked at before the body is.
@@ -116,6 +140,10 @@ fn needsBody(which: Which) -> bool => match (which) {
     Which.EndSession => false,
     Which.EndOthers => false,
     Which.EmailLink => false,
+    Which.SecondFactor => false,
+    Which.FactorLink => false,
+    Which.RecoveryCodes => false,
+    Which.EndFactor => false,
     _ => true,
 };
 
@@ -188,6 +216,12 @@ impl<S: Send + Share> Handler<S> for FlowRoute {
             Which.EmailLink => await call.emailLink(exchange),
             Which.ChangeEmail => await call.changeEmail(exchange),
             Which.ConfirmEmail => await call.confirmEmail(exchange),
+            Which.SecondFactor => await call.secondFactor(exchange),
+            Which.FactorLink => await call.factorLink(exchange),
+            Which.BeginFactor => await call.beginFactor(exchange),
+            Which.ConfirmFactor => await call.confirmFactor(exchange),
+            Which.RecoveryCodes => await call.recoveryCodes(exchange),
+            Which.EndFactor => await call.endFactor(exchange),
         };
     }
 }
@@ -261,6 +295,8 @@ impl<region r> Call<r> {
                 return await admitted(this.site, exchange, borrow login);
             }
             Ok(PasswordResult.Refused) => { return await refuse(exchange, 400, "bad-link", "the link is used or old"); }
+            // It is the password now. The browser gets no session for it.
+            Ok(PasswordResult.LogIn) => { return await Reply.empty(exchange, Status.noContent()); }
             Ok(r) => { return await unchanged(exchange, borrow r); }
             Err(e) => { return await refuseFailure(exchange, e); }
         }
@@ -269,7 +305,7 @@ impl<region r> Call<r> {
     async fn login(borrow this, exchange: borrow mut Exchange) -> Result<void, HandlerError> {
         let email = this.text("email") ?? { return await lacks(exchange, "email"); };
         let password = this.text("password") ?? { return await lacks(exchange, "password"); };
-        match (await this.site.auth().login(email, password, this.client)) {
+        match (await this.site.auth().login(email, password, this.text("code"), this.client)) {
             Ok(LoginResult.Done(login)) => {
                 await this.leave();
                 return await admitted(this.site, exchange, borrow login);
@@ -277,7 +313,7 @@ impl<region r> Call<r> {
             Ok(LoginResult.Refused) => {
                 return await refuse(exchange, 401, "refused", "the address or the password is wrong");
             }
-            Ok(LoginResult.Wait(ms)) => { return await tooMany(exchange, ms); }
+            Ok(r) => { return await stopped(exchange, 401, borrow r); }
             Err(e) => { return await refuseFailure(exchange, e); }
         }
     }
@@ -301,11 +337,11 @@ impl<region r> Call<r> {
 
     async fn confirmLogin(borrow this, exchange: borrow mut Exchange) -> Result<void, HandlerError> {
         let password = this.text("password") ?? { return await lacks(exchange, "password"); };
-        match (await this.site.auth().confirmLogin(this.token, password, this.client)) {
+        match (await this.site.auth().confirmLogin(this.token, password, this.text("code"), this.client)) {
             Ok(LoginResult.Done(login)) => { return await admitted(this.site, exchange, borrow login); }
             // Not 401: the user is logged in, and a page that takes a 401 for the end of the session would be wrong.
             Ok(LoginResult.Refused) => { return await refuse(exchange, 403, "refused", "the password is wrong"); }
-            Ok(LoginResult.Wait(ms)) => { return await tooMany(exchange, ms); }
+            Ok(r) => { return await stopped(exchange, 403, borrow r); }
             Err(e) => { return await refuseFailure(exchange, e); }
         }
     }
@@ -313,7 +349,7 @@ impl<region r> Call<r> {
     async fn changePassword(borrow this, exchange: borrow mut Exchange) -> Result<void, HandlerError> {
         let present = this.text("present") ?? { return await lacks(exchange, "present"); };
         let password = this.text("password") ?? { return await lacks(exchange, "password"); };
-        match (await this.site.auth().changePassword(this.token, present, password, this.client)) {
+        match (await this.site.auth().changePassword(this.token, present, password, this.text("code"), this.client)) {
             Ok(PasswordResult.Done(login)) => { return await admitted(this.site, exchange, borrow login); }
             Ok(r) => { return await unchanged(exchange, borrow r); }
             Err(e) => { return await refuseFailure(exchange, e); }
@@ -331,6 +367,70 @@ impl<region r> Call<r> {
                 return await refuse(exchange, 409, "taken", "another user has the address now");
             }
             Ok(EmailResult.NoSession) => { return await refuseStranger(exchange); }
+            Err(e) => { return await refuseFailure(exchange, e); }
+        }
+    }
+
+    async fn secondFactor(borrow this, exchange: borrow mut Exchange) -> Result<void, HandlerError> {
+        match (await this.site.auth().secondFactor(this.token)) {
+            Ok(FactorResult.Done(f)) => {
+                var w = JsonWriter.compact();
+                on(mut w, f).mapErr(unwritten)?;
+                return await Reply.json(exchange, Status.ok(), w.written());
+            }
+            Ok(FactorResult.Off) => { return await Reply.json(exchange, Status.ok(), "{\"on\":false}".bytes()); }
+            Ok(r) => { return await withoutFactor(exchange, borrow r); }
+            Err(e) => { return await refuseFailure(exchange, e); }
+        }
+    }
+
+    async fn factorLink(borrow this, exchange: borrow mut Exchange) -> Result<void, HandlerError> =>
+        await mailed(exchange, await this.site.auth().requestSecondFactor(this.token, this.client));
+
+    async fn beginFactor(borrow this, exchange: borrow mut Exchange) -> Result<void, HandlerError> {
+        let link = this.text("token") ?? { return await lacks(exchange, "token"); };
+        match (await this.site.auth().beginSecondFactor(this.token, link)) {
+            Ok(FactorResult.Done(setup)) => {
+                let svg = picture(setup.uri.view()).mapErr(noMemory)? ?? { return Err(HandlerError.Internal); };
+                var w = JsonWriter.compact();
+                scan(mut w, borrow setup, svg.view()).mapErr(unwritten)?;
+                return await Reply.json(exchange, Status.ok(), w.written());
+            }
+            Ok(r) => { return await withoutFactor(exchange, borrow r); }
+            Err(e) => { return await refuseFailure(exchange, e); }
+        }
+    }
+
+    async fn confirmFactor(borrow this, exchange: borrow mut Exchange) -> Result<void, HandlerError> {
+        let code = this.text("code") ?? { return await lacks(exchange, "code"); };
+        match (await this.site.auth().confirmSecondFactor(this.token, code, this.client)) {
+            Ok(FactorResult.Done(done)) => {
+                var w = JsonWriter.compact();
+                listCodes(mut w, done.codes.view()).mapErr(unwritten)?;
+                this.site.admit(exchange, borrow done.login)?;
+                return await Reply.json(exchange, Status.ok(), w.written());
+            }
+            Ok(r) => { return await withoutFactor(exchange, borrow r); }
+            Err(e) => { return await refuseFailure(exchange, e); }
+        }
+    }
+
+    async fn recoveryCodes(borrow this, exchange: borrow mut Exchange) -> Result<void, HandlerError> {
+        match (await this.site.auth().newRecoveryCodes(this.token, this.client)) {
+            Ok(FactorResult.Done(codes)) => {
+                var w = JsonWriter.compact();
+                listCodes(mut w, codes.view()).mapErr(unwritten)?;
+                return await Reply.json(exchange, Status.ok(), w.written());
+            }
+            Ok(r) => { return await withoutFactor(exchange, borrow r); }
+            Err(e) => { return await refuseFailure(exchange, e); }
+        }
+    }
+
+    async fn endFactor(borrow this, exchange: borrow mut Exchange) -> Result<void, HandlerError> {
+        match (await this.site.auth().turnOffSecondFactor(this.token, this.client)) {
+            Ok(FactorResult.Done(_)) => { return await Reply.empty(exchange, Status.noContent()); }
+            Ok(r) => { return await withoutFactor(exchange, borrow r); }
             Err(e) => { return await refuseFailure(exchange, e); }
         }
     }
@@ -378,6 +478,50 @@ impl<region r> Call<r> {
     }
 }
 
+/// The answer to a login whose password is right, and which is none yet, or has to wait. `status` says whether the
+/// browser has a session.
+async fn stopped(
+    exchange: borrow mut Exchange,
+    status: u16,
+    why: borrow LoginResult,
+) -> Result<void, HandlerError> => match (why) {
+    LoginResult.Wait(ms) => await tooMany(exchange, ms),
+    LoginResult.NeedsCode => await needsCode(exchange, status),
+    LoginResult.WrongCode => await codeRefused(exchange, status),
+    LoginResult.CodesStopped => await codesStopped(exchange, status),
+    LoginResult.Refused => Err(HandlerError.Internal),
+    LoginResult.Done(_) => Err(HandlerError.Internal),
+};
+
+async fn needsCode(exchange: borrow mut Exchange, status: u16) -> Result<void, HandlerError> =>
+    await refuse(exchange, status, "needs-code", "send the same again with a code");
+
+async fn codeRefused(exchange: borrow mut Exchange, status: u16) -> Result<void, HandlerError> =>
+    await refuse(exchange, status, "code-refused", "the code is wrong, old or used");
+
+async fn codesStopped(exchange: borrow mut Exchange, status: u16) -> Result<void, HandlerError> =>
+    await refuse(exchange, status, "codes-stopped", "the app's codes are not taken any more; a recovery code is");
+
+/// The answer to what a user wanted with their second factor and did not get.
+async fn withoutFactor<T>(exchange: borrow mut Exchange, why: borrow FactorResult<T>) -> Result<void, HandlerError> =>
+    match (why) {
+        FactorResult.Done(_) => Err(HandlerError.Internal),
+        FactorResult.NoSession => await refuseStranger(exchange),
+        FactorResult.LoginAgain => await refuse(exchange, 403, "login-again", "confirm the login first"),
+        FactorResult.NeedsLink => await refuse(
+            exchange,
+            403,
+            "needs-link",
+            "the link is used or old, or it took too long",
+        ),
+        FactorResult.WrongCode => await codeRefused(exchange, 403),
+        FactorResult.Off => await refuse(exchange, 404, "not-found", "there is no second factor"),
+        FactorResult.NotSetUp => await notSetUp(exchange),
+    };
+
+async fn notSetUp(exchange: borrow mut Exchange) -> Result<void, HandlerError> =>
+    await refuse(exchange, 501, "not-set-up", "this site has no second factor");
+
 async fn noSession(exchange: borrow mut Exchange) -> Result<void, HandlerError> =>
     await refuse(exchange, 404, "not-found", "there is no such session");
 
@@ -408,6 +552,7 @@ async fn mailed(exchange: borrow mut Exchange, result: Result<MailResult, AuthEr
         Ok(MailResult.NeedsLink) => {
             return await refuse(exchange, 403, "needs-link", "it takes a link that was mailed to the present address");
         }
+        Ok(MailResult.NotSetUp) => { return await notSetUp(exchange); }
         Err(e) => { return await refuseFailure(exchange, e); }
     }
 }
@@ -420,6 +565,10 @@ async fn unchanged(exchange: borrow mut Exchange, why: borrow PasswordResult) ->
         PasswordResult.TooLong => await refuse(exchange, 400, "too-long", "the password is too long"),
         PasswordResult.Wait(ms) => await tooMany(exchange, ms),
         PasswordResult.NoSession => await refuseStranger(exchange),
+        PasswordResult.NeedsCode => await needsCode(exchange, 403),
+        PasswordResult.WrongCode => await codeRefused(exchange, 403),
+        PasswordResult.CodesStopped => await codesStopped(exchange, 403),
+        PasswordResult.LogIn => Err(HandlerError.Internal),
         PasswordResult.Done(_) => Err(HandlerError.Internal),
     };
 
@@ -459,6 +608,41 @@ fn describe(w: borrow mut JsonWriter, user: borrow User, me: SignedIn) -> Result
     writeId(w, "session", me.session)?;
     w.key("recent")?;
     w.bool(me.recent)?;
+    return w.endObject();
+}
+
+fn on(w: borrow mut JsonWriter, f: SecondFactor) -> Result<void, JsonWriteError> {
+    w.beginObject()?;
+    w.key("on")?;
+    w.bool(true)?;
+    w.key("since")?;
+    w.i64(f.since)?;
+    w.key("codesLeft")?;
+    w.i64(f.codesLeft as i64)?;
+    return w.endObject();
+}
+
+fn scan(w: borrow mut JsonWriter, setup: borrow FactorSetup, svg: StringView) -> Result<void, JsonWriteError> {
+    w.beginObject()?;
+    w.key("picture")?;
+    w.string(svg)?;
+    w.key("uri")?;
+    w.string(setup.uri.view())?;
+    w.key("secret")?;
+    w.string(setup.secret.view())?;
+    w.key("expiresAt")?;
+    w.i64(setup.expiresAt)?;
+    return w.endObject();
+}
+
+fn listCodes(w: borrow mut JsonWriter, codes: Slice<String>) -> Result<void, JsonWriteError> {
+    w.beginObject()?;
+    w.key("codes")?;
+    w.beginArray()?;
+    for (i in 0..codes.length) {
+        w.string(codes[i].view())?;
+    }
+    w.endArray()?;
     return w.endObject();
 }
 

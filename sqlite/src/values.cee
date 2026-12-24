@@ -39,6 +39,8 @@ impl Args {
 
     fn digest(this, d: Digest) -> Result<Args, StoreError> => this.add(SqliteValue.blob(d.bytes[..]));
 
+    fn sealed(this, s: SealedSecret) -> Result<Args, StoreError> => this.add(SqliteValue.blob(s.bytes[..]));
+
     fn integer(this, n: i64) -> Result<Args, StoreError> => this.add(Ok(SqliteValue.Integer(n)));
 
     fn maybeInteger(this, n: i64?) -> Result<Args, StoreError> => match (n) {
@@ -146,6 +148,24 @@ fn digestAt(r: borrow Vector<SqliteValue>, i: usize) -> Result<Digest, StoreErro
     return Err(StoreError.Corrupt);
 }
 
+fn sealedAt(r: borrow Vector<SqliteValue>, i: usize) -> Result<SealedSecret, StoreError> {
+    if (i < r.length) {
+        match (borrow r[i]) {
+            SqliteValue.Blob(b) => {
+                if (b.length == 53) {
+                    var bytes = [0u8; 53];
+                    for (k in 0..53usize) {
+                        bytes[k] = b[k];
+                    }
+                    return Ok(SealedSecret { bytes: bytes });
+                }
+            }
+            _ => {}
+        }
+    }
+    return Err(StoreError.Corrupt);
+}
+
 // ---- Enums. The numbers are in databases: one that is used is never given to another value.
 
 fn roleNumber(role: Role) -> i64 => match (role) {
@@ -165,6 +185,7 @@ fn purposeNumber(purpose: Purpose) -> i64 => match (purpose) {
     Purpose.VerifyEmail => 1,
     Purpose.ResetPassword => 2,
     Purpose.ChangeEmail => 3,
+    Purpose.SecondFactor => 4,
 };
 
 fn kindNumber(kind: EventKind) -> i64 => match (kind) {
@@ -189,6 +210,11 @@ fn kindNumber(kind: EventKind) -> i64 => match (kind) {
     EventKind.MemberJoined => 19,
     EventKind.MemberRemoved => 20,
     EventKind.RoleChanged => 21,
+    EventKind.SecondFactorOn => 22,
+    EventKind.SecondFactorOff => 23,
+    EventKind.CodeRefused => 24,
+    EventKind.RecoveryCodeUsed => 25,
+    EventKind.RecoveryCodesReplaced => 26,
 };
 
 fn kindOf(n: i64) -> Result<EventKind, StoreError> => match (n) {
@@ -213,6 +239,11 @@ fn kindOf(n: i64) -> Result<EventKind, StoreError> => match (n) {
     19 => Ok(EventKind.MemberJoined),
     20 => Ok(EventKind.MemberRemoved),
     21 => Ok(EventKind.RoleChanged),
+    22 => Ok(EventKind.SecondFactorOn),
+    23 => Ok(EventKind.SecondFactorOff),
+    24 => Ok(EventKind.CodeRefused),
+    25 => Ok(EventKind.RecoveryCodeUsed),
+    26 => Ok(EventKind.RecoveryCodesReplaced),
     _ => Err(StoreError.Corrupt),
 };
 

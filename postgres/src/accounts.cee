@@ -66,6 +66,7 @@ async fn dropToken(c: borrow mut PgConnection, user: Id, purpose: Purpose) -> Re
 async fn dropTokens(c: borrow mut PgConnection, user: Id) -> Result<void, Failure> {
     await dropToken(c, user, Purpose.VerifyEmail)?;
     await dropToken(c, user, Purpose.ChangeEmail)?;
+    await dropToken(c, user, Purpose.SecondFactor)?;
     return await dropToken(c, user, Purpose.ResetPassword);
 }
 
@@ -74,20 +75,40 @@ async fn setPassword(
     user: Id,
     epoch: u64,
     hash: StringView,
-    keep: Digest?,
-) -> Result<bool, Failure> {
-    let changed = await run(
-        c,
-        "UPDATE ceeauth_users SET password_hash = $3, epoch = $4 WHERE id = $1 AND epoch = $2",
-        Args.none().id(user)?.integer(truncate<i64>(epoch))?.text(hash)?.integer(truncate<i64>(epoch.wrappingAdd(1)))?,
-    )?;
-    if (changed == 0) {
-        return Ok(false);
+    keep: Renewal?,
+    proof: Proof?,
+) -> Result<Opened, Failure> {
+    let present = await userById(c, user)? ?? { return Ok(Opened.Refused); };
+    if (present.epoch != epoch) {
+        return Ok(Opened.Refused);
     }
-    let _ = await dropSessions(c, user, keep)?;
+    var stays: Digest? = null;
+    if (keep is Some(k)) {
+        let s = await liveSession(c, k.token, k.now)? ?? { return Ok(Opened.Refused); };
+        if (s.user != user) {
+            return Ok(Opened.Refused);
+        }
+        stays = Some(k.next);
+    }
+    if (proof is Some(p)) {
+        let enough = await prove(c, user, p)?;
+        if (enough != Opened.Done) {
+            return Ok(enough);
+        }
+    }
+    if (keep is Some(k)) {
+        let _ = await renew(c, user, k)?;
+    }
+    let _ = await run(
+        c,
+        "UPDATE ceeauth_users SET password_hash = $2, epoch = epoch + 1 WHERE id = $1",
+        Args.none().id(user)?.text(hash)?,
+    )?;
+    let _ = await dropSessions(c, user, stays)?;
     await dropToken(c, user, Purpose.ResetPassword)?;
     await dropToken(c, user, Purpose.ChangeEmail)?;
-    return Ok(true);
+    await dropToken(c, user, Purpose.SecondFactor)?;
+    return Ok(Opened.Done);
 }
 
 async fn setDisabled(c: borrow mut PgConnection, user: Id, disabled: bool) -> Result<bool, Failure> {
@@ -103,6 +124,7 @@ async fn setDisabled(c: borrow mut PgConnection, user: Id, disabled: bool) -> Re
     }
     let _ = await dropSessions(c, user, null)?;
     await dropTokens(c, user)?;
+    await dropDraft(c, user)?;
     await dropInvitationsBy(c, user, null, Role.Member)?;
     return Ok(true);
 }
@@ -120,6 +142,7 @@ async fn deleteUser(c: borrow mut PgConnection, user: Id) -> Result<Change, Fail
     }
     let _ = await dropSessions(c, user, null)?;
     await dropTokens(c, user)?;
+    let _ = await dropSecondFactor(c, user)?;
     await dropInvitationsBy(c, user, null, Role.Member)?;
     let _ = await run(c, "DELETE FROM ceeauth_members WHERE user_id = $1", Args.none().id(user)?)?;
     let _ = await run(c, "DELETE FROM ceeauth_users WHERE id = $1", Args.none().id(user)?)?;
@@ -128,10 +151,19 @@ async fn deleteUser(c: borrow mut PgConnection, user: Id) -> Result<Change, Fail
 
 // ---- Sessions
 
-async fn createSession(c: borrow mut PgConnection, s: borrow Session, epoch: u64) -> Result<bool, Failure> {
-    let user = await userById(c, s.user)? ?? { return Ok(false); };
+async fn createSession(
+    c: borrow mut PgConnection,
+    s: borrow Session,
+    epoch: u64,
+    proof: Proof,
+) -> Result<Opened, Failure> {
+    let user = await userById(c, s.user)? ?? { return Ok(Opened.Refused); };
     if (user.disabled || user.epoch != epoch) {
-        return Ok(false);
+        return Ok(Opened.Refused);
+    }
+    let enough = await prove(c, s.user, proof)?;
+    if (enough != Opened.Done) {
+        return Ok(enough);
     }
     let args = Args.none().digest(s.token)?.id(s.id)?.id(s.user)?.text(s.device.view())?.integer(s.createdAt)?;
     let _ = await run(
@@ -139,7 +171,7 @@ async fn createSession(c: borrow mut PgConnection, s: borrow Session, epoch: u64
         "INSERT INTO ceeauth_sessions (token, id, user_id, device, created_at, authenticated_at, seen_at, idle_until, expires_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
         args.integer(s.authenticatedAt)?.integer(s.seenAt)?.integer(s.idleUntil)?.integer(s.expiresAt)?,
     )?;
-    return Ok(true);
+    return Ok(Opened.Done);
 }
 
 async fn liveSession(c: borrow mut PgConnection, token: Digest, now: i64) -> Result<Session?, Failure> {
@@ -174,9 +206,11 @@ async fn putToken(
         if (t.purpose != Purpose.VerifyEmail) {
             return Ok(false);
         }
-        let shown = proof ?? { return Ok(false); };
-        if (await tokenOwner(c, shown, Purpose.ChangeEmail, now)? != Some(t.user)) {
-            return Ok(false);
+        if (await secondFactor(c, t.user)?.isNull()) {
+            let shown = proof ?? { return Ok(false); };
+            if (await tokenOwner(c, shown, Purpose.ChangeEmail, now)? != Some(t.user)) {
+                return Ok(false);
+            }
         }
     }
     await dropToken(c, t.user, t.purpose)?;
@@ -219,6 +253,7 @@ async fn verifyEmail(c: borrow mut PgConnection, token: Digest, now: i64) -> Res
             )?;
             await dropToken(c, user, Purpose.ResetPassword)?;
             await dropToken(c, user, Purpose.ChangeEmail)?;
+            await dropToken(c, user, Purpose.SecondFactor)?;
         }
     }
     let _ = await run(
@@ -239,6 +274,7 @@ async fn resetPassword(c: borrow mut PgConnection, token: Digest, hash: StringVi
     let _ = await dropSessions(c, user, null)?;
     await dropToken(c, user, Purpose.ResetPassword)?;
     await dropToken(c, user, Purpose.ChangeEmail)?;
+    await dropToken(c, user, Purpose.SecondFactor)?;
     return Ok(Some(user));
 }
 

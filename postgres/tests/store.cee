@@ -4,6 +4,7 @@ import ceeauth;
 import ceeauth_conformance;
 import postgres.PgConfig;
 import postgres.PgConnection;
+import postgres.PgPool;
 import postgres.PgParams;
 import postgres.SslMode;
 
@@ -114,7 +115,7 @@ fn ok<T>(r: Result<T, StoreError>) -> Result<T, TestFailure> => r.mapErr((e) => 
 }));
 
 const EMPTY: StringView =
-    "TRUNCATE ceeauth_users, ceeauth_sessions, ceeauth_tokens, ceeauth_organizations, ceeauth_members, ceeauth_invitations, ceeauth_throttles, ceeauth_events";
+    "TRUNCATE ceeauth_users, ceeauth_sessions, ceeauth_tokens, ceeauth_organizations, ceeauth_members, ceeauth_invitations, ceeauth_throttles, ceeauth_events, ceeauth_second_factors, ceeauth_second_factor_drafts, ceeauth_recovery_codes";
 
 struct Emptied<region r> {
     place: borrow(r) Place;
@@ -276,6 +277,40 @@ async fn aServerElsewhereHasToProveItself() -> Result<void, TestFailure> {
     return Check.isTrue((await PostgresStore.migrate(borrow c, Trust.Certificate)) is Err(OpenError.Failed(_)), "TLS");
 }
 
+/// A database of version 1, the first that was released, has none of the tables of a second factor.
+@test
+async fn aDatabaseOfVersionOneIsBroughtUpToDate() -> Result<void, TestFailure> => await within("", async (place) => {
+    {
+        let store = await place.store()?;
+        Check.isTrue(ok(await store.createUser(person(1, "a@x")?))? == Created.Done, "a user")?;
+    }
+    for (sql in [
+        "DROP TABLE ceeauth_second_factors",
+        "DROP TABLE ceeauth_second_factor_drafts",
+        "DROP TABLE ceeauth_recovery_codes",
+        "UPDATE ceeauth_schema SET version = 1",
+    ]) {
+        await place.must(sql)?;
+    }
+    let old = await PostgresStore.open(place.config()?, 1, Trust.Certificate);
+    Check.isTrue(old is Err(OpenError.OldSchema(1)), "it is older")?;
+    await place.migrate()?;
+    let store = await place.open(1)?;
+    let kept = ok(await store.userByEmail("a@x"))? ?? { return Check.fail("the user is there"); };
+    Check.isTrue(kept.id == Id.fromU64(1), "the same user")?;
+    let token = Digest { bytes: [5u8; 32] };
+    let link = OneTimeToken {
+        token: token,
+        user: Id.fromU64(1),
+        purpose: Purpose.SecondFactor,
+        email: String.from("a@x").mapErr(memory)?,
+        expiresAt: 100,
+    };
+    Check.isTrue(ok(await store.putToken(link, null, 1))?, "a link")?;
+    let whose = ok(await store.draftSecondFactor(token, SealedSecret { bytes: [7u8; 53] }, 1, 50))?;
+    return Check.isTrue(whose == Some(Id.fromU64(1)), "the new tables are there");
+});
+
 /// The tables refuse by themselves what the store never writes.
 @test
 async fn theTablesRefuseNonsense() -> Result<void, TestFailure> => await within("", async (place) => {
@@ -292,6 +327,11 @@ async fn theTablesRefuseNonsense() -> Result<void, TestFailure> => await within(
         "INSERT INTO ceeauth_members VALUES (gen_random_uuid(), '00000000-0000-0000-0000-000000000000', 1, 0)",
         "INSERT INTO ceeauth_tokens SELECT sha256(t), id, 1, 'a@x', 0 FROM ceeauth_users, (VALUES ('a'::bytea), ('b')) v (t)",
         "INSERT INTO ceeauth_throttles VALUES (sha224('a'), 0)",
+        "INSERT INTO ceeauth_second_factors SELECT id, sha256('a'), 0, 0, 0 FROM ceeauth_users",
+        "INSERT INTO ceeauth_second_factors VALUES (gen_random_uuid(), decode(repeat('00', 53), 'hex'), 0, 0, 0)",
+        "INSERT INTO ceeauth_second_factor_drafts VALUES (gen_random_uuid(), decode(repeat('00', 53), 'hex'), 0)",
+        "INSERT INTO ceeauth_recovery_codes VALUES (gen_random_uuid(), sha256('a'))",
+        "INSERT INTO ceeauth_recovery_codes SELECT id, sha224('a') FROM ceeauth_users",
         "INSERT INTO ceeauth_schema VALUES (false, 1)",
         "INSERT INTO ceeauth_schema VALUES (true, 1)",
     ];
@@ -316,7 +356,7 @@ async fn unknownValuesAreCorrupt() -> Result<void, TestFailure> => await within(
     Check.isTrue((await store.organizationsOf(a)) is Err(StoreError.Corrupt), "organizationsOf")?;
     Check.isTrue((await store.setRole(org, a, Role.Admin, null)) is Err(StoreError.Corrupt), "setRole")?;
     await place.must(
-        "INSERT INTO ceeauth_events (at, kind, user_id, address) SELECT 1, 22, id, '' FROM ceeauth_users",
+        "INSERT INTO ceeauth_events (at, kind, user_id, address) SELECT 1, 27, id, '' FROM ceeauth_users",
     )?;
     Check.isTrue((await store.eventsOf(a, 9)) is Err(StoreError.Corrupt), "eventsOf")?;
 
@@ -337,7 +377,7 @@ async fn aUserWhoMayOnlyChangeRows() -> Result<void, TestFailure> => await withi
     await place.must(sql.view())?;
     let store = done(await PostgresStore.open(configFor(place.port, user, user)?, 2, Trust.Certificate))?;
     let _ = ok(await store.createUser(person(1, "a@x")?))?;
-    Check.isTrue(ok(await store.createSession(visit(1, 1), 0))?, "a session")?;
+    Check.isTrue(ok(await store.createSession(visit(1, 1), 0, Proof.Password))? == Opened.Done, "a session")?;
     let happened = Event {
         at: 1,
         kind: EventKind.LoggedIn,
@@ -363,12 +403,12 @@ async fn aLockedRowIsWaitedFor() -> Result<void, TestFailure> => await within(""
     let before = ok(await store.userByEmail("a@x"))?;
     Check.isTrue(before is Some(u) && !u.disabled, "reading goes on")?;
     let started = Clock.unixMillis();
-    Check.isTrue((await store.setPassword(Id.fromU64(1), 0, "h", null)) is Err(StoreError.Unavailable), "it gives up")?;
+    Check.isTrue((await store.setPassword(Id.fromU64(1), 0, "h", null, null)) is Err(StoreError.Unavailable), "it gives up")?;
     let took = Clock.unixMillis() - started;
     Check.isTrue(took > 3000 && took < 8000, "after a few seconds")?;
     let ended = await other.batch("ROLLBACK");
     Check.isTrue(ended.isOk(), "the other is done")?;
-    return Check.isTrue(ok(await store.setPassword(Id.fromU64(1), 0, "h", null))?, "and changing goes on");
+    return Check.isTrue(ok(await store.setPassword(Id.fromU64(1), 0, "h", null, null))? == Opened.Done, "and changing goes on");
 });
 
 /// A server that was restarted leaves a pool full of connections that are gone.
@@ -410,8 +450,8 @@ fn manyPeopleAtOnce() -> Result<void, TestFailure> => Async.runWorkers(4, within
         for (n in 0..64u8) {
             s.spawnSend(async move () => {
                 let id = Id.fromU64(n as u64);
-                Check.isTrue(ok(await shared.setPassword(id, 0, "h", null))?, "a new password")?;
-                Check.isTrue(ok(await shared.createSession(visit(n as u64, n), 1))?, "a session opens")?;
+                Check.isTrue(ok(await shared.setPassword(id, 0, "h", null, null))? == Opened.Done, "a new password")?;
+                Check.isTrue(ok(await shared.createSession(visit(n as u64, n), 1, Proof.Password))? == Opened.Done, "a session opens")?;
                 return Ok();
             });
         }
@@ -441,6 +481,83 @@ fn manyTriesAtOnce() -> Result<void, TestFailure> => Async.runWorkers(4, within(
     return Check.equalU64(10, taken.load() as u64);
 }));
 
+async fn halfway(c: borrow mut PgConnection) -> Result<bool, Failure> {
+    let _ = await run(c, "INSERT INTO ceeauth_throttles VALUES (sha256('a'), 1)", Args.none())?;
+    return Err(corrupt());
+}
+
+/// Also when it is not the server that has something against it.
+@test
+async fn whatFailsHalfwayIsUndone() -> Result<void, TestFailure> => await within("", async (place) => {
+    await place.migrate()?;
+    let pool = PgPool.create(place.config()?, 1).mapErr((e) => TestFailure.create("no pool"))?;
+    let r = await asked<bool>(borrow pool, Kind.Whole, async (c) => await halfway(c));
+    Check.isTrue(r is Err(StoreError.Corrupt), "it fails")?;
+    return Check.equalI64(0, await place.number("SELECT count(*) FROM ceeauth_throttles")?);
+});
+
+async fn collides(c: borrow mut PgConnection, goes: borrow AtomicU32) -> Result<u32, Failure> {
+    let go = goes.fetchAdd(1) + 1;
+    if (go == 1) {
+        let _ = await run(c, "INSERT INTO ceeauth_throttles VALUES (sha256('a'), 2)", Args.none())?;
+    }
+    return Ok(go);
+}
+
+/// A row that others added after this looked for it: looking again finds it.
+@test
+async fn aRowThatWasAddedMeanwhileIsLookedForAgain() -> Result<void, TestFailure> => await within("", async (place) => {
+    await place.migrate()?;
+    await place.must("INSERT INTO ceeauth_throttles VALUES (sha256('a'), 1)")?;
+    let pool = PgPool.create(place.config()?, 1).mapErr((e) => TestFailure.create("no pool"))?;
+    let goes = AtomicU32.create(0);
+    let count = borrow goes;
+    let last = ok(await asked<u32>(borrow pool, Kind.Whole, async (c) => await collides(c, count)))?;
+    return Check.equalU64(2, last as u64);
+});
+
+/// For the sweeps too: a second factor is on with its codes and the session's new token, or is not on at all.
+@test
+async fn turningItOnIsWholeOrReported() -> Result<void, TestFailure> => await within("", async (place) => {
+    let store = await place.store()?;
+    let a = Id.fromU64(1);
+    let _ = ok(await store.createUser(person(1, "a@x")?))?;
+    let visit = Session {
+        token: Digest { bytes: [7u8; 32] },
+        id: Id.fromU64(2),
+        user: a,
+        device: String.create(),
+        createdAt: 1,
+        authenticatedAt: 1,
+        seenAt: 1,
+        idleUntil: 1000,
+        expiresAt: 1000,
+    };
+    Check.isTrue(ok(await store.createSession(visit, 0, Proof.Password))? == Opened.Done, "a session")?;
+    let link = Digest { bytes: [5u8; 32] };
+    let email = String.from("a@x").mapErr(memory)?;
+    let token = OneTimeToken { token: link, user: a, purpose: Purpose.SecondFactor, email: email, expiresAt: 100 };
+    Check.isTrue(ok(await store.putToken(token, null, 1))?, "a link")?;
+    let secret = SealedSecret { bytes: [9u8; 53] };
+    Check.isTrue(ok(await store.draftSecondFactor(link, secret, 1, 50))? == Some(a), "a secret")?;
+    let codes = [Digest { bytes: [1u8; 32] }, Digest { bytes: [2u8; 32] }];
+    let old = Digest { bytes: [7u8; 32] };
+    let next = Digest { bytes: [8u8; 32] };
+    let on = await store.turnOnSecondFactor(a, secret, 100, codes[..], Renewal { token: old, next: next, now: 2 });
+    // In one statement: a change that was cut off while it was committed may still be on its way.
+    // whether it is on, the codes, and which token the session has.
+    let state = await place.number(
+        "SELECT 100 * (SELECT count(*) FROM ceeauth_second_factors) + 10 * (SELECT count(*) FROM ceeauth_recovery_codes) + get_byte(token, 0) FROM ceeauth_sessions",
+    )?;
+    match (on) {
+        Ok(did) => { Check.isTrue(did && state == 128, "what is reported is whole")?; }
+        Err(StoreError.Unavailable) => { Check.isTrue(state == 128 || state == 7, "all of it or nothing")?; }
+        Err(_) => { Check.equalI64(7, state)?; }
+    }
+    let _ = ok(await store.dropSecondFactor(a))?;
+    return Ok();
+});
+
 /// For the sweeps, which run it once for each allocation that can fail and each wait that can be cancelled: a change is
 /// there with all of it or with nothing, one that is reported is there, and the store goes on after it.
 @test
@@ -448,14 +565,14 @@ async fn aChangeIsWholeOrReported() -> Result<void, TestFailure> => await within
     let store = await place.store()?;
     let a = Id.fromU64(1);
     let _ = ok(await store.createUser(person(1, "a@x")?))?;
-    Check.isTrue(ok(await store.createSession(visit(1, 7), 0))?, "a session")?;
-    let changed = await store.setPassword(a, 0, "hash", null);
+    Check.isTrue(ok(await store.createSession(visit(1, 7), 0, Proof.Password))? == Opened.Done, "a session")?;
+    let changed = await store.setPassword(a, 0, "hash", null, null);
     // In one statement: a change that was cut off while it was committed may still be on its way.
     let state = await place.number(
         "SELECT 10 * epoch + (SELECT count(*) FROM ceeauth_sessions) + (password_hash IS NOT NULL)::int * 100 FROM ceeauth_users",
     )?;
     match (changed) {
-        Ok(did) => { Check.isTrue(did && state == 110, "a change that is reported is there")?; }
+        Ok(did) => { Check.isTrue(did == Opened.Done && state == 110, "a change that is reported is there")?; }
         Err(StoreError.Unavailable) => { Check.isTrue(state == 110 || state == 1, "all of it or nothing")?; }
         Err(_) => { Check.equalI64(1, state)?; }
     }

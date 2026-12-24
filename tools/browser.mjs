@@ -9,6 +9,7 @@
 // usage: node tools/browser.mjs <chrome> <example> [its arguments before the file]
 //        node tools/browser.mjs google-chrome example/out/example
 import { spawn, execFileSync } from "node:child_process";
+import { createHmac, randomBytes } from "node:crypto";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -40,7 +41,9 @@ function check(what, ok, more = "") {
 
 let said = "";
 const file = `/tmp/ceeauth-browser-${process.pid}.db`;
-const example = spawn(command[0], [...command.slice(1), file, SITE]);
+// WSLENV: for an example that runs in WSL, which hands on what this names.
+const env = { ...process.env, CEEAUTH_KEY: randomBytes(32).toString("hex"), WSLENV: "CEEAUTH_KEY" };
+const example = spawn(command[0], [...command.slice(1), file, SITE], { env });
 example.stdout.on("data", (d) => (said += d));
 example.stderr.on("data", (d) => (said += d));
 
@@ -84,6 +87,16 @@ proxy.on("upgrade", (req, socket) => {
   requests.push({ method: "UPGRADE", url: req.url, status: 0, headers: req.headers });
   socket.destroy();
 });
+
+/** What an authenticator app shows that was told `secret`. */
+function code(secret, at = Date.now()) {
+  const bits = [...secret].map((c) => "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567".indexOf(c).toString(2).padStart(5, "0")).join("");
+  const key = Buffer.from(bits.match(/.{8}/g).map((b) => parseInt(b, 2)));
+  const step = Buffer.alloc(8);
+  step.writeBigUInt64BE(BigInt(Math.floor(at / 30000)));
+  const mac = createHmac("sha1", key).update(step).digest();
+  return String((mac.readUInt32BE(mac[19] & 15) & 0x7fffffff) % 1e6).padStart(6, "0");
+}
 
 // ---- The browser
 
@@ -252,6 +265,61 @@ async function main() {
   await kim.go(reset);
   await kim.says("This link was used");
   check("a link is good once", true);
+
+  // ---- A second factor, of another user: so many mails to one address are too many
+  const lee = await browser(), other = await browser();
+  await lee.go(`${SITE}/sign-up`);
+  await lee.fill("sign-up", { email: "lee@site.test" });
+  await lee.says("a mail with a link is on its way");
+  await lee.go(await link("lee@site.test", "/choose-password"));
+  await lee.fill("choose-password", { password: PASSWORD });
+  await lee.at("/account");
+  await lee.fill("factor-link", {});
+  await lee.says("a mail with a link is on its way");
+  const setting = await link("lee@site.test", "/second-factor");
+  await lee.go(setting);
+  await lee.fill("begin-factor", {});
+  await lee.until(`document.querySelector("#picture svg path")?.getBoundingClientRect().width > 100`, "the picture");
+  check("the picture for the app is shown", true);
+  const secret = await lee.js(`document.getElementById("secret").textContent`);
+  await lee.fill("confirm-factor", { code: code(secret, Date.now() - 300000) });
+  await lee.says("That code is not right");
+  await lee.fill("confirm-factor", { code: code(secret) });
+  await lee.until(`document.querySelectorAll("#codes li").length === 10 && document.getElementById("recovery").checkVisibility()`, "ten codes");
+  const spare = await lee.js(`[...document.querySelectorAll("#codes li")].map((c) => c.textContent)`);
+  await lee.js(`document.querySelector("#recovery a").click()`);
+  await lee.at("/account");
+  await lee.until(`document.getElementById("codes-left").textContent === "10"`);
+  check("a second factor is turned on, and the user stays logged in", true);
+
+  await other.go(`${SITE}/log-in`);
+  check("nobody is asked for a code before the password is right",
+    !(await other.js(`document.querySelector("#log-in .code").checkVisibility()`)));
+  await other.fill("log-in", { email: "lee@site.test", password: PASSWORD });
+  await other.says("Now the code from your app");
+  await other.fill("log-in", { email: "lee@site.test", password: PASSWORD, code: spare[0].toLowerCase().replaceAll("-", " ") });
+  await other.at("/account");
+  await other.until(`document.getElementById("codes-left").textContent === "9"`);
+  check("a recovery code logs in, as somebody types it", true);
+
+  await other.go(`${SITE}/forgot`);
+  await other.fill("forgot", { email: "lee@site.test" });
+  await other.says("a mail with a link is on its way");
+  await other.go(await link("lee@site.test", "/choose-password"));
+  await other.fill("choose-password", { password: SECOND });
+  await other.at("/log-in");
+  await other.fill("log-in", { email: "lee@site.test", password: SECOND });
+  await other.says("Now the code from your app");
+  // The one that turned it on was used; the next step's is taken too.
+  await other.fill("log-in", { email: "lee@site.test", password: SECOND, code: code(secret, Date.now() + 30000) });
+  await other.at("/account");
+  check("a reset does not log in, and the app's code does", true);
+  await other.js(`document.getElementById("factor-end").click()`);
+  await other.says("Logging in takes your password only");
+  await lee.go(`${SITE}/log-in`);
+  await lee.fill("log-in", { email: "lee@site.test", password: SECOND });
+  await lee.at("/account");
+  check("without it the password is enough again", true);
 
   // ---- Other sites. `phone` is logged in.
   const alive = async () => phone.js(`location.origin === "${SITE}" ? fetch("/auth/session").then((r) => r.status) : 0`);

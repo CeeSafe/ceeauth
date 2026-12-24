@@ -36,6 +36,14 @@ hash = "sha256:c83d0d607d2f50248e5f8b27fc0974cababf8d37c240d3d57ac2117baf7f4617"
 files = "sha256:5e10e891b06a362131b054d9ba67ade0b0b3f8e78581c6fd6bc46f7768ca7259"
 
 [[package]]
+name = "qrcode"
+source = "git+https://github.com/CeeSafe/CeeSafeLibs.git"
+commit = "ff78040b25fffce5b1c34c13571fc08ce2548171"
+dir = "qrcode"
+hash = "sha256:ec081b6576bfe66e48e5fad4b6eaf6a090ac71a78499d0fd0279e044c1b50b2b"
+files = "sha256:2d0d3a76eb829aa60f8748081202e9b7cd4e0be416ea3459301688f9969533a7"
+
+[[package]]
 name = "sqlite"
 source = "git+https://github.com/CeeSafe/sqlite.git"
 commit = "24677c44e1d14399953b09a352e0d9e53416293f"

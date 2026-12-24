@@ -41,6 +41,12 @@ impl Args {
         return added(a, done);
     }
 
+    fn sealed(this, s: SealedSecret) -> Result<Args, Failure> {
+        var a = this;
+        let done = a.params.bytes(s.bytes[..]);
+        return added(a, done);
+    }
+
     fn integer(this, n: i64) -> Result<Args, Failure> {
         var a = this;
         let done = a.params.int64(n);
@@ -145,6 +151,13 @@ fn digestAt(r: borrow PgRows, n: usize, i: usize) -> Result<Digest, Failure> {
     return if (unhex(text, mut bytes[..])) Ok(Digest { bytes: bytes }) else Err(corrupt());
 }
 
+/// As `digestAt`.
+fn sealedAt(r: borrow PgRows, n: usize, i: usize) -> Result<SealedSecret, Failure> {
+    var bytes = [0u8; 53];
+    let text = r.text(n, i) ?? { return Err(corrupt()); };
+    return if (unhex(text, mut bytes[..])) Ok(SealedSecret { bytes: bytes }) else Err(corrupt());
+}
+
 // ---- Enums. The numbers are in databases: one that is used is never given to another value.
 
 fn roleNumber(role: Role) -> i64 => match (role) {
@@ -164,6 +177,7 @@ fn purposeNumber(purpose: Purpose) -> i64 => match (purpose) {
     Purpose.VerifyEmail => 1,
     Purpose.ResetPassword => 2,
     Purpose.ChangeEmail => 3,
+    Purpose.SecondFactor => 4,
 };
 
 fn kindNumber(kind: EventKind) -> i64 => match (kind) {
@@ -188,6 +202,11 @@ fn kindNumber(kind: EventKind) -> i64 => match (kind) {
     EventKind.MemberJoined => 19,
     EventKind.MemberRemoved => 20,
     EventKind.RoleChanged => 21,
+    EventKind.SecondFactorOn => 22,
+    EventKind.SecondFactorOff => 23,
+    EventKind.CodeRefused => 24,
+    EventKind.RecoveryCodeUsed => 25,
+    EventKind.RecoveryCodesReplaced => 26,
 };
 
 fn kindOf(n: i64) -> Result<EventKind, Failure> => match (n) {
@@ -212,6 +231,11 @@ fn kindOf(n: i64) -> Result<EventKind, Failure> => match (n) {
     19 => Ok(EventKind.MemberJoined),
     20 => Ok(EventKind.MemberRemoved),
     21 => Ok(EventKind.RoleChanged),
+    22 => Ok(EventKind.SecondFactorOn),
+    23 => Ok(EventKind.SecondFactorOff),
+    24 => Ok(EventKind.CodeRefused),
+    25 => Ok(EventKind.RecoveryCodeUsed),
+    26 => Ok(EventKind.RecoveryCodesReplaced),
     _ => Err(corrupt()),
 };
 

@@ -32,6 +32,8 @@ const PAGE: StringView = """
       <form id="log-in">
         <label>Email <input name="email" type="email" autocomplete="username" required></label>
         <label>Password <input name="password" type="password" autocomplete="current-password" required></label>
+        <label class="code" hidden>Code from your app, or a recovery code
+          <input name="code" autocomplete="one-time-code" autocapitalize="characters" spellcheck="false"></label>
         <button>Log in</button>
       </form>
       <p><a href="/forgot">Forgot your password?</a></p>
@@ -66,6 +68,27 @@ const PAGE: StringView = """
       <form id="confirm-email"><button>This is my address</button></form>
     </section>
 
+    <section data-path="/second-factor" hidden>
+      <h2>Set your app up</h2>
+      <form id="begin-factor"><button>Show me the picture</button></form>
+      <div id="setup" hidden>
+        <p>Scan this with your authenticator app, or type the secret into it:</p>
+        <div id="picture"></div>
+        <p><code id="secret"></code></p>
+        <form id="confirm-factor">
+          <label>The code that the app shows
+            <input name="code" inputmode="numeric" autocomplete="one-time-code" required></label>
+          <button>Turn it on</button>
+        </form>
+      </div>
+      <div id="recovery" hidden>
+        <p>It is on. These recovery codes log you in when you have lost your phone, each of them once. Write them down:
+          they are not shown again.</p>
+        <ul id="codes"></ul>
+        <p><a href="/account">I have written them down</a></p>
+      </div>
+    </section>
+
     <section data-path="/account" hidden>
       <h2>Your account</h2>
       <p>You are <strong id="who"></strong>. <button id="log-out" type="button">Log out</button></p>
@@ -78,18 +101,37 @@ const PAGE: StringView = """
       <form id="change-password">
         <label>Present password <input name="present" type="password" autocomplete="current-password" required></label>
         <label>New password <input name="password" type="password" autocomplete="new-password" required></label>
+        <label class="code" hidden>Code from your app, or a recovery code
+          <input name="code" autocomplete="one-time-code" autocapitalize="characters" spellcheck="false"></label>
         <button>Change it</button>
       </form>
 
       <h3>Change your address</h3>
-      <p>It begins with a link to the address you have now.</p>
-      <form id="email-link"><button>Send me the link</button></form>
+      <div id="with-link">
+        <p>It begins with a link to the address you have now.</p>
+        <form id="email-link"><button>Send me the link</button></form>
+      </div>
+      <p id="without-link" hidden><a href="/change-email">Choose another one</a></p>
+
+      <h3>A code when you log in</h3>
+      <div id="factor-off">
+        <p>An app on your phone can show a code that logging in then takes. It begins with a link to your address.</p>
+        <form id="factor-link"><button>Send me the link</button></form>
+      </div>
+      <div id="factor-on" hidden>
+        <p>It is on, and you have <strong id="codes-left"></strong> recovery codes left.</p>
+        <button id="new-codes" type="button">Give me new ones</button>
+        <button id="factor-end" type="button">Turn it off</button>
+        <ul id="fresh-codes"></ul>
+      </div>
     </section>
 
     <dialog id="again">
       <form id="confirm-login" method="dialog">
         <p>It has been a while. Enter your password to go on.</p>
         <label>Password <input name="password" type="password" autocomplete="current-password" required></label>
+        <label class="code" hidden>Code from your app, or a recovery code
+          <input name="code" autocomplete="one-time-code" autocapitalize="characters" spellcheck="false"></label>
         <button value="go">Go on</button>
       </form>
     </dialog>
@@ -104,6 +146,9 @@ const STYLE: StringView = """
     h1 a { color: inherit; text-decoration: none; }
     form { display: grid; gap: .75rem; margin-block: 1rem; }
     label { display: grid; gap: .25rem; }
+    [hidden] { display: none; }
+    #picture svg { width: 100%; max-width: 16rem; }
+    #secret { overflow-wrap: anywhere; }
     input, button { font: inherit; padding: .5rem; }
     #message:not(:empty) { padding: .5rem .75rem; border-left: 4px solid; }
     """;
@@ -115,6 +160,10 @@ const SCRIPT: StringView = """
     const words = {
       "refused": "That is not right.",
       "bad-link": "This link was used, or it is too old. Ask for another one.",
+      "needs-code": "Now the code from your app, or one of your recovery codes.",
+      "code-refused": "That code is not right, or it was used. Wait for the next one.",
+      "codes-stopped": "There were too many wrong codes. Use a recovery code, and set your app up again.",
+      "not-set-up": "This site has no second factor.",
       "needs-link": "Ask for a link on your account's page, and use it within an hour.",
       "bad-address": "This cannot be an email address.",
       "too-short": "That password is too short. Take at least 15 characters; a few words are easy to remember.",
@@ -151,16 +200,37 @@ const SCRIPT: StringView = """
       return { ok: false, code, text: words[code] ?? "Something went wrong." };
     }
 
-    // Asks for the password again; whether it was right.
+    // Shows the field for a code in `form`, once the server has asked for one.
+    function askForCode(form) {
+      const label = form.querySelector(".code");
+      label.hidden = false;
+      label.querySelector("input").focus();
+    }
+
+    // What `form` says, without a code that nobody asked for.
+    function filled(form) {
+      const fields = Object.fromEntries(new FormData(form));
+      if (!fields.code) delete fields.code;
+      return fields;
+    }
+
+    // Asks for the password again, and for a code if it takes one; whether it was right.
     function confirmLogin() {
       const dialog = $("again");
+      const form = $("confirm-login");
       return new Promise((done) => {
         dialog.onclose = async () => {
-          const field = $("confirm-login").elements.password;
-          const password = field.value;
-          field.value = "";
-          if (dialog.returnValue !== "go") return done(false);
-          const r = await call("POST", "/confirm-login", { password });
+          if (dialog.returnValue !== "go") {
+            form.reset();
+            return done(false);
+          }
+          const r = await call("POST", "/confirm-login", filled(form));
+          if (r.code === "needs-code") {
+            askForCode(form);
+            dialog.returnValue = "";
+            return dialog.showModal();
+          }
+          form.reset();
           if (!r.ok) say(r.text);
           done(r.ok);
         };
@@ -177,7 +247,7 @@ const SCRIPT: StringView = """
         button.disabled = true;
         say("");
         try {
-          await act(Object.fromEntries(new FormData(form)), form);
+          await act(filled(form), form);
         } catch {
           say("The server cannot be reached.");
         }
@@ -185,16 +255,20 @@ const SCRIPT: StringView = """
       });
     }
 
-    async function send(path, body, then) {
+    async function send(path, body, then, form) {
       const r = await call("POST", path, body);
-      if (r.ok) then(r.value); else say(r.text);
+      if (r.ok) return then(r.value);
+      if (r.code === "needs-code") askForCode(form);
+      say(r.text);
     }
 
     const checkMail = () => say("If that address can get one, a mail with a link is on its way.");
     onSubmit("sign-up", (f) => send("/sign-up", f, checkMail));
     onSubmit("forgot", (f) => send("/password-reset", f, checkMail));
-    onSubmit("log-in", (f) => send("/login", f, () => location.assign("/account")));
-    onSubmit("choose-password", (f) => send("/password", { token, password: f.password }, () => location.assign("/account")));
+    onSubmit("log-in", (f, form) => send("/login", f, () => location.assign("/account"), form));
+    onSubmit("choose-password", (f) => send("/password", { token, password: f.password },
+      // Without a session: the user has a second factor, and logs in with it.
+      (session) => location.assign(session ? "/account" : "/log-in")));
     onSubmit("confirm-email", () => send("/confirm-email", { token }, () => location.assign("/account")));
     onSubmit("email-link", () => send("/change-email/link", null, checkMail));
     onSubmit("change-email", (f) => send("/change-email", { token, email: f.email }, checkMail));
@@ -202,7 +276,52 @@ const SCRIPT: StringView = """
       form.reset();
       say("Your password is changed, and you are logged out everywhere else.");
       showSessions();
+    }, form));
+    onSubmit("factor-link", () => send("/second-factor/link", null, checkMail));
+    onSubmit("begin-factor", () => send("/second-factor", { token }, (setup) => {
+      // The picture comes from this server, and is put in as a picture: a script in it would not run.
+      const svg = new DOMParser().parseFromString(setup.picture, "image/svg+xml").documentElement;
+      $("picture").replaceChildren(document.importNode(svg, true));
+      $("secret").textContent = setup.secret;
+      $("begin-factor").hidden = true;
+      $("setup").hidden = false;
     }));
+    onSubmit("confirm-factor", (f) => send("/second-factor/confirm", f, (r) => {
+      $("setup").hidden = true;
+      $("picture").replaceChildren();
+      showCodes("codes", r.codes);
+      $("recovery").hidden = false;
+    }));
+
+    function showCodes(id, codes) {
+      $(id).replaceChildren(...codes.map((code) => {
+        const item = document.createElement("li");
+        item.textContent = code;
+        return item;
+      }));
+    }
+
+    async function showFactor() {
+      const r = await call("GET", "/second-factor");
+      if (!r.ok) return say(r.text);
+      const { on, codesLeft } = r.value;
+      $("factor-on").hidden = $("without-link").hidden = !on;
+      $("factor-off").hidden = $("with-link").hidden = on;
+      $("codes-left").textContent = on ? codesLeft : "";
+    }
+
+    $("new-codes").addEventListener("click", async () => {
+      const r = await call("POST", "/recovery-codes");
+      if (!r.ok) return say(r.text);
+      say("Write these down: they are not shown again, and the ones you had are good for nothing now.");
+      showCodes("fresh-codes", r.value.codes);
+      showFactor();
+    });
+    $("factor-end").addEventListener("click", async () => {
+      const r = await call("DELETE", "/second-factor");
+      say(r.ok ? "Logging in takes your password only." : r.text);
+      showFactor();
+    });
 
     $("log-out").addEventListener("click", async () => {
       const r = await call("POST", "/logout");
@@ -244,6 +363,7 @@ const SCRIPT: StringView = """
         if (me.ok) {
           $("who").textContent = me.value.email;
           showSessions();
+          showFactor();
         }
       }
       if (location.pathname === "/choose-password") {

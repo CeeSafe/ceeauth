@@ -21,7 +21,7 @@ one-time tokens, and whether a person has an account at all.
 | A member of one organisation, or somebody who was removed from it | send any request with their own session | |
 
 Not defended against: whoever runs code in the server's process or can write to its database, malware on the user's
-device, and a mailbox that the attacker reads at the time of a reset (a second factor, phase 3, will help there).
+device, and, for a user without a second factor, a mailbox that the attacker reads at the time of a reset.
 
 ## Threats and defences
 
@@ -57,7 +57,14 @@ device, and a mailbox that the attacker reads at the time of a reset (a second f
 | Many clients behind a proxy throttled as one, or a client that makes up its address | the proxy of the same machine is believed, and only when the application says that there is one | built |
 | Another machine that answers for the PostgreSQL server | no connection without a certificate for its name (`verify-full`), unless the application says that it trusts the network | built |
 | A session or a password brought back by a power cut | SQLite with `synchronous=FULL`; PostgreSQL's `synchronous_commit` is the administrator's, and on unless they turn it off | built; tested with killed processes, not with a power cut |
-| Stolen password | codes from an app ([decision 0005](decisions/0005-second-factor.md)), then passkeys | phases 3 and 4 |
+| Stolen password, or mailbox | a user may turn codes from an app on ([decision 0005](decisions/0005-second-factor.md)); the store opens no session without one | built |
+| A code used twice, or by two requests at once | used up in the transaction that opens the session | built |
+| Guessing codes after a right password | five tries, then one a minute; after 100 wrong ones in a row the app's codes stop; the user is told at the fifth | built |
+| A second factor turned on by a password thief, to keep the owner out | it takes a link that was mailed to the user | built |
+| A second factor turned off with a stolen session and password | what makes a login recent asks for a code too | built |
+| Stolen database: the apps' secrets | sealed with a key that the application keeps elsewhere, each under a key of its own for its user | built |
+| Stolen database: recovery codes | SHA-256 of 80 random bits and the user's id | built |
+| A false page that asks for the code and uses it at once | passkeys | phase 4 |
 | Taking an account through another provider | never joined by an unverified address | phase 5 |
 
 ## Known limits
@@ -67,7 +74,14 @@ device, and a mailbox that the attacker reads at the time of a reset (a second f
   is the algorithm, chosen to cost attackers more; a neighbour who sees the cache might learn something.
 - A request that traps does not run its `drop`s, so secrets it held stay in memory until that is used again.
 - Whoever has lost their old mailbox cannot change their address by themselves. The application has to help them, and to
-  make sure of who is asking.
+  make sure of who is asking. So can nobody who has a second factor and has lost the phone and the recovery codes log in.
+- **A second factor is each user's choice,** and whoever has not turned it on has the password and the mailbox only. An
+  organisation cannot demand it of its members yet.
+- **Codes from an app do not stop phishing.**
+- If the application loses its key, every app's codes stop working. Whoever has both the key and the database can make
+  everybody's codes.
+- Somebody who has the password can stop the codes of the app within two hours. The user has been told by then, and
+  their recovery codes work.
 - An audit event can be lost: it is written after what it tells of, and its failure stops nothing.
 - ceetls, CeeSafe's TLS library, says it has had no outside review. ceeauth does not use it; an application that
   serves HTTPS with it has that risk as well.

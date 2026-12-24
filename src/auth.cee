@@ -50,8 +50,16 @@ public enum LoginResult {
     Done(Login),
     /// The address or the password is wrong, or the account is disabled. Which one is not told.
     Refused,
-    /// Too many tries: one may be made after so many milliseconds. The password was not looked at.
+    /// Too many tries: one may be made after so many milliseconds. The password, or the code, was not looked at.
     Wait(u64),
+    /// The password is right, and the user has a second factor: the same again, with a code from their app or a recovery
+    /// code.
+    NeedsCode,
+    /// The password is right, and the code is not, or it was used before.
+    WrongCode,
+    /// The password is right, and codes from the app are not taken any more, after too many wrong ones or because the
+    /// application lost its key. A recovery code is.
+    CodesStopped,
 }
 
 /// What a request for a mail did.
@@ -69,6 +77,8 @@ public enum MailResult {
     LoginAgain,
     /// For `changeEmail`: it takes a link of `requestEmailChange`, and this is none, or it was used or is too old.
     NeedsLink,
+    /// For `requestSecondFactor`: the application has no key for it (`Auth.withSecondFactor`).
+    NotSetUp,
 }
 
 /// What a new password did.
@@ -81,11 +91,75 @@ public enum PasswordResult {
     TooShort,
     /// It has more than 1024 bytes.
     TooLong,
-    /// Too many tries at the present password.
+    /// Too many tries at the present password, or at a code.
     Wait(u64),
+    /// `choosePassword`: it is the password now, and every session has ended. The user has a second factor, so that the
+    /// link is not enough for a new one: they log in with the password and a code.
+    LogIn,
+    /// `changePassword`: as in `LoginResult`. The password is not changed.
+    NeedsCode,
+    WrongCode,
+    CodesStopped,
     /// There is no such session.
     NoSession,
 }
+
+/// What a call about the second factor did.
+public enum FactorResult<T> {
+    Done(T),
+    /// There is no such session.
+    NoSession,
+    /// The user has to prove who they are first, with `confirmLogin`.
+    LoginAgain,
+    /// It takes a link of `requestSecondFactor`, and this is none, or it was used or is too old; or the user took too
+    /// long to confirm.
+    NeedsLink,
+    /// The code is not that of the app.
+    WrongCode,
+    /// The user has no second factor.
+    Off,
+    /// The application has no key for it (`Auth.withSecondFactor`).
+    NotSetUp,
+}
+
+/// What an authenticator app has to be told. All of it is a secret, and is seen this once.
+public struct FactorSetup {
+    /// For a picture that the app scans (a QR code): `otpauth://totp/…`. The picture must not be drawn by another site.
+    public uri: String;
+    /// For those who cannot scan: the secret, in base32.
+    public secret: String;
+    /// Until when `confirmSecondFactor` takes a code.
+    public expiresAt: i64;
+}
+
+/// A second factor that was turned on.
+public struct FactorTurnedOn {
+    /// The session's new token.
+    public login: Login;
+    /// The recovery codes, for the user to keep. This is the only time that they are seen.
+    public codes: Vector<String>;
+}
+
+/// What the flows find out about a code.
+enum Second {
+    Proven(Proof),
+    NeedsCode,
+    WrongCode,
+    CodesStopped,
+    Wait(u64),
+}
+
+/// What came of opening or renewing a session.
+enum Entry {
+    In(Login),
+    Not(Opened),
+}
+
+/// How many recovery codes a user gets.
+const RECOVERY_CODES: u32 = 10;
+
+/// At the so manyth wrong code in a row, the user is told that somebody has their password.
+const WRONG_CODES_TOLD: u32 = 5;
 
 /// What `confirmEmail` did.
 @derive(Equal)
@@ -125,6 +199,8 @@ public struct Auth {
     private mailer: Box<dyn Mailer + Send + Share>;
     private settings: AuthSettings;
     private clock: Box<dyn TimeSource + Send + Share>;
+    private issuer: String;
+    private keys: Vector<SecretKey>;
 }
 
 impl Auth {
@@ -152,7 +228,19 @@ impl Auth {
         mailer: mailer,
         settings: settings,
         clock: clock,
+        issuer: String.create(),
+        keys: Vector<SecretKey>.create(),
     };
+
+    /// These flows, with a second factor for whoever turns it on. `issuer` is the site's name, as the app will show it.
+    /// `keys` encrypt the secrets in the store: the first new ones, and all of them read what is there, so a key is changed
+    /// by putting the new one first. Without its key, the codes of an app stop working, and only recovery codes log in.
+    public fn withSecondFactor(this, issuer: String, keys: Vector<SecretKey>) -> Auth {
+        var a = this;
+        a.issuer = issuer;
+        a.keys = keys;
+        return a;
+    }
 
     /// The store, for what has no flow: organisations, disabling a user, purging.
     public fn store(borrow this) -> borrow Box<dyn AuthStore + Send + Share> => borrow this.accounts;
@@ -222,7 +310,9 @@ impl Auth {
         }
         let unfinished = user.passwordHash.isNull() && user.emailVerifiedAt.isNull();
         if (signingUp && !unfinished) {
-            await this.mailer.send(Mail { kind: MailKind.AccountExists, to: user.email, token: null, expiresAt: null });
+            await this.mailer.send(
+                Mail { kind: MailKind.AccountExists, to: user.email, token: null, expiresAt: null, codesLeft: null },
+            );
             return Ok(MailResult.Sent);
         }
         let kind = if (signingUp) MailKind.ChoosePassword else MailKind.ResetPassword;
@@ -242,7 +332,7 @@ impl Auth {
     }
 
     /// Chooses the password of the user whom `mailToken` was mailed to, uses the token up, and logs them in. Every other
-    /// session of theirs ends.
+    /// session of theirs ends. A user with a second factor is not logged in (`PasswordResult.LogIn`).
     public async fn choosePassword(
         borrow this,
         mailToken: StringView,
@@ -273,21 +363,23 @@ impl Auth {
         if (before.passwordHash.isSome()) {
             await this.tell(MailKind.PasswordChanged, user.email.view())?;
         }
-        // A `match` and not `??`: docs/msvc-optimizer.md.
-        match (await this.open(borrow user, client, at)?) {
-            Some(login) => { return Ok(PasswordResult.Done(login)); }
-            null => { return Ok(PasswordResult.Refused); }
+        match (await this.open(borrow user, Proof.Password, client, at)?) {
+            Entry.In(login) => { return Ok(PasswordResult.Done(login)); }
+            Entry.Not(Opened.NeedsCode) => { return Ok(PasswordResult.LogIn); }
+            Entry.Not(_) => { return Ok(PasswordResult.Refused); }
         }
     }
 
     // ---- Sessions
 
     /// Logs in with a password. A wrong password and an address without an account take the same time and get the same
-    /// answer.
+    /// answer. `code` is for a user with a second factor, who is asked for it (`NeedsCode`) once the password is right:
+    /// from their app, or a recovery code.
     public async fn login(
         borrow this,
         email: StringView,
         password: StringView,
+        code: StringView?,
         client: borrow Client,
     ) -> Result<LoginResult, AuthError> {
         let now = this.clock.now();
@@ -309,10 +401,18 @@ impl Auth {
             await this.note(EventKind.LoginFailed, Some(user.id), client, now);
             return Ok(LoginResult.Refused);
         }
-        let login = await this.open(borrow user, client, now)? ?? { return Ok(LoginResult.Refused); };
-        await this.forget("login to", address.view());
-        await this.note(EventKind.LoggedIn, Some(user.id), client, now);
-        return Ok(LoginResult.Done(login));
+        let proof = match (await this.second(borrow user, code, client, now)?) {
+            Second.Proven(p) => p,
+            s => { return Ok(notLoggedIn(s)); }
+        };
+        match (await this.open(borrow user, proof, client, now)?) {
+            Entry.In(login) => {
+                await this.note(EventKind.LoggedIn, Some(user.id), client, now);
+                await this.proven(borrow user, proof, client, now);
+                return Ok(LoginResult.Done(login));
+            }
+            Entry.Not(why) => { return Ok(notLoggedIn(await this.unproven(borrow user, why, client, now))); }
+        }
     }
 
     /// The session whose token this is, or null; and notes that it is used.
@@ -334,12 +434,14 @@ impl Auth {
     public fn isRecent(borrow this, session: borrow Session) -> bool =>
         this.clock.now() - session.authenticatedAt < this.settings.recentMs;
 
-    /// Asks a user who is logged in for their password again, before something sensitive. The session gets a new token,
+    /// Asks a user who is logged in for their password again, and for a code if they have a second factor, before
+    /// something sensitive. The session gets a new token,
     /// and the old one opens nothing.
     public async fn confirmLogin(
         borrow this,
         token: StringView,
         password: StringView,
+        code: StringView?,
         client: borrow Client,
     ) -> Result<LoginResult, AuthError> {
         let now = this.clock.now();
@@ -356,9 +458,21 @@ impl Auth {
             await this.note(EventKind.LoginFailed, Some(user.id), client, now);
             return Ok(LoginResult.Refused);
         }
-        let login = await this.renew(session.token, now)? ?? { return Ok(LoginResult.Refused); };
-        await this.forget("login to", user.email.view());
-        return Ok(LoginResult.Done(login));
+        let proof = match (await this.second(borrow user, code, client, now)?) {
+            Second.Proven(p) => p,
+            s => { return Ok(notLoggedIn(s)); }
+        };
+        let next = newToken()?;
+        let renewal = Renewal { token: session.token, next: Digest.of(next.view().bytes()), now: now };
+        let done = (await this.accounts.renewSession(renewal, proof)).mapErr(stored)?;
+        if (done != Opened.Done) {
+            return Ok(notLoggedIn(await this.unproven(borrow user, done, client, now)));
+        }
+        await this.proven(borrow user, proof, client, now);
+        match (await this.renewed(next, now)?) {
+            Some(login) => { return Ok(LoginResult.Done(login)); }
+            null => { return Ok(LoginResult.Refused); }
+        }
     }
 
     /// Ends the session with this token. It is no error if there is none.
@@ -408,13 +522,15 @@ impl Auth {
 
     // ---- Changes
 
-    /// Changes the password of a user who is logged in and knows the present one. Every other session ends, and this one
+    /// Changes the password of a user who is logged in and knows the present one, and has a code if they have a second
+    /// factor. Every other session ends, and this one
     /// gets a new token.
     public async fn changePassword(
         borrow this,
         token: StringView,
         present: StringView,
         password: StringView,
+        code: StringView?,
         client: borrow Client,
     ) -> Result<PasswordResult, AuthError> {
         let now = this.clock.now();
@@ -437,17 +553,30 @@ impl Auth {
             await this.note(EventKind.LoginFailed, Some(user.id), client, now);
             return Ok(PasswordResult.Refused);
         }
+        let proof = match (await this.second(borrow user, code, client, now)?) {
+            Second.Proven(p) => p,
+            s => { return Ok(notChanged(s)); }
+        };
         let hash = (await this.passwords.hash(password)).mapErr(hashing)?;
-        let kept = Some(session.token);
-        // False: the password was changed since it was checked, and the one that was checked is no longer it.
-        if (!(await this.accounts.setPassword(user.id, user.epoch, hash.view(), kept)).mapErr(stored)?) {
-            return Ok(PasswordResult.Refused);
+        let next = newToken()?;
+        let at = this.clock.now();
+        let renewal = Renewal { token: session.token, next: Digest.of(next.view().bytes()), now: at };
+        // `Refused`: the password was changed since it was checked, and the one that was checked is no longer it.
+        let done = (await this.accounts.setPassword(
+            user.id,
+            user.epoch,
+            hash.view(),
+            Some(renewal),
+            Some(proof),
+        )).mapErr(stored)?;
+        if (done != Opened.Done) {
+            return Ok(notChanged(await this.unproven(borrow user, done, client, now)));
         }
         await this.note(EventKind.PasswordChanged, Some(user.id), client, now);
-        await this.forget("login to", user.email.view());
+        await this.proven(borrow user, proof, client, now);
         await this.tell(MailKind.PasswordChanged, user.email.view())?;
         // A `match` and not `??`: docs/msvc-optimizer.md.
-        match (await this.renew(session.token, this.clock.now())?) {
+        match (await this.renewed(next, at)?) {
             Some(login) => { return Ok(PasswordResult.Done(login)); }
             null => { return Ok(PasswordResult.NoSession); }
         }
@@ -459,6 +588,17 @@ impl Auth {
     public async fn requestEmailChange(
         borrow this,
         token: StringView,
+        client: borrow Client,
+    ) -> Result<MailResult, AuthError> {
+        return await this.mailSelf(token, Purpose.ChangeEmail, MailKind.ChangeEmail, client);
+    }
+
+    /// Mails the user of a session who logged in recently a link, to the address that they have.
+    async fn mailSelf(
+        borrow this,
+        token: StringView,
+        purpose: Purpose,
+        kind: MailKind,
         client: borrow Client,
     ) -> Result<MailResult, AuthError> {
         let now = this.clock.now();
@@ -476,12 +616,13 @@ impl Auth {
             return Ok(MailResult.Wait(full));
         }
         let until = now + this.settings.resetMs;
-        await this.sendToken(user.id, Purpose.ChangeEmail, MailKind.ChangeEmail, user.email, until, null)?;
+        await this.sendToken(user.id, purpose, kind, user.email, until, null)?;
         return Ok(MailResult.Sent);
     }
 
     /// Asks to change the address of a user who logged in recently, with `link`, the token from a mail of
-    /// `requestEmailChange`; or to verify the address they have, which takes no link. A mail with a link goes to `email`,
+    /// `requestEmailChange`; or to verify the address they have, which takes no link. Nor does it for a user with a second
+    /// factor, who has proven more than a password. A mail with a link goes to `email`,
     /// and nothing changes before `confirmEmail`. `link` stays good until then, for an address that was mistyped.
     public async fn changeEmail(
         borrow this,
@@ -511,7 +652,8 @@ impl Auth {
         let email = normalEmail(typed).mapErr(noMemory)? ?? { return Ok(MailResult.BadAddress); };
         let user = (await this.accounts.userById(session.user)).mapErr(stored)? ?? { return Ok(MailResult.NoSession); };
         var proof: Digest? = null;
-        if (email.view() != user.email.view()) {
+        let second = (await this.accounts.secondFactor(user.id)).mapErr(stored)?;
+        if (email.view() != user.email.view() && second.isNull()) {
             // To answer with it. `putToken` looks again, and is what decides.
             let digest = tokenDigest(link ?? "") ?? { return Ok(MailResult.NeedsLink); };
             let owner = (await this.accounts.tokenOwner(digest, Purpose.ChangeEmail, now)).mapErr(stored)?;
@@ -571,7 +713,232 @@ impl Auth {
         return Ok(EmailResult.Done);
     }
 
+    // ---- The second factor
+
+    /// The second factor of the user whose session this is; `Off` if they have none.
+    public async fn secondFactor(borrow this, token: StringView) -> Result<FactorResult<SecondFactor>, AuthError> {
+        let session = await this.session(token)? ?? { return Ok(FactorResult.NoSession); };
+        match ((await this.accounts.secondFactor(session.user)).mapErr(stored)?) {
+            Some(f) => { return Ok(FactorResult.Done(f)); }
+            null => { return Ok(FactorResult.Off); }
+        }
+    }
+
+    /// Asks for a link to set an authenticator app up with (`beginSecondFactor`), for a user who logged in recently. It
+    /// goes to their address: with a password alone, somebody could turn a second factor on and keep the owner out.
+    public async fn requestSecondFactor(
+        borrow this,
+        token: StringView,
+        client: borrow Client,
+    ) -> Result<MailResult, AuthError> {
+        if (this.keys.length == 0) {
+            return Ok(MailResult.NotSetUp);
+        }
+        return await this.mailSelf(token, Purpose.SecondFactor, MailKind.SecondFactor, client);
+    }
+
+    /// Uses up `link`, the token from a mail of `requestSecondFactor`, and makes a secret for the user's app. Nothing is
+    /// turned on, or replaced, before `confirmSecondFactor`.
+    public async fn beginSecondFactor(
+        borrow this,
+        token: StringView,
+        link: StringView,
+    ) -> Result<FactorResult<FactorSetup>, AuthError> {
+        if (this.keys.length == 0) {
+            return Ok(FactorResult.NotSetUp);
+        }
+        let now = this.clock.now();
+        let session = await this.session(token)? ?? { return Ok(FactorResult.NoSession); };
+        if (!this.isRecent(borrow session)) {
+            return Ok(FactorResult.LoginAgain);
+        }
+        let digest = tokenDigest(link) ?? { return Ok(FactorResult.NeedsLink); };
+        // Whose a token is never changes, so this may be asked before.
+        let owner = (await this.accounts.tokenOwner(digest, Purpose.SecondFactor, now)).mapErr(stored)?;
+        if (owner != Some(session.user)) {
+            return Ok(FactorResult.NeedsLink);
+        }
+        let user = (await this.accounts.userById(session.user)).mapErr(stored)? ?? {
+            return Ok(FactorResult.NoSession);
+        };
+        var secret = newSecret()?;
+        let sealed = this.keys[0].seal(user.id, borrow secret)?;
+        let text = base32(secret[..]).mapErr(noMemory)?;
+        Secret.wipe(mut secret);
+        let uri = scanned(this.issuer.view(), user.email.view(), text.view()).mapErr(noMemory)?;
+        let until = now + this.settings.setupMs;
+        if ((await this.accounts.draftSecondFactor(digest, sealed, now, until)).mapErr(stored)?.isNull()) {
+            return Ok(FactorResult.NeedsLink);
+        }
+        return Ok(FactorResult.Done(FactorSetup { uri: uri, secret: text, expiresAt: until }));
+    }
+
+    /// Turns the second factor on that `beginSecondFactor` made, or puts it in the place of an earlier one, if `code` is
+    /// what the app shows. The session gets a new token, and every other one of the user ends.
+    public async fn confirmSecondFactor(
+        borrow this,
+        token: StringView,
+        code: StringView,
+        client: borrow Client,
+    ) -> Result<FactorResult<FactorTurnedOn>, AuthError> {
+        let now = this.clock.now();
+        let session = await this.session(token)? ?? { return Ok(FactorResult.NoSession); };
+        if (!this.isRecent(borrow session)) {
+            return Ok(FactorResult.LoginAgain);
+        }
+        let sealed = (await this.accounts.secondFactorDraft(session.user, now)).mapErr(stored)? ?? {
+            return Ok(FactorResult.NeedsLink);
+        };
+        let secret = this.unseal(session.user, borrow sealed) ?? { return Ok(FactorResult.NotSetUp); };
+        let step = match (typedCode(session.user, code)) {
+            Typed.App(n) => stepOf(secret[..], n, now),
+            _ => null,
+        };
+        let used = step ?? { return Ok(FactorResult.WrongCode); };
+        let (codes, digests) = recoveryCodes(session.user)?;
+        let next = newToken()?;
+        let renewal = Renewal { token: session.token, next: Digest.of(next.view().bytes()), now: now };
+        let on = await this.accounts.turnOnSecondFactor(session.user, sealed, used, digests.view(), renewal);
+        if (!on.mapErr(stored)?) {
+            return Ok(FactorResult.NeedsLink);
+        }
+        await this.note(EventKind.SecondFactorOn, Some(session.user), client, now);
+        await this.tellUser(MailKind.SecondFactorOn, session.user)?;
+        match (await this.renewed(next, now)?) {
+            Some(login) => { return Ok(FactorResult.Done(FactorTurnedOn { login: login, codes: codes })); }
+            null => { return Ok(FactorResult.NoSession); }
+        }
+    }
+
+    /// Other recovery codes for a user who logged in recently. The ones they had are good for nothing any more.
+    public async fn newRecoveryCodes(
+        borrow this,
+        token: StringView,
+        client: borrow Client,
+    ) -> Result<FactorResult<Vector<String>>, AuthError> {
+        let session = await this.session(token)? ?? { return Ok(FactorResult.NoSession); };
+        if (!this.isRecent(borrow session)) {
+            return Ok(FactorResult.LoginAgain);
+        }
+        let (codes, digests) = recoveryCodes(session.user)?;
+        if (!(await this.accounts.replaceRecoveryCodes(session.user, digests.view())).mapErr(stored)?) {
+            return Ok(FactorResult.Off);
+        }
+        await this.note(EventKind.RecoveryCodesReplaced, Some(session.user), client, this.clock.now());
+        return Ok(FactorResult.Done(codes));
+    }
+
+    /// Turns the second factor off, for a user who logged in recently, which took it. `Off` if there was none.
+    public async fn turnOffSecondFactor(
+        borrow this,
+        token: StringView,
+        client: borrow Client,
+    ) -> Result<FactorResult<bool>, AuthError> {
+        let session = await this.session(token)? ?? { return Ok(FactorResult.NoSession); };
+        if (!this.isRecent(borrow session)) {
+            return Ok(FactorResult.LoginAgain);
+        }
+        if (!(await this.accounts.dropSecondFactor(session.user)).mapErr(stored)?) {
+            return Ok(FactorResult.Off);
+        }
+        await this.note(EventKind.SecondFactorOff, Some(session.user), client, this.clock.now());
+        await this.tellUser(MailKind.SecondFactorOff, session.user)?;
+        return Ok(FactorResult.Done(true));
+    }
+
+    /// The secret in `sealed`, with whichever key it is.
+    fn unseal(borrow this, user: Id, sealed: borrow SealedSecret) -> [u8; SECRET_LENGTH]? {
+        for (i in 0..this.keys.length) {
+            if (this.keys[i].open(user, sealed) is Some(secret)) {
+                return Some(secret);
+            }
+        }
+        return null;
+    }
+
+    /// What `user`, whose password was right, proves with `code`. A code of the app is counted before it is looked at.
+    async fn second(
+        borrow this,
+        user: borrow User,
+        code: StringView?,
+        client: borrow Client,
+        now: i64,
+    ) -> Result<Second, AuthError> {
+        if ((await this.accounts.secondFactor(user.id)).mapErr(stored)?.isNull()) {
+            return Ok(Second.Proven(Proof.Password));
+        }
+        let number = match (typedCode(user.id, code ?? "")) {
+            Typed.Nothing => { return Ok(Second.NeedsCode); }
+            Typed.Recovery(digest) => { return Ok(Second.Proven(Proof.Recovery(digest))); }
+            Typed.Other => {
+                await this.note(EventKind.CodeRefused, Some(user.id), client, now);
+                return Ok(Second.WrongCode);
+            }
+            Typed.App(n) => n,
+        };
+        let wait = await this.tryKey("code of", user.email.view(), this.settings.codesByAccount, now)?;
+        if (wait > 0) {
+            return Ok(Second.Wait(wait));
+        }
+        let taken = match ((await this.accounts.takeCodeTry(user.id, this.settings.codesInARow)).mapErr(stored)?) {
+            CodeTry.Taken(t) => t,
+            CodeTry.Stopped => { return Ok(Second.CodesStopped); }
+            // It was turned off since. The store looks again.
+            CodeTry.None => { return Ok(Second.Proven(Proof.Password)); }
+        };
+        let secret = this.unseal(user.id, borrow taken.secret) ?? { return Ok(Second.CodesStopped); };
+        if (stepOf(secret[..], number, now) is Some(step)) {
+            return Ok(Second.Proven(Proof.Code(step)));
+        }
+        await this.note(EventKind.CodeRefused, Some(user.id), client, now);
+        if (taken.tries == WRONG_CODES_TOLD) {
+            await this.tell(MailKind.CodesRefused, user.email.view())?;
+        }
+        return Ok(Second.WrongCode);
+    }
+
+    /// What there is to do once the store has taken `proof`. The user is logged in by then, whatever of it fails.
+    async fn proven(borrow this, user: borrow User, proof: Proof, client: borrow Client, now: i64) {
+        await this.forget("login to", user.email.view());
+        match (proof) {
+            Proof.Password => {}
+            Proof.Code(_) => { await this.forget("code of", user.email.view()); }
+            Proof.Recovery(_) => {
+                await this.note(EventKind.RecoveryCodeUsed, Some(user.id), client, now);
+                let left: u32? = match (await this.accounts.secondFactor(user.id)) {
+                    Ok(Some(f)) => Some(f.codesLeft),
+                    _ => null,
+                };
+                if (user.email.clone() is Ok(to)) {
+                    await this.mailer.send(
+                        Mail { kind: MailKind.RecoveryCodeUsed, to: to, token: null, expiresAt: null, codesLeft: left },
+                    );
+                }
+            }
+        }
+    }
+
+    /// Why the store did not take a proof. A code that was used before, or a recovery code that is none, is a wrong one.
+    async fn unproven(borrow this, user: borrow User, why: Opened, client: borrow Client, now: i64) -> Second? {
+        match (why) {
+            Opened.NeedsCode => { return Some(Second.NeedsCode); }
+            Opened.BadCode => {
+                await this.note(EventKind.CodeRefused, Some(user.id), client, now);
+                return Some(Second.WrongCode);
+            }
+            _ => { return null; }
+        }
+    }
+
     // ---- What the flows share
+
+    /// Mails a notice to the address that `user` has.
+    async fn tellUser(borrow this, kind: MailKind, user: Id) -> Result<void, AuthError> {
+        if ((await this.accounts.userById(user)).mapErr(stored)? is Some(u)) {
+            await this.tell(kind, u.email.view())?;
+        }
+        return Ok();
+    }
 
     /// Whether `password` is the user's. It takes as long when they have none, and makes an old hash again.
     async fn proves(borrow this, user: borrow User, password: StringView) -> Result<bool, AuthError> {
@@ -596,13 +963,14 @@ impl Auth {
         }
     }
 
-    /// Opens a session for `user`, as they were when their password was checked; null if that is no longer so.
+    /// Opens a session for `user`, as they were when their password was checked, with `proof`.
     async fn open(
         borrow this,
         user: borrow User,
+        proof: Proof,
         client: borrow Client,
         now: i64,
-    ) -> Result<Login?, AuthError> {
+    ) -> Result<Entry, AuthError> {
         let token = newToken()?;
         let session = Session {
             token: Digest.of(token.view().bytes()),
@@ -616,19 +984,16 @@ impl Auth {
             expiresAt: now + this.settings.sessionMs,
         };
         let kept = session.copy().mapErr(noMemory)?;
-        if (!(await this.accounts.createSession(kept, user.epoch)).mapErr(stored)?) {
-            return Ok(null);
+        let opened = (await this.accounts.createSession(kept, user.epoch, proof)).mapErr(stored)?;
+        if (opened != Opened.Done) {
+            return Ok(Entry.Not(opened));
         }
-        return Ok(Some(Login { token: token, session: session }));
+        return Ok(Entry.In(Login { token: token, session: session }));
     }
 
-    /// Gives a session a new token; null if it has ended.
-    async fn renew(borrow this, old: Digest, now: i64) -> Result<Login?, AuthError> {
-        let token = newToken()?;
+    /// The session that has just got `token`; null if it has ended since.
+    async fn renewed(borrow this, token: String, now: i64) -> Result<Login?, AuthError> {
         let digest = Digest.of(token.view().bytes());
-        if (!(await this.accounts.renewSession(old, digest, now)).mapErr(stored)?) {
-            return Ok(null);
-        }
         let session = (await this.accounts.session(digest, now)).mapErr(stored)? ?? { return Ok(null); };
         return Ok(Some(Login { token: token, session: session }));
     }
@@ -707,7 +1072,9 @@ impl Auth {
             expiresAt: until,
         };
         if ((await this.accounts.putToken(kept, proof, this.clock.now())).mapErr(stored)?) {
-            await this.mailer.send(Mail { kind: kind, to: to, token: Some(token), expiresAt: Some(until) });
+            await this.mailer.send(
+                Mail { kind: kind, to: to, token: Some(token), expiresAt: Some(until), codesLeft: null },
+            );
         }
         return Ok();
     }
@@ -715,7 +1082,7 @@ impl Auth {
     /// Mails `to` a notice.
     async fn tell(borrow this, kind: MailKind, to: StringView) -> Result<void, AuthError> {
         let copy = String.from(to).mapErr(noMemory)?;
-        await this.mailer.send(Mail { kind: kind, to: copy, token: null, expiresAt: null });
+        await this.mailer.send(Mail { kind: kind, to: copy, token: null, expiresAt: null, codesLeft: null });
         return Ok();
     }
 
@@ -735,6 +1102,39 @@ impl Auth {
             let _ = await Timer.sleep(least - spent);
         }
     }
+}
+
+/// What a login is answered that proved less than it takes; null: something changed since the password was checked.
+fn notLoggedIn(why: Second?) -> LoginResult => match (why) {
+    Some(Second.NeedsCode) => LoginResult.NeedsCode,
+    Some(Second.WrongCode) => LoginResult.WrongCode,
+    Some(Second.CodesStopped) => LoginResult.CodesStopped,
+    Some(Second.Wait(ms)) => LoginResult.Wait(ms),
+    _ => LoginResult.Refused,
+};
+
+/// The same for a change of the password.
+fn notChanged(why: Second?) -> PasswordResult => match (why) {
+    Some(Second.NeedsCode) => PasswordResult.NeedsCode,
+    Some(Second.WrongCode) => PasswordResult.WrongCode,
+    Some(Second.CodesStopped) => PasswordResult.CodesStopped,
+    Some(Second.Wait(ms)) => PasswordResult.Wait(ms),
+    _ => PasswordResult.Refused,
+};
+
+/// New recovery codes for `user`, and what the store knows them by.
+fn recoveryCodes(user: Id) -> Result<(Vector<String>, Vector<Digest>), AuthError> {
+    var codes = Vector<String>.create();
+    var digests = Vector<Digest>.create();
+    for (i in 0..RECOVERY_CODES) {
+        let code = newRecoveryCode()?;
+        match (typedCode(user, code.view())) {
+            Typed.Recovery(digest) => { digests.push(digest).mapErr(noMemory)?; }
+            _ => { return Err(AuthError.Corrupt); }
+        }
+        codes.push(code).mapErr(noMemory)?;
+    }
+    return Ok((codes, digests));
 }
 
 /// The key of the tries at `what` by or to `whose`.

@@ -22,6 +22,36 @@ public enum Created {
     Taken,
 }
 
+/// What a method did that takes a `Proof`. When it is not `Done`, nothing has changed, and nothing is used up.
+@derive(Equal)
+public enum Opened {
+    Done,
+    /// There is no such user or session, or it is no longer as it was when the password was checked.
+    Refused,
+    /// The user has a second factor, and only the password was proven.
+    NeedsCode,
+    /// The code was used before, or is not theirs, or they have no second factor any more.
+    BadCode,
+}
+
+/// What `takeCodeTry` did.
+@derive(Equal)
+public enum CodeTry {
+    /// The user has no second factor.
+    None,
+    /// Too many codes in a row were wrong.
+    Stopped,
+    /// The try is counted. This is what the code is compared with.
+    Taken(CodeTaken),
+}
+
+@derive(Equal)
+public struct CodeTaken {
+    public secret: SealedSecret;
+    /// How many tries that makes since the last code that was right, this one included.
+    public tries: u32;
+}
+
 /// What `verifyEmail` did.
 @derive(Equal)
 public enum Verified {
@@ -69,6 +99,8 @@ public enum Accepted {
 /// - **What has expired is not there.** Expired rows may stay until `purge`, but no method acts on one.
 /// - **Who asks is checked with the change.** Where a method takes `by`, it is the user who asks: their role is read in
 ///   the same transaction, and a disabled user has none. Null is the application itself, which may do everything.
+/// - **A user with a second factor is never logged in without it.** Whatever opens or renews a session takes a `Proof`,
+///   and compares it with what the user has in the same transaction. A code or a recovery code is used up with it.
 /// - **Text is compared by its bytes,** without a collation: `A@x` and `a@x` are two addresses here.
 ///
 /// The interface may gain methods until version 1.0.
@@ -82,15 +114,18 @@ public interface AuthStore {
     /// The user whose address is `email`.
     async fn userByEmail(borrow this, email: StringView) -> Result<User?, StoreError>;
 
-    /// Changes the password of `user` if their epoch is still `epoch`; false if not, or without such a user. The epoch
-    /// goes up, every session but `keep` ends, and so do the `ResetPassword` and `ChangeEmail` tokens.
+    /// Changes the password of `user` if their epoch is still `epoch`, and if `keep`, a session of theirs, is live. That
+    /// session gets its new token, as with `renewSession`. Null as `proof` is the application itself. The epoch
+    /// goes up, every other session ends, and so do the `ResetPassword`, `ChangeEmail` and
+    /// `SecondFactor` tokens.
     async fn setPassword(
         borrow this,
         user: Id,
         epoch: u64,
         passwordHash: StringView,
-        keep: Digest?,
-    ) -> Result<bool, StoreError>;
+        keep: Renewal?,
+        proof: Proof?,
+    ) -> Result<Opened, StoreError>;
 
     /// Replaces `old` with `new`, another hash of the same password, if `old` is still what is stored. Nothing else
     /// changes: the user logs in with what they did before.
@@ -101,12 +136,12 @@ public interface AuthStore {
     /// an account that was broken into can always be stopped.
     async fn setDisabled(borrow this, user: Id, disabled: bool) -> Result<bool, StoreError>;
 
-    /// Removes `user` with their sessions, tokens and memberships, and the invitations they sent. Their events stay.
+    /// Removes `user` with their sessions, tokens, second factor and memberships, and the invitations they sent. Their events stay.
     /// `LastOwner`, with nothing changed, if any organisation would be left without an owner.
     async fn deleteUser(borrow this, user: Id) -> Result<Change, StoreError>;
 
-    /// Opens `session` if its user exists, is not disabled, and still has the epoch `epoch`; false if not.
-    async fn createSession(borrow this, session: Session, epoch: u64) -> Result<bool, StoreError>;
+    /// Opens `session` if its user exists, is not disabled, still has the epoch `epoch`, and has proven enough.
+    async fn createSession(borrow this, session: Session, epoch: u64, proof: Proof) -> Result<Opened, StoreError>;
 
     /// The session whose token has the digest `token`, if it is live at `now`.
     async fn session(borrow this, token: Digest, now: i64) -> Result<Session?, StoreError>;
@@ -115,9 +150,9 @@ public interface AuthStore {
     /// is not live. `expiresAt` does not move. Neither time goes back when two requests finish out of order.
     async fn touchSession(borrow this, token: Digest, now: i64, idleUntil: i64) -> Result<bool, StoreError>;
 
-    /// Gives a session live at `now` the token `next` in place of `token`, which opens nothing from then on, and notes
-    /// that the user proved who they are at `now`; false if the session is not live.
-    async fn renewSession(borrow this, token: Digest, next: Digest, now: i64) -> Result<bool, StoreError>;
+    /// Gives a session that is live the token `next` in place of `token`, which opens nothing from then on, and notes that
+    /// the user proved who they are at `now`.
+    async fn renewSession(borrow this, renewal: Renewal, proof: Proof) -> Result<Opened, StoreError>;
 
     /// Ends the session with this token: logging out. False if there is none.
     async fn endSession(borrow this, token: Digest) -> Result<bool, StoreError>;
@@ -136,7 +171,8 @@ public interface AuthStore {
     /// disabled, or if it is for an address that is not the user's. That is what stops a reset asked for just before the
     /// address changed from being stored just after, for the old mailbox to use. Only a `VerifyEmail` token may be for
     /// another address, and only when `proof` is a `ChangeEmail` token of the same user that is good at `now`; it stays
-    /// good, so that a mistyped address can be typed again.
+    /// good, so that a mistyped address can be typed again. A user with a second factor needs none: what they logged in
+    /// with was more than a password.
     async fn putToken(borrow this, token: OneTimeToken, proof: Digest?, now: i64) -> Result<bool, StoreError>;
 
     /// Whose `token` for `purpose` this is, if it is good at `now`. It stays good: this is to show a form, and to
@@ -144,13 +180,55 @@ public interface AuthStore {
     async fn tokenOwner(borrow this, token: Digest, purpose: Purpose, now: i64) -> Result<Id?, StoreError>;
 
     /// Uses up a `VerifyEmail` token. The address it was sent to becomes the user's, verified at `now`. When that
-    /// changes the user's address, their `ResetPassword` and `ChangeEmail` tokens, which went to the old one, end.
+    /// changes the user's address, their `ResetPassword`, `ChangeEmail` and `SecondFactor` tokens, which
+    /// went to the old one, end.
     async fn verifyEmail(borrow this, token: Digest, now: i64) -> Result<Verified, StoreError>;
 
     /// Uses up a `ResetPassword` token and changes its user's password, ending all their sessions and their
-    /// `ChangeEmail` token, and raising the epoch. It verifies the address too, since the token came by it. Whose password it was; null, with nothing
+    /// `ChangeEmail` and `SecondFactor` tokens, and raising the epoch. It opens no session, and a second factor stays. It verifies the address too, since the token came by it. Whose password it was; null, with nothing
     /// changed, if the token is not good at `now`.
     async fn resetPassword(borrow this, token: Digest, passwordHash: StringView, now: i64) -> Result<Id?, StoreError>;
+
+    /// Uses up a `SecondFactor` token, and keeps `secret` until `until` for its user to confirm, in place of an earlier one
+    /// that was not confirmed. A second factor that they have stays as it is. Whose it is; null if the token is not good
+    /// at `now`.
+    async fn draftSecondFactor(
+        borrow this,
+        token: Digest,
+        secret: SealedSecret,
+        now: i64,
+        until: i64,
+    ) -> Result<Id?, StoreError>;
+
+    /// The secret that `user` has not confirmed yet, if it is good at `now`.
+    async fn secondFactorDraft(borrow this, user: Id, now: i64) -> Result<SealedSecret?, StoreError>;
+
+    /// Turns a second factor on for `user`, or puts another one in the place of theirs: `secret`, if it is still the
+    /// draft, with `step` as the last time step that a code was used for, and `codes` as the recovery codes. The session of
+    /// `keep`, which must be theirs and live, gets its new token, and every other one ends. False, with nothing changed,
+    /// if any of that is not so.
+    async fn turnOnSecondFactor(
+        borrow this,
+        user: Id,
+        secret: SealedSecret,
+        step: i64,
+        codes: Slice<Digest>,
+        keep: Renewal,
+    ) -> Result<bool, StoreError>;
+
+    /// The second factor of `user`, or null if they have none.
+    async fn secondFactor(borrow this, user: Id) -> Result<SecondFactor?, StoreError>;
+
+    /// Counts a try at a code from the app of `user`, and only then gives what to compare it with. `Stopped`, with nothing
+    /// counted, after `most` in a row; a `Proof.Code` that is accepted sets the count back to nothing.
+    async fn takeCodeTry(borrow this, user: Id, most: u32) -> Result<CodeTry, StoreError>;
+
+    /// Gives `user` other recovery codes; false if they have no second factor.
+    async fn replaceRecoveryCodes(borrow this, user: Id, codes: Slice<Digest>) -> Result<bool, StoreError>;
+
+    /// Turns the second factor of `user` off, and forgets the recovery codes; false if there was none. An application
+    /// calls it for somebody who has lost both, once it is sure who is asking.
+    async fn dropSecondFactor(borrow this, user: Id) -> Result<bool, StoreError>;
 
     /// Adds `organization` with `owner` as its only member, from its `createdAt`; false if the id is taken, or if the
     /// owner does not exist or is disabled.
@@ -222,7 +300,7 @@ public interface AuthStore {
     /// The last `limit` events of `organization`, the latest recorded first.
     async fn eventsOfOrganization(borrow this, organization: Id, limit: u32) -> Result<Vector<Event>, StoreError>;
 
-    /// Removes the sessions, tokens, invitations and throttles that are over at `now`; how many.
+    /// Removes the sessions, tokens, unconfirmed second factors, invitations and throttles that are over at `now`; how many.
     async fn purge(borrow this, now: i64) -> Result<u64, StoreError>;
 
     /// Removes the events from before `before`; how many. They have network addresses in them, so an application says

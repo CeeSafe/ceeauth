@@ -134,11 +134,11 @@ async fn aWholeLogin() -> Result<void, TestFailure> {
     let chosen = (await auth.choosePassword(link.view(), "correct horse battery", borrow client))
         .mapErr((e) => TestFailure.create("choosePassword"))?;
     Check.isTrue(chosen is PasswordResult.Done(_), "the password is chosen")?;
-    let wrong = (await auth.login("ann@x.org", "correct horse", borrow client)).mapErr((e) => TestFailure.create("login"))?;
+    let wrong = (await auth.login("ann@x.org", "correct horse", null, borrow client)).mapErr((e) => TestFailure.create("login"))?;
     Check.isTrue(wrong is LoginResult.Refused, "a wrong password is refused")?;
-    let none = (await auth.login("bob@x.org", "correct horse", borrow client)).mapErr((e) => TestFailure.create("login"))?;
+    let none = (await auth.login("bob@x.org", "correct horse", null, borrow client)).mapErr((e) => TestFailure.create("login"))?;
     Check.isTrue(none is LoginResult.Refused, "an unknown address is refused")?;
-    match ((await auth.login("ann@x.org", "correct horse battery", borrow client)).mapErr((e) => TestFailure.create("login"))?) {
+    match ((await auth.login("ann@x.org", "correct horse battery", null, borrow client)).mapErr((e) => TestFailure.create("login"))?) {
         LoginResult.Done(login) => {
             let s = (await auth.session(login.token.view())).mapErr((e) => TestFailure.create("session"))?;
             return Check.isTrue(s.isSome(), "the token opens the session");

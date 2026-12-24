@@ -1,0 +1,166 @@
+// What the methods about a second factor do inside their transaction.
+import ceeauth;
+import postgres.PgConnection;
+
+/// Whether `proof` is enough for `user`; what is good once is used up with it. It is asked last, when nothing else can
+/// refuse the change any more.
+async fn prove(c: borrow mut PgConnection, user: Id, proof: Proof) -> Result<Opened, Failure> {
+    match (proof) {
+        Proof.Password => {
+            return Ok(if (await secondFactor(c, user)?.isNull()) Opened.Done else Opened.NeedsCode);
+        }
+        Proof.Code(step) => {
+            let taken = await run(
+                c,
+                "UPDATE ceeauth_second_factors SET step = $2, tries = 0 WHERE user_id = $1 AND step < $2",
+                Args.none().id(user)?.integer(step)?,
+            )?;
+            return Ok(if (taken > 0) Opened.Done else Opened.BadCode);
+        }
+        Proof.Recovery(code) => {
+            let taken = await run(
+                c,
+                "DELETE FROM ceeauth_recovery_codes WHERE user_id = $1 AND code = $2",
+                Args.none().id(user)?.digest(code)?,
+            )?;
+            return Ok(if (taken > 0) Opened.Done else Opened.BadCode);
+        }
+    }
+}
+
+/// Gives a session that is live its new token; false if it is not live, or not one of `user`'s.
+async fn renew(c: borrow mut PgConnection, user: Id, r: Renewal) -> Result<bool, Failure> => Ok(await run(
+    c,
+    "UPDATE ceeauth_sessions SET token = $2, authenticated_at = $3 WHERE token = $1 AND user_id = $4 AND $3 < idle_until AND $3 < expires_at",
+    Args.none().digest(r.token)?.digest(r.next)?.integer(r.now)?.id(user)?,
+)? > 0);
+
+async fn renewSession(c: borrow mut PgConnection, r: Renewal, proof: Proof) -> Result<Opened, Failure> {
+    let s = await liveSession(c, r.token, r.now)? ?? { return Ok(Opened.Refused); };
+    let enough = await prove(c, s.user, proof)?;
+    if (enough == Opened.Done) {
+        let _ = await renew(c, s.user, r)?;
+    }
+    return Ok(enough);
+}
+
+async fn dropDraft(c: borrow mut PgConnection, user: Id) -> Result<void, Failure> {
+    let _ = await run(c, "DELETE FROM ceeauth_second_factor_drafts WHERE user_id = $1", Args.none().id(user)?)?;
+    return Ok();
+}
+
+async fn dropCodes(c: borrow mut PgConnection, user: Id) -> Result<void, Failure> {
+    let _ = await run(c, "DELETE FROM ceeauth_recovery_codes WHERE user_id = $1", Args.none().id(user)?)?;
+    return Ok();
+}
+
+async fn putCodes(c: borrow mut PgConnection, user: Id, codes: Slice<Digest>) -> Result<void, Failure> {
+    for (code in codes) {
+        let _ = await run(
+            c,
+            "INSERT INTO ceeauth_recovery_codes (user_id, code) VALUES ($1, $2)",
+            Args.none().id(user)?.digest(code)?,
+        )?;
+    }
+    return Ok();
+}
+
+/// Whether `user` had a second factor. They have none now.
+async fn dropSecondFactor(c: borrow mut PgConnection, user: Id) -> Result<bool, Failure> {
+    await dropCodes(c, user)?;
+    await dropDraft(c, user)?;
+    return Ok(await run(c, "DELETE FROM ceeauth_second_factors WHERE user_id = $1", Args.none().id(user)?)? > 0);
+}
+
+async fn draftSecondFactor(
+    c: borrow mut PgConnection,
+    token: Digest,
+    secret: SealedSecret,
+    now: i64,
+    until: i64,
+) -> Result<Id?, Failure> {
+    let user = await tokenOwner(c, token, Purpose.SecondFactor, now)? ?? { return Ok(null); };
+    await dropToken(c, user, Purpose.SecondFactor)?;
+    await dropDraft(c, user)?;
+    let _ = await run(
+        c,
+        "INSERT INTO ceeauth_second_factor_drafts (user_id, secret, until) VALUES ($1, $2, $3)",
+        Args.none().id(user)?.sealed(secret)?.integer(until)?,
+    )?;
+    return Ok(Some(user));
+}
+
+async fn secondFactorDraft(c: borrow mut PgConnection, user: Id, now: i64) -> Result<SealedSecret?, Failure> {
+    let r = await row(
+        c,
+        "SELECT encode(secret, 'hex') FROM ceeauth_second_factor_drafts WHERE user_id = $1 AND $2 < until",
+        Args.none().id(user)?.integer(now)?,
+    )? ?? { return Ok(null); };
+    return Ok(Some(sealedAt(borrow r, 0, 0)?));
+}
+
+async fn turnOnSecondFactor(
+    c: borrow mut PgConnection,
+    user: Id,
+    secret: SealedSecret,
+    step: i64,
+    codes: Slice<Digest>,
+    keep: Renewal,
+) -> Result<bool, Failure> {
+    if (await secondFactorDraft(c, user, keep.now)? != Some(secret)) {
+        return Ok(false);
+    }
+    if (!await renew(c, user, keep)?) {
+        return Ok(false);
+    }
+    let _ = await dropSecondFactor(c, user)?;
+    let _ = await run(
+        c,
+        "INSERT INTO ceeauth_second_factors (user_id, secret, step, tries, since) VALUES ($1, $2, $3, 0, $4)",
+        Args.none().id(user)?.sealed(secret)?.integer(step)?.integer(keep.now)?,
+    )?;
+    await putCodes(c, user, codes)?;
+    let _ = await dropSessions(c, user, Some(keep.next))?;
+    return Ok(true);
+}
+
+async fn secondFactor(c: borrow mut PgConnection, user: Id) -> Result<SecondFactor?, Failure> {
+    let r = await row(
+        c,
+        "SELECT since, (SELECT count(*) FROM ceeauth_recovery_codes WHERE user_id = $1) FROM ceeauth_second_factors WHERE user_id = $1",
+        Args.none().id(user)?,
+    )? ?? { return Ok(null); };
+    return Ok(
+        Some(SecondFactor { since: integerAt(borrow r, 0, 0)?, codesLeft: truncate<u32>(integerAt(borrow r, 0, 1)?) }),
+    );
+}
+
+async fn takeCodeTry(c: borrow mut PgConnection, user: Id, most: u32) -> Result<CodeTry, Failure> {
+    let taken = await run(
+        c,
+        "UPDATE ceeauth_second_factors SET tries = tries + 1 WHERE user_id = $1 AND tries < $2",
+        Args.none().id(user)?.integer(most as i64)?,
+    )?;
+    let r = await row(
+        c,
+        "SELECT encode(secret, 'hex'), tries FROM ceeauth_second_factors WHERE user_id = $1",
+        Args.none().id(user)?,
+    )? ?? { return Ok(CodeTry.None); };
+    if (taken == 0) {
+        return Ok(CodeTry.Stopped);
+    }
+    return Ok(
+        CodeTry.Taken(
+            CodeTaken { secret: sealedAt(borrow r, 0, 0)?, tries: truncate<u32>(integerAt(borrow r, 0, 1)?) },
+        ),
+    );
+}
+
+async fn replaceRecoveryCodes(c: borrow mut PgConnection, user: Id, codes: Slice<Digest>) -> Result<bool, Failure> {
+    if (await secondFactor(c, user)?.isNull()) {
+        return Ok(false);
+    }
+    await dropCodes(c, user)?;
+    await putCodes(c, user, codes)?;
+    return Ok(true);
+}

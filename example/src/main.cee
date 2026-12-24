@@ -3,6 +3,10 @@
 //   ceesafec build && out/example accounts.db        then open http://localhost:8080
 //   out/example accounts.db https://app.example.org  behind a proxy of this machine that serves that origin
 //
+// With CEEAUTH_KEY in the environment, 64 hexadecimal digits (`openssl rand -hex 32`), users can turn a second factor on.
+// It encrypts what is in the file about that, so it is kept somewhere else than the file, and kept: without it the codes
+// of everybody's app stop working.
+//
 // It sends no mail: it writes each one on the terminal, link and all. That is for trying it out. A link logs its holder
 // in, so a real `Mailer` hands it to a mail server and writes it nowhere else.
 import web_core;
@@ -31,6 +35,7 @@ impl Mailer for Shown {
             MailKind.ResetPassword => "/choose-password",
             MailKind.ChangeEmail => "/change-email",
             MailKind.VerifyEmail => "/confirm-email",
+            MailKind.SecondFactor => "/second-factor",
             _ => "/",
         };
         let what = match (mail.kind) {
@@ -40,6 +45,14 @@ impl Mailer for Shown {
             MailKind.ChangeEmail =>
                 "Choose another address. If you did not ask for this, somebody knows your password: change it.",
             MailKind.VerifyEmail => "Confirm that this is your address:",
+            MailKind.SecondFactor =>
+                "Set your authenticator app up. If you did not ask for this, somebody knows your password: change it.",
+            MailKind.SecondFactorOn => "Logging in takes a code from your app now.",
+            MailKind.SecondFactorOff => "Logging in takes no code any more. If it was not you, change your password:",
+            MailKind.CodesRefused =>
+                "Somebody has your password and is guessing codes. If it is not you, change your password:",
+            MailKind.RecoveryCodeUsed =>
+                "Somebody logged in with a recovery code. If it was not you, change your password:",
             MailKind.PasswordChanged => "Your password was changed. If it was not you, reset it:",
             MailKind.EmailChanged => "Your account has another address now. If it was not you, write to us:",
         };
@@ -48,8 +61,13 @@ impl Mailer for Shown {
             null => "",
         };
         let to = mail.to.view();
+        let left = match (mail.codesLeft) {
+            Some(n) => String.format($" ({n} are left)"),
+            null => Ok(String.create()),
+        };
+        let Ok(more) = left else { return; };
         if (AuthSite.link(this.origin.view(), path, token) is Ok(link)) {
-            if (String.format($"\nMail to {to}\n  {what}\n  {link}") is Ok(text)) {
+            if (String.format($"\nMail to {to}\n  {what}{more}\n  {link}") is Ok(text)) {
                 let _ = await AsyncConsole.writeLine(text.view());
             }
         }
@@ -130,7 +148,12 @@ fn site(path: StringView, origin: StringView) -> Arc<AuthSite> {
     let store: Box<dyn AuthStore + Send + Share> = Box.create(accounts)!;
     let passwords: Box<dyn PasswordHasher + Send + Share> = Box.create(Argon2Passwords.defaults()!)!;
     let mailer: Box<dyn Mailer + Send + Share> = Box.create(Shown { origin: String.from(origin)! })!;
-    let auth = Auth.create(store, passwords, mailer, AuthSettings.defaults())!;
+    var auth = Auth.create(store, passwords, mailer, AuthSettings.defaults())!;
+    if (Environment.variable("CEEAUTH_KEY") is Some(hex)) {
+        var keys = Vector<SecretKey>.create();
+        keys.push(SecretKey.parse(hex) ?? { die("example: CEEAUTH_KEY is not 64 hexadecimal digits"); })!;
+        auth = auth.withSecondFactor(String.from("ceeauth example")!, keys);
+    }
     let made = match (AuthSite.create(auth, origin)) {
         Ok(s) => s,
         Err(SiteError.NotSecure) => { die("example: a site that is not on this machine has to be https"); },
@@ -164,6 +187,7 @@ fn application(site: borrow Arc<AuthSite>) -> Result<App<St>, RouteError> {
         "/choose-password",
         "/change-email",
         "/confirm-email",
+        "/second-factor",
         "/account",
     ]) {
         app.get(path, boxed(Fixed.Page)?)?;

@@ -1,0 +1,33 @@
+// The picture that an authenticator app scans.
+import qrcode;
+
+/// Light modules around the code, without which an app may not find it.
+const QUIET: usize = 4;
+
+/// `text` as a QR code, in SVG: black on white whatever the page's colours are, with no script, style or address in it.
+/// Null if it is too long for one.
+fn picture(text: StringView) -> Result<String?, AllocError> {
+    let code = QrCode.encode(text.bytes(), Ecc.Medium) ?? { return Ok(null); };
+    let side = code.size + 2 * QUIET;
+    var svg = String.format(
+        $"<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 {side} {side}\" shape-rendering=\"crispEdges\"><path fill=\"#fff\" d=\"M0 0h{side}v{side}H0z\"/><path fill=\"#000\" d=\"",
+    )?;
+    for (y in 0..code.size) {
+        var x: usize = 0;
+        while (x < code.size) {
+            var end = x;
+            while (end < code.size && code.dark(end, y)) {
+                end += 1;
+            }
+            if (end > x) {
+                let (left, top, wide) = (x + QUIET, y + QUIET, end - x);
+                svg.format($"M{left} {top}h{wide}v1H{left}z")?;
+                x = end;
+            } else {
+                x += 1;
+            }
+        }
+    }
+    svg.append("\"/></svg>")?;
+    return Ok(Some(svg));
+}

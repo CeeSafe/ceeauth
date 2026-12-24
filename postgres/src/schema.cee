@@ -66,7 +66,7 @@ fn trusted(config: borrow PgConfig, trust: Trust) -> Result<void, OpenError> {
 /// The steps, each of which takes the tables from the version of its place to the next. One that has been released is
 /// never changed: databases have been through it. Text is compared by its bytes (`"C"`), whatever the database's own
 /// collation is: that one may take two addresses for one, and changes when the operating system is updated.
-const STEPS: [StringView; 1] = [
+const STEPS: [StringView; 2] = [
     """
     CREATE TABLE ceeauth_users (
         id uuid PRIMARY KEY,
@@ -136,6 +136,25 @@ const STEPS: [StringView; 1] = [
     CREATE INDEX ceeauth_events_user ON ceeauth_events (user_id, id);
     CREATE INDEX ceeauth_events_organization ON ceeauth_events (organization_id, id);
     CREATE INDEX ceeauth_events_at ON ceeauth_events (at);
+    """,
+    """
+    CREATE TABLE ceeauth_second_factors (
+        user_id uuid PRIMARY KEY REFERENCES ceeauth_users (id),
+        secret bytea NOT NULL CHECK (octet_length(secret) = 53),
+        step bigint NOT NULL,
+        tries bigint NOT NULL,
+        since bigint NOT NULL
+    );
+    CREATE TABLE ceeauth_second_factor_drafts (
+        user_id uuid PRIMARY KEY REFERENCES ceeauth_users (id),
+        secret bytea NOT NULL CHECK (octet_length(secret) = 53),
+        until bigint NOT NULL
+    );
+    CREATE TABLE ceeauth_recovery_codes (
+        user_id uuid NOT NULL REFERENCES ceeauth_users (id),
+        code bytea NOT NULL CHECK (octet_length(code) = 32),
+        PRIMARY KEY (user_id, code)
+    );
     """,
 ];
 

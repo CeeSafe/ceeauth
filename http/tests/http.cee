@@ -113,13 +113,14 @@ fn guarded(
 }
 
 fn worldOn(origin: StringView, store: Box<dyn AuthStore + Send + Share>) -> Result<World, TestFailure> =>
-    worldWith(origin, store, "192.0.2.1:4000", false);
+    worldWith(origin, store, "192.0.2.1:4000", false, true);
 
 fn worldWith(
     origin: StringView,
     store: Box<dyn AuthStore + Send + Share>,
     peer: StringView,
     proxied: bool,
+    keyed: bool,
 ) -> Result<World, TestFailure> {
     let mails = Arc<AsyncMutex<Vector<Mail>>>.create(
         AsyncMutex<Vector<Mail>>.create(Vector<Mail>.create()).mapErr(memory)?,
@@ -130,7 +131,11 @@ fn worldWith(
     let time: Box<dyn TimeSource + Send + Share> = Box.create(TestTime { ahead: ahead.clone() }).mapErr(memory)?;
     var settings = AuthSettings.defaults();
     settings.answerMs = 0;
-    let auth = Auth.withClock(store, hasher, mailer, settings, time);
+    var keys = Vector<SecretKey>.create();
+    let digits = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    keys.push(SecretKey.parse(digits) ?? { return Err(TestFailure.create("this is a key")); }).mapErr(memory)?;
+    let auth = Auth.withClock(store, hasher, mailer, settings, time)
+        .withSecondFactor(String.from("Kim & Co").mapErr(memory)?, if (keyed) keys else Vector<SecretKey>.create());
     let made = AuthSite.create(auth, origin).mapErr((e) => TestFailure.create("the site"))?;
     let site = Arc<AuthSite>.create(if (proxied) made.behindProxy() else made).mapErr(memory)?;
     var limits = Limits.defaults();
@@ -778,17 +783,17 @@ async fn triesOf(w: borrow World, from: StringView, first: u32) -> Result<u32, T
 async fn clientsAreToldApartBehindAProxy() -> Result<void, TestFailure> {
     // The proxy of this machine is believed, when the site says that there is one.
     let first: Box<dyn AuthStore + Send + Share> = Box.create(MemoryStore.create().mapErr(memory)?).mapErr(memory)?;
-    let behind = worldWith(SITE, first, "127.0.0.1:4000", true)?;
+    let behind = worldWith(SITE, first, "127.0.0.1:4000", true, true)?;
     let burst = AuthSettings.defaults().loginsByAddress.burst as u32;
     Check.equalU64(burst as u64, await triesOf(borrow behind, "198.51.100.1", 0)? as u64)?;
     Check.equalU64(burst as u64, await triesOf(borrow behind, "198.51.100.2", 1000)? as u64)?;
     // Otherwise the field is only what a client wrote.
     let second: Box<dyn AuthStore + Send + Share> = Box.create(MemoryStore.create().mapErr(memory)?).mapErr(memory)?;
-    let alone = worldWith(SITE, second, "127.0.0.1:4000", false)?;
+    let alone = worldWith(SITE, second, "127.0.0.1:4000", false, true)?;
     Check.equalU64(burst as u64, await triesOf(borrow alone, "198.51.100.1", 0)? as u64)?;
     Check.equalU64(0, await triesOf(borrow alone, "198.51.100.2", 1000)? as u64)?;
     let third: Box<dyn AuthStore + Send + Share> = Box.create(MemoryStore.create().mapErr(memory)?).mapErr(memory)?;
-    let direct = worldWith(SITE, third, "192.0.2.1:4000", true)?;
+    let direct = worldWith(SITE, third, "192.0.2.1:4000", true, true)?;
     Check.equalU64(burst as u64, await triesOf(borrow direct, "198.51.100.1", 0)? as u64)?;
     return Check.equalU64(0, await triesOf(borrow direct, "198.51.100.2", 1000)? as u64);
 }
