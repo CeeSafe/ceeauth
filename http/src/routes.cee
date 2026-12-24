@@ -19,11 +19,12 @@ import ceeauth;
 /// | `DELETE /sessions/{id}`, `/sessions` | | 204; the second ends all but this one |
 /// | `POST /confirm-login` | `password` | 200 and a new cookie |
 /// | `POST /change-password` | `present`, `password` | 200 and a new cookie |
-/// | `POST /change-email` | `email` | 202, whether the address is somebody else's or not |
+/// | `POST /change-email/link` | | 202: the mail goes to the address they have |
+/// | `POST /change-email` | `email`, and `token` from that mail | 202, whether the address is somebody else's or not |
 /// | `POST /confirm-email` | `token` | 204 |
 ///
 /// What did not work is an `application/problem+json` whose `code` a program can compare: `log-in`, `login-again`,
-/// `refused`, `bad-link`, `bad-address`, `too-short`, `too-long`, `taken`, `too-many` (with `Retry-After`), `not-found`,
+/// `refused`, `bad-link`, `needs-link`, `bad-address`, `too-short`, `too-long`, `taken`, `too-many` (with `Retry-After`), `not-found`,
 /// `cross-site`, `bad-request`, `busy`, `unavailable`, `failed`.
 public struct AuthRoutes {
     /// Adds the routes under `prefix` (`/auth`). A hash may have to wait for its turn, so `app.timeout` should leave them
@@ -43,6 +44,7 @@ public struct AuthRoutes {
             Which.Logout,
             Which.ConfirmLogin,
             Which.ChangePassword,
+            Which.EmailLink,
             Which.ChangeEmail,
             Which.ConfirmEmail,
         ];
@@ -73,6 +75,7 @@ enum Which {
     EndOthers,
     ConfirmLogin,
     ChangePassword,
+    EmailLink,
     ChangeEmail,
     ConfirmEmail,
 }
@@ -90,6 +93,7 @@ fn pathOf(which: Which) -> StringView => match (which) {
     Which.EndOthers => "/sessions",
     Which.ConfirmLogin => "/confirm-login",
     Which.ChangePassword => "/change-password",
+    Which.EmailLink => "/change-email/link",
     Which.ChangeEmail => "/change-email",
     Which.ConfirmEmail => "/confirm-email",
 };
@@ -111,6 +115,7 @@ fn needsBody(which: Which) -> bool => match (which) {
     Which.Sessions => false,
     Which.EndSession => false,
     Which.EndOthers => false,
+    Which.EmailLink => false,
     _ => true,
 };
 
@@ -180,6 +185,7 @@ impl<S: Send + Share> Handler<S> for FlowRoute {
             Which.EndOthers => await call.endOthers(exchange),
             Which.ConfirmLogin => await call.confirmLogin(exchange),
             Which.ChangePassword => await call.changePassword(exchange),
+            Which.EmailLink => await call.emailLink(exchange),
             Which.ChangeEmail => await call.changeEmail(exchange),
             Which.ConfirmEmail => await call.confirmEmail(exchange),
         };
@@ -221,9 +227,15 @@ impl<region r> Call<r> {
         return await mailed(exchange, await this.site.auth().requestPasswordReset(email, this.client));
     }
 
+    async fn emailLink(borrow this, exchange: borrow mut Exchange) -> Result<void, HandlerError> =>
+        await mailed(exchange, await this.site.auth().requestEmailChange(this.token, this.client));
+
     async fn changeEmail(borrow this, exchange: borrow mut Exchange) -> Result<void, HandlerError> {
         let email = this.text("email") ?? { return await lacks(exchange, "email"); };
-        return await mailed(exchange, await this.site.auth().changeEmail(this.token, email, this.client));
+        return await mailed(
+            exchange,
+            await this.site.auth().changeEmail(this.token, this.text("token"), email, this.client),
+        );
     }
 
     async fn checkLink(borrow this, exchange: borrow mut Exchange) -> Result<void, HandlerError> {
@@ -393,6 +405,9 @@ async fn mailed(exchange: borrow mut Exchange, result: Result<MailResult, AuthEr
         Ok(MailResult.Wait(ms)) => { return await tooMany(exchange, ms); }
         Ok(MailResult.NoSession) => { return await refuseStranger(exchange); }
         Ok(MailResult.LoginAgain) => { return await refuse(exchange, 403, "login-again", "confirm the login first"); }
+        Ok(MailResult.NeedsLink) => {
+            return await refuse(exchange, 403, "needs-link", "it takes a link that was mailed to the present address");
+        }
         Err(e) => { return await refuseFailure(exchange, e); }
     }
 }

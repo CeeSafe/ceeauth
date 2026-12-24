@@ -10,6 +10,9 @@ public enum MailKind {
     AccountExists,
     /// A link with the token, to choose a new password.
     ResetPassword,
+    /// To the address that the user has: a link with the token, to choose another one. The text should say what somebody
+    /// has to do who did not ask for it: change their password, since somebody else is logged in.
+    ChangeEmail,
     /// To the new address of a user who is changing it, or theirs to verify: a link with the token.
     VerifyEmail,
     /// The password was changed. Whoever did not do it should reset it.

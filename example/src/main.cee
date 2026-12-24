@@ -29,6 +29,7 @@ impl Mailer for Shown {
         let path = match (mail.kind) {
             MailKind.ChoosePassword => "/choose-password",
             MailKind.ResetPassword => "/choose-password",
+            MailKind.ChangeEmail => "/change-email",
             MailKind.VerifyEmail => "/confirm-email",
             _ => "/",
         };
@@ -36,6 +37,8 @@ impl Mailer for Shown {
             MailKind.ChoosePassword => "Choose a password for your new account:",
             MailKind.AccountExists => "Somebody signed up with your address. You have an account:",
             MailKind.ResetPassword => "Choose a new password:",
+            MailKind.ChangeEmail =>
+                "Choose another address. If you did not ask for this, somebody knows your password: change it.",
             MailKind.VerifyEmail => "Confirm that this is your address:",
             MailKind.PasswordChanged => "Your password was changed. If it was not you, reset it:",
             MailKind.EmailChanged => "Your account has another address now. If it was not you, write to us:",
@@ -153,7 +156,16 @@ fn application(site: borrow Arc<AuthSite>) -> Result<App<St>, RouteError> {
     app.use(fixed)?;
 
     // Every page is the same file, whose script shows the part that the path names.
-    for (path in ["/", "/sign-up", "/log-in", "/forgot", "/choose-password", "/confirm-email", "/account"]) {
+    for (path in [
+        "/",
+        "/sign-up",
+        "/log-in",
+        "/forgot",
+        "/choose-password",
+        "/change-email",
+        "/confirm-email",
+        "/account",
+    ]) {
         app.get(path, boxed(Fixed.Page)?)?;
     }
     app.get("/app.js", boxed(Fixed.Script)?)?;

@@ -63,10 +63,12 @@ public enum MailResult {
     BadAddress,
     /// Too many requests from this client: one may be made after so many milliseconds.
     Wait(u64),
-    /// For `changeEmail`: there is no such session.
+    /// For `requestEmailChange` and `changeEmail`: there is no such session.
     NoSession,
-    /// For `changeEmail`: the user has to prove who they are first, with `confirmLogin`.
+    /// For the same two: the user has to prove who they are first, with `confirmLogin`.
     LoginAgain,
+    /// For `changeEmail`: it takes a link of `requestEmailChange`, and this is none, or it was used or is too old.
+    NeedsLink,
 }
 
 /// What a new password did.
@@ -226,7 +228,7 @@ impl Auth {
         let kind = if (signingUp) MailKind.ChoosePassword else MailKind.ResetPassword;
         let good = if (signingUp) this.settings.verifyMs else this.settings.resetMs;
         let id = user.id;
-        await this.sendToken(id, Purpose.ResetPassword, kind, user.email, now + good)?;
+        await this.sendToken(id, Purpose.ResetPassword, kind, user.email, now + good, null)?;
         await this.note(EventKind.PasswordResetRequested, Some(id), client, now);
         return Ok(MailResult.Sent);
     }
@@ -451,16 +453,45 @@ impl Auth {
         }
     }
 
-    /// Asks to change the address of a user who logged in recently, or to verify the one they have. A mail with a link
-    /// goes to `email`, and nothing changes before `confirmEmail`.
+    /// Asks for a link to change the address with (`changeEmail`), for a user who logged in recently. It goes to the
+    /// address they have. A stolen password is not enough to take the account to another mailbox, from which the owner
+    /// could not get it back.
+    public async fn requestEmailChange(
+        borrow this,
+        token: StringView,
+        client: borrow Client,
+    ) -> Result<MailResult, AuthError> {
+        let now = this.clock.now();
+        let session = await this.session(token)? ?? { return Ok(MailResult.NoSession); };
+        if (!this.isRecent(borrow session)) {
+            return Ok(MailResult.LoginAgain);
+        }
+        let user = (await this.accounts.userById(session.user)).mapErr(stored)? ?? { return Ok(MailResult.NoSession); };
+        let wait = await this.tryAddress("mail", client, this.settings.mailsByAddress, now)?;
+        if (wait > 0) {
+            return Ok(MailResult.Wait(wait));
+        }
+        let full = await this.tryKey("mail to", user.email.view(), this.settings.mailsByAccount, now)?;
+        if (full > 0) {
+            return Ok(MailResult.Wait(full));
+        }
+        let until = now + this.settings.resetMs;
+        await this.sendToken(user.id, Purpose.ChangeEmail, MailKind.ChangeEmail, user.email, until, null)?;
+        return Ok(MailResult.Sent);
+    }
+
+    /// Asks to change the address of a user who logged in recently, with `link`, the token from a mail of
+    /// `requestEmailChange`; or to verify the address they have, which takes no link. A mail with a link goes to `email`,
+    /// and nothing changes before `confirmEmail`. `link` stays good until then, for an address that was mistyped.
     public async fn changeEmail(
         borrow this,
         token: StringView,
+        link: StringView?,
         email: StringView,
         client: borrow Client,
     ) -> Result<MailResult, AuthError> {
         let began = Clock.monotonicNanos();
-        let done = await this.askForEmail(token, email, client);
+        let done = await this.askForEmail(token, link, email, client);
         await this.settle(began);
         return done;
     }
@@ -468,6 +499,7 @@ impl Auth {
     async fn askForEmail(
         borrow this,
         token: StringView,
+        link: StringView?,
         typed: StringView,
         client: borrow Client,
     ) -> Result<MailResult, AuthError> {
@@ -477,6 +509,17 @@ impl Auth {
             return Ok(MailResult.LoginAgain);
         }
         let email = normalEmail(typed).mapErr(noMemory)? ?? { return Ok(MailResult.BadAddress); };
+        let user = (await this.accounts.userById(session.user)).mapErr(stored)? ?? { return Ok(MailResult.NoSession); };
+        var proof: Digest? = null;
+        if (email.view() != user.email.view()) {
+            // To answer with it. `putToken` looks again, and is what decides.
+            let digest = tokenDigest(link ?? "") ?? { return Ok(MailResult.NeedsLink); };
+            let owner = (await this.accounts.tokenOwner(digest, Purpose.ChangeEmail, now)).mapErr(stored)?;
+            if (owner != Some(session.user)) {
+                return Ok(MailResult.NeedsLink);
+            }
+            proof = Some(digest);
+        }
         let wait = await this.tryAddress("mail", client, this.settings.mailsByAddress, now)?;
         if (wait > 0) {
             return Ok(MailResult.Wait(wait));
@@ -491,7 +534,7 @@ impl Auth {
             }
         }
         let until = now + this.settings.verifyMs;
-        await this.sendToken(session.user, Purpose.VerifyEmail, MailKind.VerifyEmail, email, until)?;
+        await this.sendToken(session.user, Purpose.VerifyEmail, MailKind.VerifyEmail, email, until, proof)?;
         return Ok(MailResult.Sent);
     }
 
@@ -645,7 +688,7 @@ impl Auth {
         }
     }
 
-    /// Mails `to` a link that is good until `until`.
+    /// Mails `to` a link that is good until `until`. `proof` is for an address that is not the user's (`putToken`).
     async fn sendToken(
         borrow this,
         user: Id,
@@ -653,6 +696,7 @@ impl Auth {
         kind: MailKind,
         to: String,
         until: i64,
+        proof: Digest?,
     ) -> Result<void, AuthError> {
         let token = newToken()?;
         let kept = OneTimeToken {
@@ -662,7 +706,7 @@ impl Auth {
             email: to.clone().mapErr(noMemory)?,
             expiresAt: until,
         };
-        if ((await this.accounts.putToken(kept)).mapErr(stored)?) {
+        if ((await this.accounts.putToken(kept, proof, this.clock.now())).mapErr(stored)?) {
             await this.mailer.send(Mail { kind: kind, to: to, token: Some(token), expiresAt: Some(until) });
         }
         return Ok();

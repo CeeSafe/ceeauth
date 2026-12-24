@@ -65,6 +65,7 @@ fn dropToken(c: borrow mut Connection, user: Id, purpose: Purpose) -> Result<voi
 
 fn dropTokens(c: borrow mut Connection, user: Id) -> Result<void, StoreError> {
     dropToken(c, user, Purpose.VerifyEmail)?;
+    dropToken(c, user, Purpose.ChangeEmail)?;
     return dropToken(c, user, Purpose.ResetPassword);
 }
 
@@ -85,6 +86,7 @@ fn setPassword(
     }
     let _ = dropSessions(c, user, keep)?;
     dropToken(c, user, Purpose.ResetPassword)?;
+    dropToken(c, user, Purpose.ChangeEmail)?;
     return Ok(true);
 }
 
@@ -154,13 +156,24 @@ fn sessionsOf(c: borrow mut Connection, user: Id, now: i64) -> Result<Vector<Ses
 
 // ---- One-time tokens
 
-fn putToken(c: borrow mut Connection, t: borrow OneTimeToken) -> Result<bool, StoreError> {
+fn putToken(
+    c: borrow mut Connection,
+    t: borrow OneTimeToken,
+    proof: Digest?,
+    now: i64,
+) -> Result<bool, StoreError> {
     let user = userById(c, t.user)? ?? { return Ok(false); };
     if (user.disabled) {
         return Ok(false);
     }
-    if (t.purpose == Purpose.ResetPassword && t.email.view() != user.email.view()) {
-        return Ok(false);
+    if (t.email.view() != user.email.view()) {
+        if (t.purpose != Purpose.VerifyEmail) {
+            return Ok(false);
+        }
+        let shown = proof ?? { return Ok(false); };
+        if (tokenOwner(c, shown, Purpose.ChangeEmail, now)? != Some(t.user)) {
+            return Ok(false);
+        }
     }
     dropToken(c, t.user, t.purpose)?;
     let args = Args.none().digest(t.token)?.id(t.user)?.integer(purposeNumber(t.purpose))?;
@@ -201,6 +214,7 @@ fn verifyEmail(c: borrow mut Connection, token: Digest, now: i64) -> Result<Veri
                 Args.none().id(user)?.text(email.view())?,
             )?;
             dropToken(c, user, Purpose.ResetPassword)?;
+            dropToken(c, user, Purpose.ChangeEmail)?;
         }
     }
     let _ = run(
@@ -220,6 +234,7 @@ fn resetPassword(c: borrow mut Connection, token: Digest, hash: StringView, now:
     )?;
     let _ = dropSessions(c, user, null)?;
     dropToken(c, user, Purpose.ResetPassword)?;
+    dropToken(c, user, Purpose.ChangeEmail)?;
     return Ok(Some(user));
 }
 

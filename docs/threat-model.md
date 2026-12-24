@@ -47,6 +47,7 @@ device, and a mailbox that the attacker reads at the time of a reset (a second f
 | Finding out who has an account | same words and a least time for what sends mail; a hash is computed for unknown addresses too | built |
 | Exhausting memory or threads with logins | a limit on hashes at once, and throttling before hashing | built |
 | Account made in advance with the victim's address | a password is only chosen by a link from the mailbox | built |
+| A stolen password used to move the account to another mailbox | it takes a link that was mailed to the present address, which the store asks for (0005 §2.5) | built |
 | Link to a mistyped address opened by a stranger | it needs a session of the user who asked for it | built |
 | Guessing the password with a stolen session | counted with the tries at logging in | built |
 | CSRF, also of the login itself | requests from another origin are refused, also those of a sibling subdomain (0004 §2.4); `SameSite` cookies | built |
@@ -56,7 +57,7 @@ device, and a mailbox that the attacker reads at the time of a reset (a second f
 | Many clients behind a proxy throttled as one, or a client that makes up its address | the proxy of the same machine is believed, and only when the application says that there is one | built |
 | Another machine that answers for the PostgreSQL server | no connection without a certificate for its name (`verify-full`), unless the application says that it trusts the network | built |
 | A session or a password brought back by a power cut | SQLite with `synchronous=FULL`; PostgreSQL's `synchronous_commit` is the administrator's, and on unless they turn it off | built; tested with killed processes, not with a power cut |
-| Stolen password | TOTP, then passkeys | phases 3 and 4 |
+| Stolen password | codes from an app ([decision 0005](decisions/0005-second-factor.md)), then passkeys | phases 3 and 4 |
 | Taking an account through another provider | never joined by an unverified address | phase 5 |
 
 ## Known limits
@@ -65,6 +66,8 @@ device, and a mailbox that the attacker reads at the time of a reset (a second f
 - The second half of Argon2id's first pass, and later passes, read memory at places that depend on the password. That
   is the algorithm, chosen to cost attackers more; a neighbour who sees the cache might learn something.
 - A request that traps does not run its `drop`s, so secrets it held stay in memory until that is used again.
+- Whoever has lost their old mailbox cannot change their address by themselves. The application has to help them, and to
+  make sure of who is asking.
 - An audit event can be lost: it is written after what it tells of, and its failure stops nothing.
 - ceetls, CeeSafe's TLS library, says it has had no outside review. ceeauth does not use it; an application that
   serves HTTPS with it has that risk as well.

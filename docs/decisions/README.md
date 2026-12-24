@@ -9,3 +9,4 @@ the alternatives, the consequences, how it is tested, and the questions the owne
 | [0002](0002-organizations.md) | Organisations, their members and roles, and invitations | Accepted 2026-12-24; built (§7) |
 | [0003](0003-login-flows.md) | Signing up, logging in, sessions, resetting a password and changing an address | Accepted 2026-12-24; built (§7) |
 | [0004](0004-http-and-stores.md) | Cookies, middleware and routes for httpserver; stores on SQLite and PostgreSQL | Accepted 2026-12-24; built (§7) |
+| [0005](0005-second-factor.md) | Codes from an authenticator app, and recovery codes | Accepted 2026-12-24; only §2.5 is built, on changing an address |

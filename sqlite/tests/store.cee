@@ -368,9 +368,9 @@ async fn whatFailsHalfwayIsUndoneIn(place: borrow Place) -> Result<void, TestFai
     let store = done(await SqliteStore.open(path.view(), 1))?;
     ok(await store.createUser(person(1, "a@x")?))?;
     ok(await store.createUser(person(2, "b@x")?))?;
-    Check.isTrue(ok(await store.putToken(mailed(1, "a@x", 1)?))?, "a token")?;
-    Check.isTrue(ok(await store.putToken(mailed(2, "b@x", 2)?))?, "another user's")?;
-    Check.isTrue((await store.putToken(mailed(1, "a@x", 2)?)).isErr(), "a digest that is there already")?;
+    Check.isTrue(ok(await store.putToken(mailed(1, "a@x", 1)?, null, 5))?, "a token")?;
+    Check.isTrue(ok(await store.putToken(mailed(2, "b@x", 2)?, null, 5))?, "another user's")?;
+    Check.isTrue((await store.putToken(mailed(1, "a@x", 2)?, null, 5)).isErr(), "a digest that is there already")?;
     let owner = ok(await store.tokenOwner(Digest { bytes: [1u8; 32] }, Purpose.ResetPassword, 5))?;
     return Check.isTrue(owner == Some(Id.fromU64(1)), "the earlier token is still good");
 }

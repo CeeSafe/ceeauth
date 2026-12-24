@@ -83,7 +83,7 @@ public interface AuthStore {
     async fn userByEmail(borrow this, email: StringView) -> Result<User?, StoreError>;
 
     /// Changes the password of `user` if their epoch is still `epoch`; false if not, or without such a user. The epoch
-    /// goes up, every session but `keep` ends, and so do the reset tokens.
+    /// goes up, every session but `keep` ends, and so do the `ResetPassword` and `ChangeEmail` tokens.
     async fn setPassword(
         borrow this,
         user: Id,
@@ -133,20 +133,22 @@ public interface AuthStore {
     async fn sessionsOf(borrow this, user: Id, now: i64) -> Result<Vector<Session>, StoreError>;
 
     /// Keeps `token` in place of the user's earlier one for the same purpose; false if the user does not exist or is
-    /// disabled, or if it is a `ResetPassword` token for an address that is not the user's. The last is what stops a
-    /// reset asked for just before the address changed from being stored just after, for the old mailbox to use.
-    async fn putToken(borrow this, token: OneTimeToken) -> Result<bool, StoreError>;
+    /// disabled, or if it is for an address that is not the user's. That is what stops a reset asked for just before the
+    /// address changed from being stored just after, for the old mailbox to use. Only a `VerifyEmail` token may be for
+    /// another address, and only when `proof` is a `ChangeEmail` token of the same user that is good at `now`; it stays
+    /// good, so that a mistyped address can be typed again.
+    async fn putToken(borrow this, token: OneTimeToken, proof: Digest?, now: i64) -> Result<bool, StoreError>;
 
     /// Whose `token` for `purpose` this is, if it is good at `now`. It stays good: this is to show a form, and to
     /// refuse a wrong token before a password is hashed for it. Only `verifyEmail` and `resetPassword` use one up.
     async fn tokenOwner(borrow this, token: Digest, purpose: Purpose, now: i64) -> Result<Id?, StoreError>;
 
     /// Uses up a `VerifyEmail` token. The address it was sent to becomes the user's, verified at `now`. When that
-    /// changes the user's address, their reset tokens, which went to the old one, end.
+    /// changes the user's address, their `ResetPassword` and `ChangeEmail` tokens, which went to the old one, end.
     async fn verifyEmail(borrow this, token: Digest, now: i64) -> Result<Verified, StoreError>;
 
-    /// Uses up a `ResetPassword` token and changes its user's password, ending all their sessions and raising the
-    /// epoch. It verifies the address too, since the token came by it. Whose password it was; null, with nothing
+    /// Uses up a `ResetPassword` token and changes its user's password, ending all their sessions and their
+    /// `ChangeEmail` token, and raising the epoch. It verifies the address too, since the token came by it. Whose password it was; null, with nothing
     /// changed, if the token is not good at `now`.
     async fn resetPassword(borrow this, token: Digest, passwordHash: StringView, now: i64) -> Result<Id?, StoreError>;
 

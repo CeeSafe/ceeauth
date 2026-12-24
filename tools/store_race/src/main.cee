@@ -95,7 +95,7 @@ async fn prepare(place: StringView, rounds: u64) -> Result<void, StoreError> {
             purpose: Purpose.ResetPassword,
             email: String.format($"owner{r}@x")!,
             expiresAt: 1000,
-        })?;
+        }, null, 0)?;
     }
     return Ok();
 }

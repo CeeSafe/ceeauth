@@ -220,6 +220,13 @@ async function main() {
   await phone.at("/log-in");
   check("a new password ends the other sessions and not this one", (await kim.js("fetch('/auth/session').then((r) => r.status)")) === 200);
 
+  await kim.go(`${SITE}/change-email`);
+  await kim.fill("change-email", { email: "kim@home.test" });
+  await kim.says("Ask for a link");
+  await kim.go(`${SITE}/account`);
+  await kim.fill("email-link", {});
+  await kim.says("a mail with a link is on its way");
+  await kim.go(await link("kim@site.test", "/change-email"));
   await kim.fill("change-email", { email: "kim@home.test" });
   await kim.says("a mail with a link is on its way");
   const verify = await link("kim@home.test", "/confirm-email");
@@ -230,7 +237,7 @@ async function main() {
   await kim.fill("confirm-email", {});
   await kim.at("/account");
   await kim.until(`document.getElementById("who").textContent === "kim@home.test"`);
-  check("an address is changed by its link, and only by the user", true);
+  check("an address is changed by a link to the old one and one to the new, and only by the user", true);
 
   await phone.go(`${SITE}/forgot`);
   await phone.fill("forgot", { email: "kim@home.test" });

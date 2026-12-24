@@ -164,9 +164,23 @@ async fn give(
     n: u8,
     purpose: Purpose,
     email: StringView,
+) -> Result<bool, TestFailure> => await giveWith(store, owner, n, purpose, email, null);
+
+/// The same at 1000, with the token `proof` for an address that is not theirs.
+async fn giveWith(
+    store: borrow dyn AuthStore,
+    owner: Id,
+    n: u8,
+    purpose: Purpose,
+    email: StringView,
+    proof: u8?,
 ) -> Result<bool, TestFailure> {
+    let shown: Digest? = match (proof) {
+        Some(p) => Some(digest(p)),
+        null => null,
+    };
     let token = OneTimeToken { token: digest(n), user: owner, purpose: purpose, email: text(email)?, expiresAt: 5000 };
-    return ok(await store.putToken(token));
+    return ok(await store.putToken(token, shown, 1000));
 }
 
 /// Whether the token `n` is good for `purpose` at `now`.
@@ -255,7 +269,11 @@ async fn changedPasswords(store: borrow dyn AuthStore) -> Result<void, TestFailu
     Check.isTrue(await give(store, a, 4, Purpose.ResetPassword, "a@x")?, "a token is kept")?;
     Check.isTrue(await give(store, a, 5, Purpose.VerifyEmail, "a@x")?, "a token is kept")?;
 
+    Check.isTrue(await give(store, a, 6, Purpose.ChangeEmail, "a@x")?, "a token is kept")?;
+    Check.isTrue(await give(store, b, 7, Purpose.ChangeEmail, "b@x")?, "a token is kept")?;
+
     Check.isFalse(ok(await store.setPassword(a, 1, "new", null))?, "another epoch changes nothing")?;
+    Check.isTrue(await good(store, 6, Purpose.ChangeEmail, 1000)?, "a refused change ends no token")?;
     let before = await user(store, a)?;
     hasHash(borrow before, "old")?;
     Check.equalU64(0, before.epoch)?;
@@ -271,6 +289,8 @@ async fn changedPasswords(store: borrow dyn AuthStore) -> Result<void, TestFailu
     Check.isTrue(await live(store, 3, 1000)?, "another user's session stays")?;
     Check.isFalse(await good(store, 4, Purpose.ResetPassword, 1000)?, "a reset token ends")?;
     Check.isTrue(await good(store, 5, Purpose.VerifyEmail, 1000)?, "a verification token stays")?;
+    Check.isFalse(await good(store, 6, Purpose.ChangeEmail, 1000)?, "one to change the address ends")?;
+    Check.isTrue(await good(store, 7, Purpose.ChangeEmail, 1000)?, "another user's stays")?;
     Check.isTrue(ok(await store.setPassword(a, 1, "newer", null))?, "the password changes again")?;
     return Check.isFalse(await live(store, 2, 1000)?, "with none kept, every session ends");
 }
@@ -299,6 +319,7 @@ async fn disabledUsers(store: borrow dyn AuthStore) -> Result<void, TestFailure>
     await open(store, b, 2, 0)?;
     Check.isTrue(await give(store, a, 3, Purpose.ResetPassword, "a@x")?, "a token is kept")?;
     Check.isTrue(await give(store, a, 4, Purpose.VerifyEmail, "a@x")?, "a token is kept")?;
+    Check.isTrue(await give(store, a, 8, Purpose.ChangeEmail, "a@x")?, "a token is kept")?;
     Check.isFalse(ok(await store.setDisabled(Id.fromU64(9), true))?, "nobody is not disabled")?;
     Check.isTrue(ok(await store.setDisabled(a, true))?, "a user is disabled")?;
     let off = await user(store, a)?;
@@ -307,6 +328,7 @@ async fn disabledUsers(store: borrow dyn AuthStore) -> Result<void, TestFailure>
     Check.isTrue(await live(store, 2, 1000)?, "another user's session stays")?;
     Check.isFalse(await good(store, 3, Purpose.ResetPassword, 1000)?, "their reset token ends")?;
     Check.isFalse(await good(store, 4, Purpose.VerifyEmail, 1000)?, "their verification token ends")?;
+    Check.isFalse(await good(store, 8, Purpose.ChangeEmail, 1000)?, "and the one to change their address")?;
     Check.isFalse(ok(await store.createSession(visit(a, 5)?, off.epoch))?, "they get no session")?;
     Check.isFalse(await give(store, a, 6, Purpose.ResetPassword, "a@x")?, "they get no token")?;
     Check.isTrue(ok(await store.setDisabled(a, false))?, "a user is enabled")?;
@@ -476,8 +498,31 @@ async fn verifiedEmails(store: borrow dyn AuthStore) -> Result<void, TestFailure
     Check.isTrue(again == Verified.BadToken, "a token is good once")?;
     Check.isTrue(await good(store, 2, Purpose.ResetPassword, 3000)?, "the same address: the reset token stays")?;
 
-    // A new address: it is the user's from the moment they prove it, and not before.
-    Check.isTrue(await give(store, a, 3, Purpose.VerifyEmail, "new@x")?, "a token is kept")?;
+    // A token for a new address takes one that was mailed to the present one, or a password would be enough to take the
+    // account away. It is good for its user, its purpose and its time, and for more than one address.
+    let verify = Purpose.VerifyEmail;
+    Check.isTrue(await give(store, a, 9, verify, "a@x")?, "a token is kept")?;
+    Check.isFalse(
+        await give(store, a, 10, Purpose.ChangeEmail, "new@x")?,
+        "the first goes to the user's address only",
+    )?;
+    Check.isTrue(await give(store, a, 10, Purpose.ChangeEmail, "a@x")?, "and is kept")?;
+    Check.isTrue(await give(store, b, 11, Purpose.ChangeEmail, "b@x")?, "a token is kept")?;
+    Check.isFalse(await giveWith(store, a, 3, verify, "new@x", null)?, "a new address takes it")?;
+    Check.isFalse(await giveWith(store, a, 3, verify, "new@x", Some(12))?, "not an unknown one")?;
+    Check.isFalse(await giveWith(store, a, 3, verify, "new@x", Some(11))?, "nor another user's")?;
+    Check.isFalse(await giveWith(store, a, 3, verify, "new@x", Some(2))?, "nor one to reset a password")?;
+    Check.isFalse(await giveWith(store, a, 3, verify, "new@x", Some(9))?, "nor one to verify an address")?;
+    Check.isFalse(
+        await giveWith(store, a, 3, Purpose.ResetPassword, "new@x", Some(10))?,
+        "and a reset is not sent there",
+    )?;
+    let new = OneTimeToken { token: digest(3), user: a, purpose: verify, email: text("new@x")?, expiresAt: 9000 };
+    Check.isFalse(ok(await store.putToken(new, Some(digest(10)), 5000))?, "nor one that is over")?;
+    Check.isTrue(await good(store, 9, verify, 1000)?, "a refused token replaces none")?;
+    Check.isTrue(await giveWith(store, a, 3, verify, "mistyped@x", Some(10))?, "a token for a new address is kept")?;
+    // It is the user's from the moment they prove it, and not before.
+    Check.isTrue(await giveWith(store, a, 3, verify, "new@x", Some(10))?, "and one for another")?;
     Check.equalText("a@x", (await user(store, a)?).email.view())?;
     let moved = ok(await store.verifyEmail(digest(3), 4000))?;
     Check.isTrue(moved == Verified.Done(a), "the new address is verified")?;
@@ -486,9 +531,11 @@ async fn verifiedEmails(store: borrow dyn AuthStore) -> Result<void, TestFailure
     Check.isTrue(after.emailVerifiedAt == Some(4000), "when is kept")?;
     Check.isTrue(ok(await store.userByEmail("a@x"))?.isNull(), "the old address is free")?;
     Check.isFalse(await good(store, 2, Purpose.ResetPassword, 4000)?, "the old address's reset token ends")?;
+    Check.isFalse(await good(store, 10, Purpose.ChangeEmail, 4000)?, "and the one to change it")?;
 
     // An address that somebody took in the meantime.
-    Check.isTrue(await give(store, a, 4, Purpose.VerifyEmail, "b@x")?, "a token is kept")?;
+    Check.isTrue(await give(store, a, 13, Purpose.ChangeEmail, "new@x")?, "a token is kept")?;
+    Check.isTrue(await giveWith(store, a, 4, Purpose.VerifyEmail, "b@x", Some(13))?, "a token is kept")?;
     let taken = ok(await store.verifyEmail(digest(4), 4000))?;
     Check.isTrue(taken == Verified.Taken, "another's address is not given away")?;
     Check.equalText("new@x", (await user(store, a)?).email.view())?;
@@ -508,7 +555,9 @@ async fn resetPasswords(store: borrow dyn AuthStore) -> Result<void, TestFailure
     hasHash(borrow await user(store, a)?, "old")?;
     Check.isTrue(await live(store, 1, 1000)?, "a refused reset ends no session")?;
 
+    Check.isTrue(await give(store, a, 6, Purpose.ChangeEmail, "a@x")?, "a token is kept")?;
     let whose = ok(await store.resetPassword(digest(3), "new", 1500))?;
+    Check.isFalse(await good(store, 6, Purpose.ChangeEmail, 1500)?, "the token to change the address ends")?;
     Check.isTrue(whose == Some(a), "the password is reset")?;
     let after = await user(store, a)?;
     hasHash(borrow after, "new")?;

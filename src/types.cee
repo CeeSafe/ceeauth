@@ -143,6 +143,9 @@ public enum Purpose {
     VerifyEmail,
     /// Lets its holder choose a new password.
     ResetPassword,
+    /// Sent to the address that the user has, and lets them ask for another one: whoever knows only the password cannot
+    /// take the account to a mailbox of their own.
+    ChangeEmail,
 }
 
 /// A secret mailed to a user, good once.

@@ -139,6 +139,13 @@ impl World {
         return opened(ok(await this.auth.choosePassword(link.view(), password, borrow this.client))?);
     }
 
+    /// Asks for a link to change the address with, from the session `token`; what came to `email`.
+    async fn leave(borrow this, token: borrow String, email: StringView) -> Result<String, TestFailure> {
+        let asked = ok(await this.auth.requestEmailChange(token.view(), borrow this.client))?;
+        Check.isTrue(asked == MailResult.Sent, "a link to change the address")?;
+        return await this.mail(MailKind.ChangeEmail, email);
+    }
+
     async fn login(borrow this, email: StringView, password: StringView) -> Result<LoginResult, TestFailure> =>
         ok(await this.auth.login(email, password, borrow this.client));
 
@@ -338,8 +345,10 @@ async fn sensitiveActionsAskAgain() -> Result<void, TestFailure> {
     Check.isTrue(w.auth.isRecent(borrow s), "a login is recent")?;
     w.pass(15 * 60000);
     Check.isFalse(w.auth.isRecent(borrow s), "for 15 minutes")?;
-    let old = ok(await w.auth.changeEmail(a.view(), "new@x.org", borrow w.client))?;
+    let old = ok(await w.auth.changeEmail(a.view(), null, "ann@x.org", borrow w.client))?;
     Check.isTrue(old == MailResult.LoginAgain, "changing the address asks for a recent login")?;
+    let asked = ok(await w.auth.requestEmailChange(a.view(), borrow w.client))?;
+    Check.isTrue(asked == MailResult.LoginAgain, "and so does the link for it")?;
     await w.noMail()?;
     denied(ok(await w.auth.confirmLogin(a.view(), OTHER, borrow w.client))?, "a wrong password confirms nothing")?;
     Check.isTrue(await w.live(borrow a)?, "the session stays")?;
@@ -409,13 +418,16 @@ async fn changingAnAddress() -> Result<void, TestFailure> {
     let w = world(0, 0)?;
     let ann = await w.join("ann@x.org", LONG)?;
     let bob = await w.join("bob@x.org", LONG)?;
-    let bad = ok(await w.auth.changeEmail(ann.view(), "new", borrow w.client))?;
+    let first = await w.leave(borrow ann, "ann@x.org")?;
+    let bad = ok(await w.auth.changeEmail(ann.view(), Some(first.view()), "new", borrow w.client))?;
     Check.isTrue(bad == MailResult.BadAddress, "an address has an @")?;
     // Somebody else's address: the same answer, and nothing for her.
-    Check.isTrue(ok(await w.auth.changeEmail(ann.view(), "bob@x.org", borrow w.client))? == MailResult.Sent, "the same")?;
+    let others = ok(await w.auth.changeEmail(ann.view(), Some(first.view()), "bob@x.org", borrow w.client))?;
+    Check.isTrue(others == MailResult.Sent, "the same")?;
     let _ = await w.mail(MailKind.AccountExists, "bob@x.org")?;
 
-    Check.isTrue(ok(await w.auth.changeEmail(ann.view(), "New@x.org", borrow w.client))? == MailResult.Sent, "it is sent")?;
+    let sent = ok(await w.auth.changeEmail(ann.view(), Some(first.view()), "New@x.org", borrow w.client))?;
+    Check.isTrue(sent == MailResult.Sent, "it is sent")?;
     let link = await w.mail(MailKind.VerifyEmail, "new@x.org")?;
     let _ = entered(await w.login("ann@x.org", LONG)?)?;
     // A stranger who gets the mail, because it was mistyped, has an account too, and clicks.
@@ -430,9 +442,73 @@ async fn changingAnAddress() -> Result<void, TestFailure> {
     let _ = await w.mail(MailKind.EmailChanged, "ann@x.org")?;
     let again = ok(await w.auth.confirmEmail(ann.view(), link.view(), borrow w.client))?;
     Check.isTrue(again == EmailResult.Refused, "a link is good once")?;
+    let back = ok(await w.auth.changeEmail(ann.view(), Some(first.view()), "ann@x.org", borrow w.client))?;
+    Check.isTrue(back == MailResult.NeedsLink, "and what went to the old address changes nothing any more")?;
     denied(await w.login("ann@x.org", LONG)?, "the old address logs nobody in")?;
     let _ = entered(await w.login("new@x.org", LONG)?)?;
     return Check.isTrue(await w.live(borrow bob)?, "the stranger is still themself");
+}
+
+/// Somebody who has the password and not the mailbox. They must not get the account to a mailbox of their own.
+@test
+async fn aPasswordDoesNotMoveTheAccount() -> Result<void, TestFailure> {
+    let w = world(0, 0)?;
+    let ann = await w.join("ann@x.org", LONG)?;
+    let eve = await w.join("eve@x.org", LONG)?;
+    let thief = entered(await w.login("ann@x.org", LONG)?)?;
+    let hers = await w.leave(borrow eve, "eve@x.org")?;
+    let none: StringView? = null;
+    for (link in [none, Some(""), Some("no token"), Some(hers.view())]) {
+        let r = ok(await w.auth.changeEmail(thief.view(), link, "eve2@x.org", borrow w.client))?;
+        Check.isTrue(r == MailResult.NeedsLink, "it takes the link from the mailbox")?;
+        await w.noMail()?;
+    }
+    // Asking for it tells the owner, who changes the password; and what was mailed is good for nothing then.
+    let link = await w.leave(borrow thief, "ann@x.org")?;
+    let changed = ok(await w.auth.changePassword(ann.view(), LONG, OTHER, borrow w.client))?;
+    let mine = match (changed) {
+        PasswordResult.Done(l) => l.token,
+        _ => { return Check.fail("the password is changed"); }
+    };
+    let _ = await w.mail(MailKind.PasswordChanged, "ann@x.org")?;
+    let ended = ok(await w.auth.changeEmail(thief.view(), Some(link.view()), "eve2@x.org", borrow w.client))?;
+    Check.isTrue(ended == MailResult.NoSession, "the thief is out")?;
+    let old = ok(await w.auth.changeEmail(mine.view(), Some(link.view()), "eve2@x.org", borrow w.client))?;
+    Check.isTrue(old == MailResult.NeedsLink, "the link ended with the password")?;
+    await w.noMail()?;
+
+    // To verify the address that they have, nobody needs one.
+    let own = ok(await w.auth.changeEmail(mine.view(), null, "Ann@x.org", borrow w.client))?;
+    Check.isTrue(own == MailResult.Sent, "the same address needs no link")?;
+    let _ = await w.mail(MailKind.VerifyEmail, "ann@x.org")?;
+    let nobody = ok(await w.auth.requestEmailChange("", borrow w.client))?;
+    Check.isTrue(nobody == MailResult.NoSession, "a link takes a session")?;
+
+    // The link is good for an hour.
+    w.pass(14 * 60000);
+    let late = await w.leave(borrow mine, "ann@x.org")?;
+    w.pass(3600000);
+    let again = entered(ok(await w.auth.confirmLogin(mine.view(), OTHER, borrow w.client))?)?;
+    let over = ok(await w.auth.changeEmail(again.view(), Some(late.view()), "new@x.org", borrow w.client))?;
+    return Check.isTrue(over == MailResult.NeedsLink, "a link ends");
+}
+
+/// Whoever is logged in cannot fill the owner's mailbox.
+@test
+async fn linksToLeaveAreFew() -> Result<void, TestFailure> {
+    let w = world(0, 0)?;
+    let ann = await w.join("ann@x.org", LONG)?;
+    for (i in 0..20u32) {
+        match (ok(await w.auth.requestEmailChange(ann.view(), borrow w.client))?) {
+            MailResult.Sent => { let _ = await w.mail(MailKind.ChangeEmail, "ann@x.org")?; }
+            MailResult.Wait(_) => {
+                Check.isTrue(i > 0 && i < 4, "after a few")?;
+                return await w.noMail();
+            }
+            _ => { return Check.fail("a link or a wait"); }
+        }
+    }
+    return Check.fail("there is no end to them");
 }
 
 @test

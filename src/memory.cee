@@ -259,6 +259,7 @@ impl AuthStore for MemoryStore {
         t.users[i].epoch += 1;
         let _ = t.dropSessions(user, keep);
         t.dropTokens(user, Some(Purpose.ResetPassword));
+        t.dropTokens(user, Some(Purpose.ChangeEmail));
         return Ok(true);
     }
 
@@ -397,15 +398,22 @@ impl AuthStore for MemoryStore {
         return Ok(found);
     }
 
-    async fn putToken(borrow this, token: OneTimeToken) -> Result<bool, StoreError> {
+    async fn putToken(borrow this, token: OneTimeToken, proof: Digest?, now: i64) -> Result<bool, StoreError> {
         var guard = await this.lock()?;
         let t = guard.data();
         let i = t.userAt(token.user) ?? { return Ok(false); };
         if (t.users[i].disabled) {
             return Ok(false);
         }
-        if (token.purpose == Purpose.ResetPassword && token.email.view() != t.users[i].email.view()) {
-            return Ok(false);
+        if (token.email.view() != t.users[i].email.view()) {
+            if (token.purpose != Purpose.VerifyEmail) {
+                return Ok(false);
+            }
+            let shown = proof ?? { return Ok(false); };
+            let k = t.tokenAt(shown, Purpose.ChangeEmail, now) ?? { return Ok(false); };
+            if (t.tokens[k].user != token.user) {
+                return Ok(false);
+            }
         }
         t.tokens.reserve(1).mapErr(storeMemory)?;
         t.dropTokens(token.user, Some(token.purpose));
@@ -437,6 +445,7 @@ impl AuthStore for MemoryStore {
             null => {
                 t.users[at].email = used.email;
                 t.dropTokens(user, Some(Purpose.ResetPassword));
+                t.dropTokens(user, Some(Purpose.ChangeEmail));
             }
         }
         t.users[at].emailVerifiedAt = Some(now);
@@ -457,6 +466,7 @@ impl AuthStore for MemoryStore {
         }
         let _ = t.dropSessions(user, null);
         t.dropTokens(user, Some(Purpose.ResetPassword));
+        t.dropTokens(user, Some(Purpose.ChangeEmail));
         return Ok(Some(user));
     }
 

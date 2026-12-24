@@ -214,10 +214,10 @@ impl AuthStore for SqliteStore {
         return await Async.blocking(() => sessionsOf(c, user, now));
     }
 
-    async fn putToken(borrow this, token: OneTimeToken) -> Result<bool, StoreError> {
+    async fn putToken(borrow this, token: OneTimeToken, proof: Digest?, now: i64) -> Result<bool, StoreError> {
         var guard = await this.writing()?;
         let w = guard.data();
-        return await Async.blocking(() => whole<bool>(w, (c) => putToken(c, borrow token)));
+        return await Async.blocking(() => whole<bool>(w, (c) => putToken(c, borrow token, proof, now)));
     }
 
     async fn tokenOwner(borrow this, token: Digest, purpose: Purpose, now: i64) -> Result<Id?, StoreError> {

@@ -164,6 +164,7 @@ fn roleOf(n: i64) -> Result<Role, StoreError> => match (n) {
 fn purposeNumber(purpose: Purpose) -> i64 => match (purpose) {
     Purpose.VerifyEmail => 1,
     Purpose.ResetPassword => 2,
+    Purpose.ChangeEmail => 3,
 };
 
 fn kindNumber(kind: EventKind) -> i64 => match (kind) {

@@ -53,6 +53,14 @@ const PAGE: StringView = """
       </form>
     </section>
 
+    <section data-path="/change-email" hidden>
+      <h2>Change your address</h2>
+      <form id="change-email">
+        <label>New email <input name="email" type="email" autocomplete="email" required></label>
+        <button>Send a link to it</button>
+      </form>
+    </section>
+
     <section data-path="/confirm-email" hidden>
       <h2>Confirm your address</h2>
       <form id="confirm-email"><button>This is my address</button></form>
@@ -74,10 +82,8 @@ const PAGE: StringView = """
       </form>
 
       <h3>Change your address</h3>
-      <form id="change-email">
-        <label>New email <input name="email" type="email" autocomplete="email" required></label>
-        <button>Send a link to it</button>
-      </form>
+      <p>It begins with a link to the address you have now.</p>
+      <form id="email-link"><button>Send me the link</button></form>
     </section>
 
     <dialog id="again">
@@ -109,6 +115,7 @@ const SCRIPT: StringView = """
     const words = {
       "refused": "That is not right.",
       "bad-link": "This link was used, or it is too old. Ask for another one.",
+      "needs-link": "Ask for a link on your account's page, and use it within an hour.",
       "bad-address": "This cannot be an email address.",
       "too-short": "That password is too short. Take at least 15 characters; a few words are easy to remember.",
       "too-long": "That password is too long.",
@@ -189,7 +196,8 @@ const SCRIPT: StringView = """
     onSubmit("log-in", (f) => send("/login", f, () => location.assign("/account")));
     onSubmit("choose-password", (f) => send("/password", { token, password: f.password }, () => location.assign("/account")));
     onSubmit("confirm-email", () => send("/confirm-email", { token }, () => location.assign("/account")));
-    onSubmit("change-email", (f) => send("/change-email", f, checkMail));
+    onSubmit("email-link", () => send("/change-email/link", null, checkMail));
+    onSubmit("change-email", (f) => send("/change-email", { token, email: f.email }, checkMail));
     onSubmit("change-password", (f, form) => send("/change-password", f, () => {
       form.reset();
       say("Your password is changed, and you are logged out everywhere else.");

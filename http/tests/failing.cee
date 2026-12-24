@@ -52,7 +52,7 @@ impl AuthStore for Failing {
 
     async fn sessionsOf(borrow this, user: Id, now: i64) -> Result<Vector<Session>, StoreError> => Err(StoreError.Unavailable);
 
-    async fn putToken(borrow this, token: OneTimeToken) -> Result<bool, StoreError> => Err(StoreError.Unavailable);
+    async fn putToken(borrow this, token: OneTimeToken, proof: Digest?, now: i64) -> Result<bool, StoreError> => Err(StoreError.Unavailable);
 
     async fn tokenOwner(borrow this, token: Digest, purpose: Purpose, now: i64) -> Result<Id?, StoreError> => Err(StoreError.Unavailable);
 

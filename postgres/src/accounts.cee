@@ -65,6 +65,7 @@ async fn dropToken(c: borrow mut PgConnection, user: Id, purpose: Purpose) -> Re
 
 async fn dropTokens(c: borrow mut PgConnection, user: Id) -> Result<void, Failure> {
     await dropToken(c, user, Purpose.VerifyEmail)?;
+    await dropToken(c, user, Purpose.ChangeEmail)?;
     return await dropToken(c, user, Purpose.ResetPassword);
 }
 
@@ -85,6 +86,7 @@ async fn setPassword(
     }
     let _ = await dropSessions(c, user, keep)?;
     await dropToken(c, user, Purpose.ResetPassword)?;
+    await dropToken(c, user, Purpose.ChangeEmail)?;
     return Ok(true);
 }
 
@@ -158,13 +160,24 @@ async fn sessionsOf(c: borrow mut PgConnection, user: Id, now: i64) -> Result<Ve
 
 // ---- One-time tokens
 
-async fn putToken(c: borrow mut PgConnection, t: borrow OneTimeToken) -> Result<bool, Failure> {
+async fn putToken(
+    c: borrow mut PgConnection,
+    t: borrow OneTimeToken,
+    proof: Digest?,
+    now: i64,
+) -> Result<bool, Failure> {
     let user = await userById(c, t.user)? ?? { return Ok(false); };
     if (user.disabled) {
         return Ok(false);
     }
-    if (t.purpose == Purpose.ResetPassword && t.email.view() != user.email.view()) {
-        return Ok(false);
+    if (t.email.view() != user.email.view()) {
+        if (t.purpose != Purpose.VerifyEmail) {
+            return Ok(false);
+        }
+        let shown = proof ?? { return Ok(false); };
+        if (await tokenOwner(c, shown, Purpose.ChangeEmail, now)? != Some(t.user)) {
+            return Ok(false);
+        }
     }
     await dropToken(c, t.user, t.purpose)?;
     let args = Args.none().digest(t.token)?.id(t.user)?.integer(purposeNumber(t.purpose))?;
@@ -205,6 +218,7 @@ async fn verifyEmail(c: borrow mut PgConnection, token: Digest, now: i64) -> Res
                 Args.none().id(user)?.text(email.view())?,
             )?;
             await dropToken(c, user, Purpose.ResetPassword)?;
+            await dropToken(c, user, Purpose.ChangeEmail)?;
         }
     }
     let _ = await run(
@@ -224,6 +238,7 @@ async fn resetPassword(c: borrow mut PgConnection, token: Digest, hash: StringVi
     )?;
     let _ = await dropSessions(c, user, null)?;
     await dropToken(c, user, Purpose.ResetPassword)?;
+    await dropToken(c, user, Purpose.ChangeEmail)?;
     return Ok(Some(user));
 }
 

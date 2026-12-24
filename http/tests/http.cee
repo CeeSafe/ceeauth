@@ -232,6 +232,13 @@ impl World {
         return answer.cookie();
     }
 
+    /// What changes the address to `email`, with a link that was mailed to the present one.
+    async fn moving(borrow this, token: StringView, email: StringView) -> Result<String, TestFailure> {
+        (await this.call("POST /auth/change-email/link", token, "")?).is(202)?;
+        let link = await this.mail(MailKind.ChangeEmail)?;
+        return String.format($"\{\"token\":\"{link}\",\"email\":\"{email}\"\}").mapErr(memory);
+    }
+
     async fn login(borrow this, email: StringView, password: StringView) -> Result<Answer, TestFailure> {
         let body = String.format($"\{\"email\":\"{email}\",\"password\":\"{password}\"\}").mapErr(memory)?;
         return await this.call("POST /auth/login", "", body.view());
@@ -433,6 +440,7 @@ async fn otherSitesAreRefused() -> Result<void, TestFailure> {
         "POST /auth/logout",
         "POST /auth/confirm-login",
         "POST /auth/change-password",
+        "POST /auth/change-email/link",
         "POST /auth/change-email",
         "POST /auth/confirm-email",
         "DELETE /auth/sessions",
@@ -630,7 +638,11 @@ async fn aWholeLife() -> Result<void, TestFailure> {
     (await w.call("POST /auth/change-password", fourth.view(), change)?).refused(403, "refused")?;
     (await w.login("kim@example.org", LONG)?).refused(401, "refused")?;
 
-    (await w.call("POST /auth/change-email", fourth.view(), "{\"email\":\"kim@example.net\"}")?).is(202)?;
+    let away = "{\"email\":\"kim@example.net\"}";
+    (await w.call("POST /auth/change-email", fourth.view(), away)?).refused(403, "needs-link")?;
+    (await w.call("POST /auth/change-email/link", "", "")?).refused(401, "log-in")?;
+    let onward = await w.moving(fourth.view(), "kim@example.net")?;
+    (await w.call("POST /auth/change-email", fourth.view(), onward.view())?).is(202)?;
     let mailed = await w.mail(MailKind.VerifyEmail)?;
     let verify = String.format($"\{\"token\":\"{mailed}\"\}").mapErr(memory)?;
     (await w.call("POST /auth/confirm-email", "", verify.view())?).refused(401, "log-in")?;
@@ -715,7 +727,8 @@ async fn whatIsWrongIsSaid() -> Result<void, TestFailure> {
     (await w.call("POST /auth/sign-up", "", huge.view())?).refused(413, "bad-request")?;
 
     // An address that somebody takes while the mail is on its way.
-    (await w.call("POST /auth/change-email", next.view(), "{\"email\":\"new@example.org\"}")?).is(202)?;
+    let onward = await w.moving(next.view(), "new@example.org")?;
+    (await w.call("POST /auth/change-email", next.view(), onward.view())?).is(202)?;
     let link = await w.mail(MailKind.VerifyEmail)?;
     let _ = await w.join("new@example.org")?;
     let verify = String.format($"\{\"token\":\"{link}\"\}").mapErr(memory)?;
@@ -723,6 +736,7 @@ async fn whatIsWrongIsSaid() -> Result<void, TestFailure> {
 
     let _ = w.ahead.get().fetchAdd(truncate<u64>(AuthSettings.defaults().recentMs));
     (await w.call("POST /auth/change-email", next.view(), "{\"email\":\"c@example.org\"}")?).refused(403, "login-again")?;
+    (await w.call("POST /auth/change-email/link", next.view(), "")?).refused(403, "login-again")?;
     return (await w.call("POST /auth/confirm-login", next.view(), "{\"password\":\"no\"}")?).refused(403, "refused");
 }
 

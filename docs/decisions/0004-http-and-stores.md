@@ -79,7 +79,7 @@ where a careful flow can still give away who has an account.
 
 | Route | Answers when it worked |
 |---|---|
-| `POST /sign-up`, `/password-reset`, `/change-email` | 202, the same whether there is an account or not |
+| `POST /sign-up`, `/password-reset`, `/change-email/link` (decision 0005 §2.5), `/change-email` | 202, the same whether there is an account or not |
 | `POST /password/check` | 200, whether a link is still good |
 | `POST /password`, `/login`, `/confirm-login`, `/change-password` | 200 and a new cookie |
 | `POST /confirm-email`, `/logout` | 204 |

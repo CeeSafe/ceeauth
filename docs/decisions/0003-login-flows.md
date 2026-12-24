@@ -26,6 +26,7 @@ interface has the operations. These are the flows that put them together, withou
    throttles, so whoever keeps an account waiting cannot keep its owner out.
 6. **`changeEmail` asks for a login in the last 15 minutes, and `confirmEmail` for a session of the same user.** A link
    to a mistyped address reaches a stranger, whose click must not make the account theirs. The old address is told.
+   *Decision 0005 §2.5 adds a link to the present address, which comes first.*
 7. **A token is 32 random bytes in hexadecimal.** The store gets its SHA-256.
 8. **`Argon2Passwords` hashes on worker threads,** so many at once and so many waiting, and answers `Busy` beyond that.
    It writes the PHC string format, refuses stored costs above 1 GiB, and a hash at another cost is made again at the

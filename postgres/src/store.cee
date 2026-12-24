@@ -159,8 +159,12 @@ impl AuthStore for PostgresStore {
         );
     }
 
-    async fn putToken(borrow this, token: OneTimeToken) -> Result<bool, StoreError> {
-        return await asked<bool>(borrow this.pool, Kind.Whole, async (c) => await putToken(c, borrow token));
+    async fn putToken(borrow this, token: OneTimeToken, proof: Digest?, now: i64) -> Result<bool, StoreError> {
+        return await asked<bool>(
+            borrow this.pool,
+            Kind.Whole,
+            async (c) => await putToken(c, borrow token, proof, now),
+        );
     }
 
     async fn tokenOwner(borrow this, token: Digest, purpose: Purpose, now: i64) -> Result<Id?, StoreError> {
