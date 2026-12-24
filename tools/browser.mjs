@@ -5,6 +5,7 @@
 //   https://app.site.test:8443     the example
 //   https://evil.site.test:8443    a sibling subdomain, which browsers count to the same site
 //   https://evil.test:8443         another site
+//   https://app.site.test:8444     the example's host with another server, whose pages passkeys are given to
 //
 // usage: node tools/browser.mjs <chrome> <example> [its arguments before the file]
 //        node tools/browser.mjs google-chrome example/out/example
@@ -25,6 +26,7 @@ const PORT = 8443;
 const SITE = `https://app.site.test:${PORT}`;
 const SIBLING = `https://evil.site.test:${PORT}`;
 const STRANGER = `https://evil.test:${PORT}`;
+const TWIN = `https://app.site.test:${PORT + 1}`;
 const PASSWORD = "correct horse battery";
 const SECOND = "another long password";
 
@@ -65,14 +67,21 @@ link.taken = new Map();
 execFileSync("openssl", ["req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "2", "-subj", "/CN=site.test",
   "-keyout", join(folder, "key.pem"), "-out", join(folder, "cert.pem")], { stdio: "ignore", env: { ...process.env, MSYS_NO_PATHCONV: "1" } });
 const requests = [];
+// Where the browsers are, as the proxy says: one address has a limit of tries.
+let network = "192.0.2.1";
+const papers = { key: readFileSync(join(folder, "key.pem")), cert: readFileSync(join(folder, "cert.pem")) };
+const twin = https.createServer(papers, (req, res) => {
+  res.setHeader("content-type", "text/html");
+  res.end("<!doctype html><title>twin</title>");
+});
 const proxy = https.createServer(
-  { key: readFileSync(join(folder, "key.pem")), cert: readFileSync(join(folder, "cert.pem")) },
+  papers,
   (req, res) => {
     if (!req.headers.host.startsWith("app.site.test")) {
       res.setHeader("content-type", "text/html");
       return res.end("<!doctype html><title>evil</title>");
     }
-    const headers = { ...req.headers, "x-forwarded-for": req.socket.remoteAddress.replace("::ffff:", "") };
+    const headers = { ...req.headers, "x-forwarded-for": network };
     const on = http.request({ host: "127.0.0.1", port: 8080, method: req.method, path: req.url, headers }, (r) => {
       requests.push({ method: req.method, url: req.url, status: r.statusCode, headers: req.headers });
       res.writeHead(r.statusCode, r.rawHeaders);
@@ -161,13 +170,61 @@ async function browser() {
     says: (text) => page.until(`document.getElementById("message").textContent.includes(${JSON.stringify(text)})`, `"${text}"`),
     at: (path) => page.until(`location.pathname === "${path}" && document.readyState === "complete"`, path),
     cookies: async () => (await send("Storage.getCookies", { browserContextId })).cookies,
+    /** Gives the window a device that keeps passkeys; its settings can be changed by what this returns. */
+    async device() {
+      await send("WebAuthn.enable", { enableUI: false }, sessionId);
+      const { authenticatorId } = await send("WebAuthn.addVirtualAuthenticator", { options: { protocol: "ctap2",
+        transport: "internal", hasResidentKey: true, hasUserVerification: true, isUserVerified: true,
+        automaticPresenceSimulation: true } }, sessionId);
+      return {
+        touched: (enabled) => send("WebAuthn.setAutomaticPresenceSimulation", { authenticatorId, enabled }, sessionId),
+        unlocked: (isUserVerified) => send("WebAuthn.setUserVerified", { authenticatorId, isUserVerified }, sessionId),
+        passkeys: async () => (await send("WebAuthn.getCredentials", { authenticatorId }, sessionId)).credentials,
+      };
+    },
     setCookies: (cookies) => send("Storage.setCookies", { cookies, browserContextId }),
   };
   return page;
 }
 
+/** Signs `email` up in `page`, who is then at the account's page. */
+async function signUp(page, email) {
+  await page.go(`${SITE}/sign-up`);
+  await page.fill("sign-up", { email });
+  await page.says("a mail with a link is on its way");
+  await page.go(await link(email, "/choose-password"));
+  await page.fill("choose-password", { password: PASSWORD });
+  await page.at("/account");
+}
+
+/** Adds a passkey called `name` with a link from the mail. */
+async function addPasskey(page, email, name) {
+  await page.fill("passkey-link", {});
+  await page.says("a mail with a link is on its way");
+  await page.go(await link(email, "/add-passkey"));
+  await page.fill("add-passkey", { name });
+  await page.at("/account");
+  await page.until(`document.querySelector("#passkeys li")?.textContent.startsWith(${JSON.stringify(name + ",")})`, "the passkey");
+}
+
+/** What a server says that is asked by another server, which can write into a request what it likes. */
+async function relay(path, body) {
+  const r = await fetch(`http://127.0.0.1:8080${path}`, { method: "POST", body: JSON.stringify(body ?? {}),
+    headers: { "content-type": "application/json", origin: SITE, "x-forwarded-for": "192.0.2.66" } });
+  return { status: r.status, cookie: r.headers.get("set-cookie"), value: await r.json() };
+}
+
+/** Has the page that is open ask for a passkey, with a question that the real site gave to a server. */
+async function relayed(page, change = {}) {
+  const question = { ...(await relay("/auth/login/passkey/options")).value, ...change };
+  const answer = await page.js(`navigator.credentials.get({ publicKey:
+    PublicKeyCredential.parseRequestOptionsFromJSON(${JSON.stringify(question)}) }).then((c) => c.toJSON(), (e) => e.name)`);
+  return typeof answer === "string" ? answer : relay("/auth/login/passkey", { answer });
+}
+
 async function main() {
   await new Promise((r) => proxy.listen(PORT, "127.0.0.1", r));
+  await new Promise((r) => twin.listen(PORT + 1, "127.0.0.1", r));
   socket = new WebSocket(await endpoint);
   await new Promise((r) => socket.addEventListener("open", r, { once: true }));
   socket.addEventListener("message", ({ data }) => {
@@ -255,7 +312,7 @@ async function main() {
   await phone.go(`${SITE}/forgot`);
   await phone.fill("forgot", { email: "kim@home.test" });
   await phone.says("a mail with a link is on its way");
-  const reset = await link("kim@home.test", "/choose-password");
+  const reset = await link("kim@home.test", "/new-password");
   await phone.go(reset);
   await phone.fill("choose-password", { password: PASSWORD });
   await phone.at("/account");
@@ -268,12 +325,7 @@ async function main() {
 
   // ---- A second factor, of another user: so many mails to one address are too many
   const lee = await browser(), other = await browser();
-  await lee.go(`${SITE}/sign-up`);
-  await lee.fill("sign-up", { email: "lee@site.test" });
-  await lee.says("a mail with a link is on its way");
-  await lee.go(await link("lee@site.test", "/choose-password"));
-  await lee.fill("choose-password", { password: PASSWORD });
-  await lee.at("/account");
+  await signUp(lee, "lee@site.test");
   await lee.fill("factor-link", {});
   await lee.says("a mail with a link is on its way");
   const setting = await link("lee@site.test", "/second-factor");
@@ -305,7 +357,7 @@ async function main() {
   await other.go(`${SITE}/forgot`);
   await other.fill("forgot", { email: "lee@site.test" });
   await other.says("a mail with a link is on its way");
-  await other.go(await link("lee@site.test", "/choose-password"));
+  await other.go(await link("lee@site.test", "/new-password"));
   await other.fill("choose-password", { password: SECOND });
   await other.at("/log-in");
   await other.fill("log-in", { email: "lee@site.test", password: SECOND });
@@ -320,6 +372,111 @@ async function main() {
   await lee.fill("log-in", { email: "lee@site.test", password: SECOND });
   await lee.at("/account");
   check("without it the password is enough again", true);
+
+  // ---- Passkeys
+  const may = await browser(), thief = await browser();
+  const device = await may.device();
+  await signUp(may, "may@site.test");
+  await device.unlocked(false);
+  await may.fill("passkey-link", {});
+  await may.says("a mail with a link is on its way");
+  const adding = await link("may@site.test", "/add-passkey");
+  await may.go(adding);
+  await may.fill("add-passkey", { name: "Laptop" });
+  await may.says("No passkey was used");
+  await device.unlocked(true);
+  await may.fill("add-passkey", { name: "Laptop" });
+  await may.at("/account");
+  await may.until(`document.querySelector("#passkeys li")?.textContent.startsWith("Laptop,")`, "the passkey");
+  check("a passkey is added on a device that is unlocked, and on no other", (await device.passkeys()).length === 1);
+  check("it is for this host", (await device.passkeys())[0].rpId === "app.site.test");
+
+  await device.touched(false);
+  await may.js(`document.getElementById("log-out").click()`);
+  await may.at("/");
+  await may.go(`${SITE}/log-in`);
+  await may.until(`document.getElementById("passkey-log-in").checkVisibility()`, "the button");
+  await sleep(500);
+  check("nothing happens before the user does something", (await may.js("location.pathname")) === "/log-in");
+  await device.touched(true);
+  await may.js(`document.getElementById("passkey-log-in").click()`);
+  await may.at("/account");
+  await may.until(`document.getElementById("who").textContent === "may@site.test"`);
+  check("a passkey logs in, and nobody has typed who they are", true);
+  await may.js(`document.getElementById("log-out").click()`);
+  await may.at("/");
+  await may.go(`${SITE}/log-in`);
+  await may.at("/account");
+  check("a passkey logs in from the field for the address", true);
+
+  await may.until(`document.querySelectorAll("#passkeys button").length === 2`, "the list");
+  await may.js(`document.querySelector("#passkeys button").click()`);
+  await may.js(`(() => { document.querySelector("#passkeys input").value = "<b>Old</b>"; document.querySelector("#passkeys button").click(); })()`);
+  await may.until(`document.querySelector("#passkeys li")?.textContent.startsWith("<b>Old</b>,")`, "the new name");
+  check("a passkey gets another name, which is text", true);
+  await may.js(`(() => { document.getElementById("change-password").elements.password.value = "${SECOND}";
+    document.getElementById("passkey-change").click(); })()`);
+  await may.says("Your password is changed");
+  check("a passkey changes the password", true);
+
+  // The false page has the password, and hands on whatever the user gives it.
+  check("a password is enough for a false page", (await relay("/auth/login", { email: "may@site.test", password: SECOND })).status === 200);
+  await may.until(`document.getElementById("only-on").checkVisibility()`, "the switch");
+  await may.js(`document.getElementById("only-on").click()`);
+  await may.until(`document.querySelectorAll("#only-codes li").length === 10`, "ten codes");
+  const rescue = await may.js(`document.querySelector("#only-codes li").textContent`);
+  const stolen = await relay("/auth/login", { email: "may@site.test", password: SECOND });
+  check("with the switch on it is not", stolen.status === 401 && stolen.value.code === "needs-passkey" && !stolen.cookie, stolen);
+  await may.go(`${SITE}/sign-up`);
+  const real = await relayed(may);
+  check("what a page of the site asks for is taken", real.status === 200 && /__Host-session=/.test(real.cookie), real);
+  await may.go(`${TWIN}/`);
+  const twinned = await relayed(may);
+  check("the same from another server on its host is refused", twinned.status === 401 && twinned.value.code === "passkey-refused" && !twinned.cookie, twinned);
+  for (const [name, from] of [["a sibling subdomain", SIBLING], ["another site", STRANGER]]) {
+    await may.go(`${from}/`);
+    const asked = await relayed(may);
+    check(`the browser gives ${name} no passkey of the site`, asked === "SecurityError", asked);
+    const own = await relayed(may, { rpId: new URL(from).hostname });
+    check("  nor one under its own name", own === "NotAllowedError", own);
+  }
+
+  await thief.go(`${SITE}/log-in`);
+  await thief.fill("log-in", { email: "may@site.test", password: SECOND });
+  await thief.says("It takes a passkey");
+  await thief.fill("log-in", { email: "may@site.test", password: SECOND, code: rescue });
+  await thief.at("/account");
+  check("a recovery code is the way back for whoever has lost the passkeys", true);
+  await may.go(`${SITE}/account`);
+  await may.until(`document.getElementById("only-end").checkVisibility()`, "the switch is on");
+  await may.js(`[...document.querySelectorAll("#passkeys button")].at(-1).click()`);
+  await may.says("This is your last passkey");
+  await may.js(`document.getElementById("only-end").click()`);
+  await may.says("Your password logs you in again");
+  await may.js(`[...document.querySelectorAll("#passkeys button")].at(-1).click()`);
+  await may.says("It is removed");
+  await may.until(`document.querySelectorAll("#passkeys li").length === 0`, "no passkey");
+  await may.go(`${SITE}/log-in`);
+  await may.at("/log-in");
+  await may.says("That passkey was refused");
+  check("the last passkey stays while the switch is on, and one that is removed logs nobody in", true);
+
+  network = "192.0.2.2";
+  const sue = await browser();
+  await sue.device();
+  await signUp(sue, "sue@site.test");
+  await addPasskey(sue, "sue@site.test", "Phone");
+  await sue.go(`${SITE}/forgot`);
+  await sue.fill("forgot", { email: "sue@site.test" });
+  await sue.says("a mail with a link is on its way");
+  await sue.go(await link("sue@site.test", "/new-password"));
+  await sue.until(`document.getElementById("remove-passkeys").checkVisibility()`, "the box");
+  await sue.js(`document.querySelector("#remove-passkeys input").checked = true`);
+  await sue.fill("choose-password", { password: SECOND });
+  await sue.at("/account");
+  await sue.until(`document.getElementById("who").textContent === "sue@site.test"`);
+  await sleep(300);
+  check("a reset removes the passkeys if the user says so", (await sue.js(`fetch("/auth/passkeys").then((r) => r.json()).then((r) => r.passkeys.length)`)) === 0);
 
   // ---- Other sites. `phone` is logged in.
   const alive = async () => phone.js(`location.origin === "${SITE}" ? fetch("/auth/session").then((r) => r.status) : 0`);
@@ -378,6 +535,8 @@ chrome.kill();
 example.kill();
 proxy.closeAllConnections();
 proxy.close();
+twin.closeAllConnections();
+twin.close();
 await sleep(500);
 try { rmSync(folder, { recursive: true, force: true, maxRetries: 10 }); } catch { console.error(`left behind: ${folder}`); }
 process.exit(failed);

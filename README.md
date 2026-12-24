@@ -2,18 +2,19 @@
 
 Accounts, logins and sessions for [CeeSafe](https://ceesafe.github.io/CeeSafe/) applications.
 
-**Not ready to protect anything.** The login flows, a second factor, stores on SQLite and PostgreSQL, and the HTTP
-part are there; passkeys are not. Nobody outside has reviewed it.
+**Not ready to protect anything.** The login flows, a second factor, passkeys, stores on SQLite and PostgreSQL, and
+the HTTP part are there. Nobody outside has reviewed it.
 
 | Package | What it has now |
 |---|---|
-| `ceeauth` (this directory) | `Auth`: signing up, logging in, sessions, resetting a password, changing an address, codes from an authenticator app; `User`, `Session`, `OneTimeToken`, `Event`; `Organization`, `Member`, `Invitation`; the storage interface `AuthStore`; `MemoryStore`, for tests and development |
+| `ceeauth` (this directory) | `Auth`: signing up, logging in, sessions, resetting a password, changing an address, codes from an authenticator app, passkeys; `User`, `Session`, `OneTimeToken`, `Event`; `Organization`, `Member`, `Invitation`; the storage interface `AuthStore`; `MemoryStore`, for tests and development |
 | [`conformance`](conformance) | the rules of `AuthStore` as checks for any store |
 | [`sqlite`](sqlite) | `SqliteStore`, which keeps it all in an SQLite file |
 | [`postgres`](postgres) | `PostgresStore`, which keeps it in a PostgreSQL database |
 | [`http`](http) | for [httpserver](https://github.com/CeeSafe/httpserver): the cookie, middleware (`RequireLogin`, `RequireRecent`, `RequireRole`), and every flow as a JSON route |
 | [`example`](example) | an application with a page for every flow |
 | [`password`](password) | `Argon2Passwords`, the password hash for `Auth`; Argon2id (RFC 9106) |
+| [`passkey`](passkey) | `WebAuthn`, which reads what browsers send about passkeys and checks the signatures, with [ceetls](https://github.com/CeeSafe/ceetls) |
 | [`tools`](tools) | `argon2_bench` times password hashing; `mutate.py` checks the tests; `store_race.py` runs a store in several processes, and kills them; `postgres.py` starts a PostgreSQL in Docker for the tests; `browser.mjs` checks the example in Chrome |
 
 - [Threat model](docs/threat-model.md): what is defended, and what is not yet
@@ -25,7 +26,7 @@ part are there; passkeys are not. Nobody outside has reviewed it.
 let auth = Auth.create(store, passwords, mailer, AuthSettings.defaults())!;
 
 let _ = await auth.signUp(email, borrow client);                  // mails a link with a token
-let _ = await auth.choosePassword(token, password, borrow client); // logs in too
+let _ = await auth.choosePassword(token, password, false, borrow client); // logs in too
 
 match (await auth.login(email, password, code, borrow client)) {     // code: null at first
     Ok(LoginResult.Done(login)) => { /* set the cookie to login.token */ }
@@ -34,6 +35,7 @@ match (await auth.login(email, password, code, borrow client)) {     // code: nu
     Ok(LoginResult.NeedsCode) => { /* the password is right: ask for a code, and send all three again */ }
     Ok(LoginResult.WrongCode) => { /* the password is right, the code is not */ }
     Ok(LoginResult.CodesStopped) => { /* too many wrong ones: only a recovery code logs in */ }
+    Ok(LoginResult.NeedsPasskey) => { /* the password is right, and this user logs in with a passkey only */ }
     Err(e) => { /* the server's fault: 503 */ }
 }
 
@@ -62,10 +64,37 @@ new one first and leave the old one behind it.
   off for them. How you make sure who is asking is then the weakest way into the account.
 - A store that was made before this has to be migrated: `SqliteStore.migrate`, `PostgresStore.migrate`.
 
+## Passkeys
+
+A false page can ask for a password and a code, and use both at once. A passkey is good on the real site only. Users can
+add them once the application has said what its site is:
+
+```ceesafe
+let site = PasskeySite.create("Example", "https://app.example.com", Some("example.com"))! ?? { … };
+let auth = Auth.create(store, passwords, mailer, AuthSettings.defaults())!
+    .withPasskeys(site, Box.create(WebAuthn.create())!);          // from ceeauth_passkey
+```
+
+**The last name is for good.** Passkeys are made for it, and another one makes all of them useless. It is the host of the
+origin (`null`) or a domain above it: take `example.com` if the site may ever move to `www.example.com`.
+
+- Adding one takes a link by mail, or a second factor. It logs in by itself then, without a password or a code.
+- **As long as the password logs in too, a false page can ask for that.** `requirePasskeys` ends it for a user who wants
+  that: from then on it is a passkey, or the password with a recovery code. Advise a second passkey first.
+- `ceeauth_http` has the routes, and the browser's part as a script. A page does this:
+
+```js
+import * as passkeys from "/auth/passkeys.js";
+
+const r = await passkeys.logIn();                 // and offer(), add(name, token), requirePasskeys(), …
+if (r.ok) location.assign("/account"); else show(r.code);
+```
+
 ## In an httpserver application
 
 On Linux or macOS, `cd example && ceesafec build && out/example accounts.db`, and open http://localhost:8080. It writes
-its mails on the terminal. With `CEEAUTH_KEY=$(openssl rand -hex 32)` before it, users can turn a second factor on. `example/src/main.cee` has everything that an application does:
+its mails on the terminal. With `CEEAUTH_KEY=$(openssl rand -hex 32)` before it, users can turn a second factor on.
+Passkeys work there too. `example/src/main.cee` has everything that an application does:
 
 ```ceesafe
 await SqliteStore.migrate(path)?;                                 // when the program is installed or updated

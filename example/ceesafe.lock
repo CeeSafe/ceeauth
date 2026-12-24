@@ -13,12 +13,23 @@ name = "ceeauth_http"
 source = "path+../http"
 
 [[package]]
+name = "ceeauth_passkey"
+source = "path+../passkey"
+
+[[package]]
 name = "ceeauth_password"
 source = "path+../password"
 
 [[package]]
 name = "ceeauth_sqlite"
 source = "path+../sqlite"
+
+[[package]]
+name = "ceetls"
+source = "git+https://github.com/CeeSafe/ceetls.git"
+commit = "9e2f618fa09c81abb1f388b6cdbcbfbade88cd64"
+hash = "sha256:1521f5b434dbeac5a450edae57a5897c7df688cd64e1de8d56d6c1ee0fd77050"
+files = "sha256:249bcb0c0fa1a7ee08511b00bf34ded1f3b7971ed2c50b47292e7729037cc922"
 
 [[package]]
 name = "httpserver"

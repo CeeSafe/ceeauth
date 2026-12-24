@@ -9,6 +9,7 @@ polls = true                   # so that httpserver sees a request that computes
 [dependencies]
 ceeauth = { path = ".." }
 ceeauth_http = { path = "../http" }
+ceeauth_passkey = { path = "../passkey" }
 ceeauth_password = { path = "../password" }
 ceeauth_sqlite = { path = "../sqlite" }
 httpserver = { git = "https://github.com/CeeSafe/httpserver.git", rev = "8d2d09cdfae2a6f2cf67ae68c51148c100ca6f57" }

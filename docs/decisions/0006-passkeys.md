@@ -1,6 +1,6 @@
 # ceeauth ADR 0006 — Passkeys
 
-- Status: accepted by the owner 2026-12-24, with the first answer to each question in §6. Being built.
+- Status: accepted by the owner 2026-12-24, with the first answer to each question in §6. Built (§7).
 - Scope: phase 4 of decision 0001: logging in with a passkey (WebAuthn Level 3, a W3C Recommendation since
   2026-08-25).
 
@@ -214,3 +214,47 @@ The first answer to each is what §2 describes. The owner accepted all five on 2
 3. A link by mail to add a passkey (§2.4), or a recent login only, and one step fewer?
 4. After a password chosen by mail (§2.4): a box to remove the passkeys, or always remove them, or always keep them?
 5. `ceetls` for the signatures (§4), or OpenSSL?
+
+## 7 As built
+
+All of it is there: the flows in `ceeauth`, `ceeauth_passkey`, both databases (version 3 of their tables), the routes,
+the script, and the example.
+
+**What §2 does not say, or has otherwise:**
+
+- **Turning the switch on always gives ten new recovery codes,** and the old ones end. §2.5 kept them. But then the user
+  may have none left that they know of, and the store cannot tell.
+- Turning the app off leaves the switch on, and the other way round. `AuthStore.dropSecondFactor(user, null)` turns all
+  of it off.
+- The store checks more than the table of §2.3 says when a passkey is added: the session is still there and is the
+  user's, and the link is theirs. What is refused uses up neither the link nor the challenge.
+- **A challenge for a login is not bound to a browser.** Whoever has the whole answer can use it once, from anywhere. To
+  get one, somebody has to be in the page or in the connection already.
+- The origin that is given to `PasskeySite.create` has to be written as browsers write it: `https://x:443` is refused,
+  since no browser says that. `AuthSite.create` refuses an `Auth` whose passkeys are for another origin.
+- A page in a frame of another site is refused, and so is any answer with `topOrigin`.
+- CBOR is read strictly: one form of each number, no key twice, no tags, eight levels, 64 entries of a map. The order of
+  a map's keys is not looked at, except that a key's kind comes before its numbers.
+- Extensions are skipped. Nobody asked for any.
+- A name has up to 100 bytes, and what is longer is cut off after a letter. Control characters are refused.
+- The mail about a copy goes out as often as other mails to one address, so that whoever has the copy cannot fill the
+  mailbox.
+- Bodies with an answer may have 16 KiB, since the name of a passkey may have 1023 bytes. The others stay at 8.
+- **One route more:** `POST /change-password/passkey`. New codes: `needs-passkey` (401 or 403), `passkey-refused` (401
+  for a login, else 403), `too-many-passkeys` and `last-passkey` (409), `bad-name` (400).
+- The script is longer than §2.8 said, about 160 lines with its comments. Its `offer()` is what shows passkeys in the
+  field for the address; it asks for a new challenge before the old one ends.
+
+**Tested:**
+
+| What | How |
+|---|---|
+| Reading and checking answers | the standard's 15 examples (§16), and what Chrome made with each of the three kinds of keys; every field wrong in turn; cut short at every byte; 3000 random changes; every allocation failing |
+| Each row of §2.3, for all three stores | five rules more in `ceeauth_conformance`, 36 in all; eight callers at once with one answer |
+| The flows | a password thief who wants to add a passkey, a mailbox thief before the switch, and each way to a session with the switch on |
+| The databases | versions 1 and 2 brought up to date, with their users; what the tables refuse; failures and cancelled waits |
+| Several processes | `tools/store_race.py`: six processes, one winner of each answer and of each link to add a passkey |
+| A real browser | `tools/browser.mjs`, in Chrome with its virtual device: the whole way in the example. A page of another server on the site's own host gets an answer and hands it on, and it is refused; pages of a sibling subdomain and of another site get none |
+| The tests | `tools/mutate.py` breaks each of these rules, for each store, in the reader and in the routes |
+
+**Not tested:** a real phone or security key, and Safari and Firefox.

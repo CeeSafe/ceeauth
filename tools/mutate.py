@@ -1,12 +1,15 @@
 #!/usr/bin/env python3
 """Checks the tests themselves: each mutation below breaks one rule in a copy of the sources, and the tests must fail on
 every one of them. STORE breaks the in-memory store, and the conformance suite must notice; AUTH breaks the login flows, TOTP
-what they do with codes, PASSWORD the hasher, SQLITE and POSTGRES the stores, HTTP the middleware and routes, and the tests of their packages must.
+what they do with codes, PASSWORD the hasher, SQLITE and POSTGRES the stores, CBOR, KEYS
+and READER what reads passkeys, HTTP the middleware and routes, and the tests of their packages must.
 
 usage: python3 tools/mutate.py [TEXT]     only the mutations whose name contains TEXT
        python3 tools/postgres.py python3 tools/mutate.py postgres:
+
+Four run at once, or as many as MUTATE_JOBS says.
 """
-import os, pathlib, re, shutil, subprocess, sys, tempfile
+import concurrent.futures, os, pathlib, queue, re, shutil, subprocess, sys, tempfile, threading
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 
@@ -19,8 +22,15 @@ STORE = [
     ("setPassword leaves the epoch", "t.users[i].epoch += 1;", "", 0),
     ("setPassword keeps every session", "let _ = t.dropSessions(user, stays);", "", 0),
     ("setPassword keeps no session", "let _ = t.dropSessions(user, stays);", "let _ = t.dropSessions(user, null);", 0),
-    ("setPassword leaves reset tokens", "t.dropTokens(user, Some(Purpose.ResetPassword));", "", 0),
-    ("setPassword drops every token", "t.dropTokens(user, Some(Purpose.ResetPassword));", "t.dropTokens(user, null);", 0),
+    ("setPassword leaves reset tokens", "t.dropLinks(user);", "", 0),
+    ("setPassword drops every token", "t.dropLinks(user);", "t.dropTokens(user, null);", 0),
+    ("a new address leaves the links", "t.dropLinks(user);", "", 1),
+    ("a reset leaves the links", "t.dropLinks(user);", "", 2),
+    ("links to reset are left", "this.dropTokens(user, Some(Purpose.ResetPassword));", "", 0),
+    ("links to change the address are left", "this.dropTokens(user, Some(Purpose.ChangeEmail));", "", 0),
+    ("links to set an app up are left", "this.dropTokens(user, Some(Purpose.SecondFactor));", "", 0),
+    ("links to add a passkey are left", "this.dropTokens(user, Some(Purpose.AddPasskey));", "", 0),
+    ("factor: the link is good twice", "t.dropTokens(user, Some(Purpose.SecondFactor));", "", 0),
     ("upgrade replaces any hash", "Some(h) => h.view() == old,", "Some(h) => true,", 0),
     ("disabling leaves the epoch", "t.users[i].epoch += 1;", "", 1),
     ("disabling leaves sessions", "let _ = t.dropSessions(user, null);", "", 0),
@@ -44,29 +54,24 @@ STORE = [
     ("an address changes with any link", "t.tokenAt(shown, Purpose.ChangeEmail, now)", "t.tokenAt(shown, Purpose.ResetPassword, now)", 0),
     ("an address changes with an old link", "t.tokenAt(shown, Purpose.ChangeEmail, now)", "t.tokenAt(shown, Purpose.ChangeEmail, 0)", 0),
     ("an address changes with another's link", "if (t.tokens[k].user != token.user) {", "if (false) {", 0),
-    ("setPassword leaves the link to change the address", "t.dropTokens(user, Some(Purpose.ChangeEmail));", "", 0),
-    ("a new address leaves the link to change it", "t.dropTokens(user, Some(Purpose.ChangeEmail));", "", 1),
-    ("a reset leaves the link to change the address", "t.dropTokens(user, Some(Purpose.ChangeEmail));", "", 2),
     ("a token replaces none", "t.dropTokens(token.user, Some(token.purpose));", "", 0),
     ("a token replaces every purpose's", "t.dropTokens(token.user, Some(token.purpose));", "t.dropTokens(token.user, null);", 0),
     ("a token is for any purpose", "t.token == token && t.purpose == purpose &&", "t.token == token &&", 0),
     ("tokens never expire", " && now < t.expiresAt) {\n                return", ") {\n                return", 0),
     ("a verification token is good twice", "let used = t.tokens.swapRemove(i);", "let used = OneTimeToken { token: token, user: user, purpose: Purpose.VerifyEmail, email: t.tokens[i].email.clone().mapErr(storeMemory)?, expiresAt: 0 };", 0),
     ("another's address is given away", "if (h != at) {", "if (false) {", 0),
-    ("a new address leaves reset tokens", "t.dropTokens(user, Some(Purpose.ResetPassword));", "", 1),
     ("verifying notes nothing", "t.users[at].emailVerifiedAt = Some(now);\n        return Ok(Verified", "return Ok(Verified", 0),
     ("a reset leaves the epoch", "t.users[at].epoch += 1;", "", 0),
     ("a reset verifies nothing", "if (t.users[at].emailVerifiedAt.isNull()) {", "if (false) {", 0),
     ("a reset moves the first proof", "if (t.users[at].emailVerifiedAt.isNull()) {", "if (true) {", 0),
     ("a reset leaves sessions", "let _ = t.dropSessions(user, null);", "", 2),
-    ("a reset token is good twice", "t.dropTokens(user, Some(Purpose.ResetPassword));", "", 2),
     ("tries are not kept", "Some(i) => { t.tries[i].until = next; }", "Some(i) => {}", 0),
     ("tries are not forgotten", "let _ = t.tries.swapRemove(i);\n                return Ok();", "return Ok();", 0),
     ("events have no limit", "i > 0 && found.length < limit as usize", "i > 0", 0),
     ("events are everybody's", "if (t.events[i].user == Some(user)) {", "if (true) {", 0),
     ("purge takes live sessions", "if (t.sessions[i].liveAt(now)) {\n                i += 1;", "if (false) {\n                i += 1;", 0),
     ("purge leaves tokens", "if (now < t.tokens[i].expiresAt) {", "if (true) {", 0),
-    ("factor: a password is enough", "return if (at.isNull()) Opened.Done else Opened.NeedsCode;", "return Opened.Done;", 0),
+    ("factor: a password is enough", "else if (at.isNull()) Opened.Done else Opened.NeedsCode;", "else Opened.Done;", 0),
     ("factor: a code is good twice", "if (step <= this.factors[i].step) {", "if (step < this.factors[i].step) {", 0),
     ("factor: an older code is good", "if (step <= this.factors[i].step) {", "if (step == this.factors[i].step) {", 0),
     ("factor: a used code is not noted", "this.factors[i].step = step;", "", 0),
@@ -77,19 +82,15 @@ STORE = [
     ("factor: turning it off leaves the recovery codes", "this.dropCodes(user);", "", 0),
     ("factor: everybody's recovery codes end", "if (this.codes[i].user == user) {", "if (true) {", 0),
     ("factor: turning it on leaves the secret to confirm", "this.dropDraft(user);", "", 0),
-    ("factor: a password changes without proof", "let enough = t.prove(user, p);", "let enough = Opened.Done;", 0),
+    ("factor: a password changes without proof", "let enough = t.prove(user, p, Asked.Confirm(user));", "let enough = Opened.Done;", 0),
     ("factor: a session of another is kept", "if (t.sessions[at].user != user) {", "if (false) {", 0),
     ("factor: a password changes and the token stays", "t.renew(at, k);\n            stays = Some(k.next);", "stays = Some(k.token);", 0),
-    ("factor: a session opens without proof", "let enough = t.prove(session.user, proof);", "let enough = Opened.Done;", 0),
-    ("factor: a session is renewed without proof", "let enough = t.prove(t.sessions[i].user, proof);", "let enough = Opened.Done;", 0),
-    ("factor: a new password leaves the link", "t.dropTokens(user, Some(Purpose.SecondFactor));", "", 0),
-    ("factor: a new address leaves the link", "t.dropTokens(user, Some(Purpose.SecondFactor));", "", 1),
-    ("factor: a reset leaves the link", "t.dropTokens(user, Some(Purpose.SecondFactor));", "", 2),
-    ("factor: the link is good twice", "t.dropTokens(user, Some(Purpose.SecondFactor));", "", 3),
+    ("factor: a session opens without proof", "let enough = t.prove(session.user, proof, Asked.LogIn);", "let enough = Opened.Done;", 0),
+    ("factor: a session is renewed without proof", "let enough = t.prove(user, proof, Asked.Confirm(user));", "let enough = Opened.Done;", 0),
     ("factor: any link will do", "t.tokenAt(token, Purpose.SecondFactor, now)", "t.tokenAt(token, Purpose.VerifyEmail, now)", 0),
     ("factor: an old link will do", "t.tokenAt(token, Purpose.SecondFactor, now)", "t.tokenAt(token, Purpose.SecondFactor, 0)", 0),
     ("factor: disabling leaves the secret to confirm", "            t.dropDraft(user);\n", "", 0),
-    ("factor: deleting leaves it", "        let _ = t.dropFactor(user);\n", "", 0),
+    ("factor: deleting leaves it", "        let _ = t.dropFactor(user, null);\n", "", 0),
     ("factor: a second secret is not the one", "        t.dropDraft(user);\n        t.drafts.push", "        t.drafts.push", 0),
     ("factor: a secret can be confirmed for ever", "return Ok(if (now < t.drafts[i].until)", "return Ok(if (true)", 0),
     ("factor: a secret is confirmed too late", " || keep.now >= t.drafts[i].until", "", 0),
@@ -102,10 +103,55 @@ STORE = [
     ("factor: one try too many", "if (t.factors[i].tries >= most) {", "if (t.factors[i].tries > most) {", 0),
     ("factor: tries are not counted", "t.factors[i].tries += 1;", "", 0),
     ("factor: new recovery codes leave the old ones", "t.dropCodes(user);", "", 0),
-    ("factor: recovery codes without it", "if (t.factorAt(user).isNull()) {\n            return Ok(false);", "if (false) {\n            return Ok(false);", 0),
-    ("factor: a new address needs a link", "if (t.factorAt(token.user).isNull()) {", "if (true) {", 0),
+    ("factor: recovery codes without it", "if (!t.protected(user)) {\n            return Ok(false);", "if (false) {\n            return Ok(false);", 0),
+    ("factor: a new address needs a link", "if (!t.protected(token.user)) {", "if (true) {", 0),
     ("factor: purge leaves secrets", "if (now < t.drafts[i].until) {", "if (true) {", 0),
     ("factor: purge takes good secrets", "if (now < t.drafts[i].until) {", "if (false) {", 0),
+    ("passkey: a passkey needs no challenge", "let c = this.challengeAt(p.challenge, asked, p.now) ?? { return Opened.BadPasskey; };", "let c = this.challengeAt(p.challenge, asked, p.now) ?? 0;", 0),
+    ("passkey: any challenge will do", "c.digest == digest && c.asked == asked", "c.digest == digest", 0),
+    ("passkey: challenges have no end", "&& now < c.expiresAt", "", 0),
+    ("passkey: a challenge is good twice", "let _ = this.challenges.swapRemove(c);", "", 0),
+    ("passkey: anybody's passkey is good", "this.passkeys[i].id == passkey && this.passkeys[i].user == user", "this.passkeys[i].id == passkey", 0),
+    ("passkey: a counter may go back", "&& p.counter <= before", "&& false", 0),
+    ("passkey: a counter may stand still", "&& p.counter <= before", "&& p.counter < before", 0),
+    ("passkey: no counter is a copy", "(before != 0 || p.counter != 0) && ", "", 0),
+    ("passkey: a counter may go back to none", "(before != 0 || p.counter != 0)", "p.counter != 0", 0),
+    ("passkey: the counter is not kept", "this.passkeys[i].counter = p.counter;", "", 0),
+    ("passkey: its use is not noted", "this.passkeys[i].usedAt = Some(p.now);", "", 0),
+    ("passkey: a backup is not noted", "this.passkeys[i].backedUp = p.backedUp;", "", 0),
+    ("passkey: the switch lets a password in", "return if (only) Opened.NeedsPasskey else if", "return if", 0),
+    ("passkey: the switch lets a code in", "                if (only) {\n                    return Opened.NeedsPasskey;\n                }\n", "", 0),
+    ("passkey: a login takes a question of another kind", "t.prove(session.user, proof, Asked.LogIn)", "t.prove(session.user, proof, Asked.Confirm(session.user))", 0),
+    ("passkey: disabling leaves challenges", "            t.dropChallenges(user);\n", "", 0),
+    ("passkey: deleting leaves passkeys", "        t.dropPasskeys(user);\n        t.dropChallenges", "        t.dropChallenges", 0),
+    ("passkey: everybody's challenges end", "asked == Asked.Confirm(user) || asked == Asked.Add(user)", "true", 0),
+    ("passkey: everybody's passkeys go", "if (this.passkeys[i].user == user) {", "if (true) {", 0),
+    ("passkey: a reset removes passkeys anyway", "if (dropPasskeys && !t.protected(user)) {", "if (!t.protected(user)) {", 0),
+    ("passkey: a reset never removes passkeys", "if (dropPasskeys && !t.protected(user)) {", "if (false) {", 0),
+    ("passkey: a mailbox removes the passkeys that protect", "if (dropPasskeys && !t.protected(user)) {", "if (dropPasskeys) {", 0),
+    ("passkey: one is added without a session", "if (t.sessions[at].user != user) {\n            return Ok(PasskeyAdded.Refused);", "if (false) {\n            return Ok(PasskeyAdded.Refused);", 0),
+    ("passkey: one is added without a link", "if (!t.protected(user)) {\n            let shown", "if (false) {\n            let shown", 0),
+    ("passkey: who is protected needs a link", "if (!t.protected(user)) {\n            let shown", "if (true) {\n            let shown", 0),
+    ("passkey: one is added with another's link", "if (t.tokens[k].user != user) {\n                return Ok(PasskeyAdded.NeedsLink);", "if (false) {\n                return Ok(PasskeyAdded.NeedsLink);", 0),
+    ("passkey: one is added with another link", "t.tokenAt(shown, Purpose.AddPasskey, now)", "t.tokenAt(shown, Purpose.SecondFactor, now)", 0),
+    ("passkey: two users have one", "t.passkeys[i].credential.view().equals(passkey.credential.view()) || ", "", 0),
+    ("passkey: one too many", "own >= most", "own > most", 0),
+    ("passkey: one is added to any question", "t.challengeAt(challenge, Asked.Add(user), now)", "t.challengeAt(challenge, Asked.Confirm(user), now)", 0),
+    ("passkey: a link adds two", "t.dropTokens(user, Some(Purpose.AddPasskey));", "", 0),
+    ("passkey: a question adds two", "let _ = t.challenges.swapRemove(c);", "", 0),
+    ("passkey: the list is everybody's", "if (p.user == user) {", "if (true) {", 0),
+    ("passkey: the last one goes", "if (own == 1 && t.onlyAt(user).isSome()) {", "if (false) {", 0),
+    ("passkey: the last one always stays", "if (own == 1 && t.onlyAt(user).isSome()) {", "if (own == 1) {", 0),
+    ("passkey: removing one leaves the sessions", "let _ = t.dropSessions(user, keep);\n        return Ok(PasskeyRemoved.Done);", "return Ok(PasskeyRemoved.Done);", 0),
+    ("passkey: the switch without a passkey", "let enough = t.provePasskey(user, proof, Asked.Confirm(user));", "let enough = Opened.Done;", 0),
+    ("passkey: the switch from another's session", "if (t.sessions[at].user != user) {\n            return Ok(Opened.Refused);", "if (false) {\n            return Ok(Opened.Refused);", 0),
+    ("passkey: the switch leaves the sessions", "t.renew(at, keep);\n        let _ = t.dropSessions(user, Some(keep.next));\n        return Ok(Opened.Done);", "t.renew(at, keep);\n        return Ok(Opened.Done);", 0),
+    ("passkey: the switch leaves the old codes", "t.dropCodes(user);\n        for (code in codes) {\n            t.codes.push(RecoveryCode { user: user, code: code }).mapErr(storeMemory)?;\n        }\n        t.renew(at, keep);\n        let _ = t.dropSessions(user, Some(keep.next));\n        return Ok(Opened.Done);", "for (code in codes) {\n            t.codes.push(RecoveryCode { user: user, code: code }).mapErr(storeMemory)?;\n        }\n        t.renew(at, keep);\n        let _ = t.dropSessions(user, Some(keep.next));\n        return Ok(Opened.Done);", 0),
+    ("passkey: the app goes and takes the switch", "if (part != Some(FactorPart.App) && this.dropOnly(user)) {", "if (this.dropOnly(user)) {", 0),
+    ("passkey: a password is let in and the app goes", "if (part != Some(FactorPart.OnlyPasskeys)) {", "if (true) {", 0),
+    ("passkey: codes go though something is on", "if (!this.protected(user)) {\n            this.dropCodes(user);\n        }", "this.dropCodes(user);", 0),
+    ("passkey: purge leaves challenges", "if (now < t.challenges[i].expiresAt) {", "if (true) {", 0),
+    ("passkey: purge takes good challenges", "if (now < t.challenges[i].expiresAt) {", "if (false) {", 0),
     # Those that look in one transaction and act in another: only callers at the same moment can tell.
     ("race: a reset looks, then acts",
      """        var guard = await this.lock()?;
@@ -281,10 +327,48 @@ AUTH = [
     ("auth: every wrong code is told", "if (taken.tries == WRONG_CODES_TOLD) {", "if (true) {", 0),
     ("auth: a right code gives no tries back", "await this.forget(\"code of\", user.email.view());", "", 0),
     ("auth: a recovery code is not told", "if (user.email.clone() is Ok(to)) {", "if (user.email.clone() is Ok(to) && false) {", 0),
-    ("auth: the recovery codes left are not told", "codesLeft: left }", "codesLeft: null }", 0),
+    ("auth: the recovery codes left are not told", "codesLeft: left,", "codesLeft: null,", 0),
     ("auth: the log is empty", "let _ = await this.accounts.record(event);", "", 0),
+    ("auth: passkey: a passkey's owner is not looked at", "if (says != Some(passkey.user) || (owner.isSome() && owner != Some(passkey.user))) {", "if (false) {", 0),
+    ("auth: passkey: a login takes a passkey that names nobody", "let says = given.user ?? owner;", "let says = if (given.user.isSome()) given.user else Some(passkey.user);", 0),
+    # Without " || (owner.isSome() && …)" there, the store still refuses another's passkey: the conformance suite sees to it.
+    ("auth: passkey: no signature is looked at", " || !on.reader.signed(passkey.key.view(), borrow given)", "", 0),
+    ("auth: passkey: a passkey may become another kind", "given.synced != passkey.synced || ", "", 0),
+    ("auth: passkey: refused answers are not noted", "            await this.note(EventKind.PasskeyRefused, owner, client, now);\n", "", 0),
+    ("auth: passkey: a copy is not told of", "await this.tellOf(MailKind.PasskeyCopied, user.email.view(), Some(own[i].name.view()))?;", "", 0),
+    ("auth: passkey: a copy floods the mailbox", "if (await this.tryKey(\"copied passkey of\", user.email.view(), this.settings.mailsByAccount, now)? > 0) {", "if (false) {", 0),
+    ("auth: passkey: questions have no limit", "return Ok(PasskeyResult.Wait(wait));", "", 0),
+    ("auth: passkey: answers have no limit", "            return Ok(LoginResult.Wait(wait));\n        }\n        let shown = match (await this.shown(answer, null", "        }\n        let shown = match (await this.shown(answer, null", 0),
+    ("auth: passkey: a question has no end", "expiresAt: until };\n        (await", "expiresAt: 9000000000000000 };\n        (await", 0),
+    ("auth: passkey: a question for a login says who", "this.question(Asked.LogIn, null, now)", "this.question(Asked.LogIn, Some(Id.fromU64(1)), now)", 0),
+    ("auth: passkey: adding needs no recent login", "        if (!this.isRecent(borrow session)) {\n            return Ok(PasskeyResult.LoginAgain);\n        }\n        let called", "        let called", 0),
+    ("auth: passkey: beginning needs no recent login", "        if (!this.isRecent(borrow session)) {\n            return Ok(PasskeyResult.LoginAgain);\n        }\n        let wait", "        let wait", 0),
+    ("auth: passkey: removing needs no recent login", "        if (!this.isRecent(borrow session)) {\n            return Ok(PasskeyResult.LoginAgain);\n        }\n        let own", "        let own", 0),
+    ("auth: passkey: beginning needs no link", "if ((await this.accounts.secondFactor(session.user)).mapErr(stored)?.isNull()) {\n            let digest", "if (false) {\n            let digest", 0),
+    ("auth: passkey: beginning takes another's link", "if (owner != Some(session.user)) {\n                return Ok(PasskeyResult", "if (owner.isNull()) {\n                return Ok(PasskeyResult", 0),
+    ("auth: passkey: adding is not told", "await this.tellUserOf(MailKind.PasskeyAdded, session.user, passkey.name.view())?;", "", 0),
+    ("auth: passkey: adding is not noted", "await this.note(EventKind.PasskeyAdded, Some(session.user), client, now);", "", 0),
+    ("auth: passkey: removing is not told", "await this.tellUserOf(MailKind.PasskeyRemoved, session.user, own[i].name.view())?;", "", 0),
+    ("auth: passkey: the switch is not told of", "await this.tellUser(MailKind.OnlyPasskeysOn, session.user)?;", "", 0),
+    ("auth: passkey: the switch goes and nobody is told", "await this.tellUser(MailKind.OnlyPasskeysOff, session.user)?;", "", 0),
+    ("auth: passkey: the switch is not noted", "await this.note(EventKind.OnlyPasskeysOn, Some(session.user), client, now);", "", 0),
+    ("auth: passkey: the app goes and takes the switch", "dropSecondFactor(session.user, Some(FactorPart.App))", "dropSecondFactor(session.user, null)", 0),
+    ("auth: passkey: a reset removes passkeys unasked", "hash.view(), dropPasskeys, ", "hash.view(), true, ", 0),
+    ("auth: passkey: a name may break a line", "if (b < ' ' || b == 127) {", "if (false) {", 0),
 ]
 
+SITES = [
+    ("site: http is good anywhere", "(!secure && host != \"localhost\" && !host.endsWith(\".localhost\"))", "false", 0),
+    ("site: a number is a name", "return letters && last != '.';", "return last != '.';", 0),
+    ("site: a domain that ends alike", "if (host.bytes()[host.length - bound.length - 1] != '.') {", "if (false) {", 0),
+    ("site: a domain of nobody's", "(bound.indexOf(\".\").isNull() && bound != \"localhost\")", "false", 0),
+    ("site: the usual port", "|| port == usual ", "", 0),
+    ("site: any other domain", " || !host.endsWith(bound)", "", 0),
+]
+TEXTS = [
+    ("base64url: bits that say nothing", "if (bits >= 6 || held != 0) {", "if (bits >= 6) {", 0),
+    ("base64url: a letter too many", "if (bits >= 6 || held != 0) {", "if (held != 0) {", 0),
+]
 TOTP = [
     ("totp: codes of the present only", "for (step in present - 1..present + 2) {", "for (step in present..present + 1) {", 0),
     ("totp: codes of five steps", "for (step in present - 1..present + 2) {", "for (step in present - 2..present + 3) {", 0),
@@ -347,41 +431,45 @@ SQLITE_ACCOUNTS = [
     ("sqlite: an address changes with an old link", "tokenOwner(c, shown, Purpose.ChangeEmail, now)", "tokenOwner(c, shown, Purpose.ChangeEmail, 0)", 0),
     ("sqlite: an address changes with another's link", "now)? != Some(t.user)) {", "now)?.isNull()) {", 0),
     ("sqlite: disabling leaves the link to change the address", "dropToken(c, user, Purpose.ChangeEmail)?;", "", 0),
-    ("sqlite: setPassword leaves the link to change the address", "dropToken(c, user, Purpose.ChangeEmail)?;", "", 1),
-    ("sqlite: a new address leaves the link to change it", "dropToken(c, user, Purpose.ChangeEmail)?;", "", 2),
-    ("sqlite: a reset leaves the link to change the address", "dropToken(c, user, Purpose.ChangeEmail)?;", "", 3),
     ("sqlite: an old token stays", "dropToken(c, t.user, t.purpose)?;", "", 0),
     ("sqlite: a token is good for anything", "AND purpose = ?2 AND ?3 < expires_at", "AND ?2 = ?2 AND ?3 < expires_at", 0),
     ("sqlite: a token is good for ever", "AND purpose = ?2 AND ?3 < expires_at", "AND purpose = ?2 AND ?3 = ?3", 0),
     ("sqlite: verifying does not use the token", "dropToken(c, user, Purpose.VerifyEmail)?;", "", 0),
     ("sqlite: verifying takes an address", "if (holder.id != user) {", "if (false) {", 0),
-    ("sqlite: a new address leaves reset tokens", "dropToken(c, user, Purpose.ResetPassword)?;", "", 1),
     ("sqlite: resetting leaves the epoch", "password_hash = ?2, epoch = epoch + 1,", "password_hash = ?2,", 0),
     ("sqlite: resetting verifies again", "coalesce(email_verified_at, ?3)", "?3", 0),
     ("sqlite: resetting leaves sessions", "let _ = dropSessions(c, user, null)?;", "", 2),
-    ("sqlite: resetting does not use the token", "dropToken(c, user, Purpose.ResetPassword)?;", "", 2),
     ("sqlite: a try is not counted", "DO UPDATE SET until = excluded.until", "DO UPDATE SET until = until", 0),
     ("sqlite: purge leaves idle sessions", "WHERE idle_until <= ?1 OR expires_at <= ?1", "WHERE expires_at <= ?1", 0),
     ("sqlite: purge leaves old sessions", "WHERE idle_until <= ?1 OR expires_at <= ?1", "WHERE idle_until <= ?1", 0),
     ("sqlite: purge takes live tokens", "ceeauth_tokens WHERE expires_at <= ?1", "ceeauth_tokens WHERE ?1 = ?1", 0),
     ("sqlite: purge takes live invitations", "ceeauth_invitations WHERE expires_at <= ?1", "ceeauth_invitations WHERE ?1 = ?1", 0),
     ("sqlite: purge takes live throttles", "ceeauth_throttles WHERE until <= ?1", "ceeauth_throttles WHERE ?1 = ?1", 0),
-    ("sqlite: factor: a password changes without proof", "let enough = prove(c, user, p)?;", "let enough = Opened.Done;", 0),
+    ("sqlite: factor: a password changes without proof", "let enough = prove(c, user, p, Asked.Confirm(user))?;", "let enough = Opened.Done;", 0),
     ("sqlite: factor: a session of another is kept", "if (s.user != user) {", "if (false) {", 0),
-    ("sqlite: factor: a session opens without proof", "let enough = prove(c, s.user, proof)?;", "let enough = Opened.Done;", 0),
+    ("sqlite: factor: a session opens without proof", "let enough = prove(c, s.user, proof, Asked.LogIn)?;", "let enough = Opened.Done;", 0),
     ("sqlite: factor: disabling leaves the link", "dropToken(c, user, Purpose.SecondFactor)?;", "", 0),
-    ("sqlite: factor: a new password leaves the link", "dropToken(c, user, Purpose.SecondFactor)?;", "", 1),
-    ("sqlite: factor: a new address leaves the link", "dropToken(c, user, Purpose.SecondFactor)?;", "", 2),
-    ("sqlite: factor: a reset leaves the link", "dropToken(c, user, Purpose.SecondFactor)?;", "", 3),
     ("sqlite: factor: disabling leaves the secret to confirm", "dropDraft(c, user)?;", "", 0),
-    ("sqlite: factor: deleting leaves it", "let _ = dropSecondFactor(c, user)?;", "", 0),
+    ("sqlite: factor: deleting leaves it", "let _ = dropSecondFactor(c, user, null)?;", "", 0),
     ("sqlite: factor: a new address needs a link", "if (secondFactor(c, t.user)?.isNull()) {", "if (true) {", 0),
     ("sqlite: purge takes good secrets", "drafts WHERE until <= ?1", "drafts WHERE ?1 = ?1", 0),
     ("sqlite: purge leaves secrets", "drafts WHERE until <= ?1", "drafts WHERE until < 0 AND ?1 = ?1", 0),
+    ("sqlite: a new address leaves the links", "dropLinks(c, user)?;", "", 1),
+    ("sqlite: a reset leaves the links", "dropLinks(c, user)?;", "", 2),
+    ("sqlite: links to add a passkey are left", "return dropToken(c, user, Purpose.AddPasskey);", "return Ok();", 0),
+    ("sqlite: passkey: a login takes a question of another kind", "prove(c, s.user, proof, Asked.LogIn)?", "prove(c, s.user, proof, Asked.Confirm(s.user))?", 0),
+    ("sqlite: passkey: disabling leaves challenges", "dropChallenges(c, user)?;", "", 0),
+    ("sqlite: passkey: deleting leaves passkeys", "dropPasskeys(c, user)?;", "", 0),
+    ("sqlite: passkey: deleting leaves challenges", "dropChallenges(c, user)?;", "", 1),
+    ("sqlite: passkey: a reset removes passkeys anyway", "if (dropsPasskeys && ", "if (", 0),
+    ("sqlite: passkey: a reset never removes passkeys", "if (dropsPasskeys && secondFactor(c, user)?.isNull()) {", "if (false) {", 0),
+    ("sqlite: passkey: a mailbox removes the passkeys that protect", "if (dropsPasskeys && secondFactor(c, user)?.isNull()) {", "if (dropsPasskeys) {", 0),
+    ("sqlite: passkey: purge leaves challenges", "ceeauth_challenges WHERE expires_at <= ?1", "ceeauth_challenges WHERE expires_at < 0 AND ?1 = ?1", 0),
+    ("sqlite: passkey: purge takes good challenges", "ceeauth_challenges WHERE expires_at <= ?1", "ceeauth_challenges WHERE ?1 = ?1", 0),
 ]
 SQLITE_FACTORS = [
     ("sqlite: renewing leaves authenticatedAt", "SET token = ?2, authenticated_at = ?3 WHERE", "SET token = ?2 WHERE", 0),
-    ("sqlite: factor: a password is enough", "Opened.Done else Opened.NeedsCode", "Opened.Done else Opened.Done", 0),
+    ("sqlite: factor: a password is enough", "Opened.NeedsPasskey else Opened.NeedsCode", "Opened.NeedsPasskey else Opened.Done", 0),
     ("sqlite: factor: a code is good twice", "AND step < ?2", "AND step <= ?2", 0),
     ("sqlite: factor: an older code is good", "AND step < ?2", "AND step <> ?2", 0),
     ("sqlite: factor: everybody's codes are used", "WHERE user_id = ?1 AND step < ?2", "WHERE ?1 = ?1 AND step < ?2", 0),
@@ -389,7 +477,7 @@ SQLITE_FACTORS = [
     ("sqlite: factor: a right code gives no tries back", "SET step = ?2, tries = 0", "SET step = ?2", 0),
     ("sqlite: factor: anybody's recovery code is good", "WHERE user_id = ?1 AND code = ?2", "WHERE ?1 = ?1 AND code = ?2", 0),
     ("sqlite: factor: any recovery code is good", "WHERE user_id = ?1 AND code = ?2", "WHERE user_id = ?1 AND ?2 = ?2", 0),
-    ("sqlite: factor: a session is renewed without proof", "let enough = prove(c, s.user, proof)?;", "let enough = Opened.Done;", 0),
+    ("sqlite: factor: a session is renewed without proof", "let enough = prove(c, s.user, proof, Asked.Confirm(s.user))?;", "let enough = Opened.Done;", 0),
     ("sqlite: factor: turning it on from another's session", "WHERE token = ?1 AND user_id = ?4", "WHERE token = ?1 AND ?4 = ?4", 0),
     ("sqlite: factor: turning it on from a dead session", " AND ?3 < idle_until AND ?3 < expires_at", "", 0),
     ("sqlite: factor: turning it off leaves the recovery codes", "dropCodes(c, user)?;", "", 0),
@@ -409,6 +497,53 @@ SQLITE_FACTORS = [
     ("sqlite: factor: tries are not counted", "SET tries = tries + 1", "SET tries = tries", 0),
     ("sqlite: factor: new recovery codes leave the old ones", "dropCodes(c, user)?;", "", 1),
     ("sqlite: factor: recovery codes without it", "if (secondFactor(c, user)?.isNull()) {", "if (false) {", 0),
+    ("sqlite: passkey: the switch lets a password in", "if (f.onlyPasskeys.isSome()) Opened.NeedsPasskey else Opened.NeedsCode", "Opened.NeedsCode", 0),
+    ("sqlite: passkey: the switch lets a code in", "if (secondFactor(c, user)? is Some(f) && f.onlyPasskeys.isSome()) {", "if (false) {", 0),
+    ("sqlite: passkey: the app goes and takes the switch", "if (part != Some(FactorPart.App) && dropOnly(c, user)?) {", "if (dropOnly(c, user)?) {", 0),
+    ("sqlite: passkey: a password is let in and the app goes", "if (part != Some(FactorPart.OnlyPasskeys)) {", "if (true) {", 0),
+    ("sqlite: passkey: codes go though something is on", "if (secondFactor(c, user)?.isNull()) {\n        dropCodes(c, user)?;\n    }", "dropCodes(c, user)?;", 0),
+]
+SQLITE_PASSKEYS = [
+    ("sqlite: passkey: a passkey needs no challenge", "if (!challengeIs(c, p.challenge, asked, p.now)?) {", "if (false) {", 0),
+    ("sqlite: passkey: any challenge will do", "integerAt(borrow r, 0)? == askedNumber(asked) && maybeIdAt(borrow r, 1)? == askedUser(asked)", "true", 0),
+    ("sqlite: passkey: a question for one thing does for another", "integerAt(borrow r, 0)? == askedNumber(asked) && ", "", 0),
+    ("sqlite: passkey: a question for one user does for another", " && maybeIdAt(borrow r, 1)? == askedUser(asked)", "", 0),
+    ("sqlite: passkey: challenges have no end", "WHERE digest = ?1 AND ?2 < expires_at", "WHERE digest = ?1 AND ?2 = ?2", 0),
+    ("sqlite: passkey: a challenge is good twice", "dropChallenge(c, p.challenge)?;", "", 0),
+    ("sqlite: passkey: anybody's passkey is good", "SELECT counter FROM ceeauth_passkeys WHERE id = ?1 AND user_id = ?2", "SELECT counter FROM ceeauth_passkeys WHERE id = ?1 AND ?2 = ?2", 0),
+    ("sqlite: passkey: a counter may go back", "&& counter <= before", "&& false", 0),
+    ("sqlite: passkey: a counter may stand still", "&& counter <= before", "&& counter < before", 0),
+    ("sqlite: passkey: no counter is a copy", "(before != 0 || counter != 0) && ", "", 0),
+    ("sqlite: passkey: a counter may go back to none", "(before != 0 || counter != 0)", "counter != 0", 0),
+    ("sqlite: passkey: the counter is not kept", "SET counter = ?2,", "SET counter = counter + 0 * ?2,", 0),
+    ("sqlite: passkey: everybody's counter changes", "used_at = ?4 WHERE id = ?1", "used_at = ?4 WHERE ?1 = ?1", 0),
+    ("sqlite: passkey: everybody's challenges end", "FROM ceeauth_challenges WHERE user_id = ?1", "FROM ceeauth_challenges WHERE ?1 = ?1", 0),
+    ("sqlite: passkey: everybody's passkeys go", "DELETE FROM ceeauth_passkeys WHERE user_id = ?1", "DELETE FROM ceeauth_passkeys WHERE ?1 = ?1", 0),
+    ("sqlite: passkey: everybody's switch goes", "DELETE FROM ceeauth_only_passkeys WHERE user_id = ?1", "DELETE FROM ceeauth_only_passkeys WHERE ?1 = ?1", 0),
+    ("sqlite: passkey: everybody's are counted", "SELECT count(*) FROM ceeauth_passkeys WHERE user_id = ?1", "SELECT count(*) FROM ceeauth_passkeys WHERE ?1 = ?1", 0),
+    ("sqlite: passkey: one is added without a session", "if (s.user != user) {\n        return Ok(PasskeyAdded.Refused);", "if (false) {\n        return Ok(PasskeyAdded.Refused);", 0),
+    ("sqlite: passkey: one is added without a link", "if (secondFactor(c, user)?.isNull()) {", "if (false) {", 0),
+    ("sqlite: passkey: who is protected needs a link", "if (secondFactor(c, user)?.isNull()) {", "if (true) {", 0),
+    ("sqlite: passkey: one is added with another link", "tokenOwner(c, shown, Purpose.AddPasskey, now)?", "tokenOwner(c, shown, Purpose.SecondFactor, now)?", 0),
+    ("sqlite: passkey: one is added with another's link", "? != Some(user)) {", "?.isNull()) {", 0),
+    ("sqlite: passkey: two users have one", "if (taken.isSome()) {", "if (false) {", 0),
+    ("sqlite: passkey: one too many", ">= most as i64", "> most as i64", 0),
+    ("sqlite: passkey: one is added to any question", "challengeIs(c, challenge, Asked.Add(user), now)?", "challengeIs(c, challenge, Asked.Confirm(user), now)?", 0),
+    ("sqlite: passkey: a link adds two", "dropToken(c, user, Purpose.AddPasskey)?;", "", 0),
+    ("sqlite: passkey: a question adds two", "dropChallenge(c, challenge)?;", "", 0),
+    ("sqlite: passkey: the list is everybody's", "WHERE user_id = ?1 ORDER BY created_at, id", "WHERE ?1 = ?1 ORDER BY created_at, id", 0),
+    ("sqlite: passkey: the list has the newest first", "ORDER BY created_at, id", "ORDER BY created_at DESC, id", 0),
+    ("sqlite: passkey: the list is in no order", "ORDER BY created_at, id", "ORDER BY created_at, id DESC", 0),
+    ("sqlite: passkey: anybody removes it", "SELECT 1 FROM ceeauth_passkeys WHERE id = ?1 AND user_id = ?2", "SELECT 1 FROM ceeauth_passkeys WHERE id = ?1 AND ?2 = ?2", 0),
+    ("sqlite: passkey: the last one goes", " && passkeysHad(c, user)? == 1) {", " && false) {", 0),
+    ("sqlite: passkey: the last one always stays", "secondFactor(c, user)? is Some(f) && f.onlyPasskeys.isSome() && ", "", 0),
+    ("sqlite: passkey: removing one leaves the sessions", "let _ = dropSessions(c, user, keep)?;", "", 0),
+    ("sqlite: passkey: the switch without a passkey", "let enough = provePasskey(c, user, proof, Asked.Confirm(user))?;", "let enough = Opened.Done;", 0),
+    ("sqlite: passkey: the switch from another's session", "if (s.user != user) {\n        return Ok(Opened.Refused);", "if (false) {\n        return Ok(Opened.Refused);", 0),
+    ("sqlite: passkey: the switch leaves the sessions", "let _ = dropSessions(c, user, Some(keep.next))?;", "", 0),
+    ("sqlite: passkey: the switch leaves the token", "let _ = renew(c, user, keep)?;\n    let _ = dropSessions(c, user, Some(keep.next))?;", "let _ = dropSessions(c, user, Some(keep.token))?;", 0),
+    ("sqlite: passkey: the switch leaves the old codes", "dropCodes(c, user)?;", "", 0),
+    ("sqlite: passkey: the switch gives no codes", "putCodes(c, user, codes)?;", "", 0),
 ]
 SQLITE_ORGANIZATIONS = [
     ("sqlite: a page begins with the last", "AND user_id > ?2 ORDER BY", "AND user_id >= ?2 ORDER BY", 0),
@@ -467,7 +602,8 @@ def for_postgres(mutations, others):
     def sql(t):
         t = re.sub(r"\?(\d)", r"$\1", t)
         return re.sub(r"(?<![\w.])(dropSessions|dropTokens?|dropInvitationsBy|dropInvitation|ownedWithout|enabled|may|"
-                      r"prove|secondFactor|dropSecondFactor|dropDraft|dropCodes)\(c,",
+                      r"prove|provePasskey|challengeIs|passkeysHad|liveSession|tokenOwner|renew|putCodes|dropLinks|"
+                      r"dropPasskeys|dropChallenges?|dropOnly|dropApp|secondFactor|dropSecondFactor|dropDraft|dropCodes)\(c,",
                       r"await \1(c,", t)
     out = []
     for name, old, new, nth in mutations:
@@ -488,6 +624,8 @@ POSTGRES_ACCOUNTS = for_postgres(SQLITE_ACCOUNTS, {
     **{f"purge {what}": None for what in ("leaves idle sessions", "leaves old sessions", "takes live tokens",
                                           "takes live invitations", "takes live throttles", "takes good secrets",
                                           "leaves secrets")},
+    "passkey: purge leaves challenges": None,
+    "passkey: purge takes good challenges": None,
 }) + [
     ("postgres: a try that others took is taken", "WHERE key = $1 AND until = $2", "WHERE key = $1 AND $2 = $2", 0),
 ]
@@ -501,6 +639,20 @@ POSTGRES_FACTORS = for_postgres(SQLITE_FACTORS, {
     "factor: turning it off is everybody's": ('ceeauth_second_factors WHERE user_id = $1", Args', 'ceeauth_second_factors WHERE $1::uuid = $1", Args'),
     "factor: a secret can be confirmed for ever": ("WHERE user_id = $1 AND $2 < until", "WHERE user_id = $1 AND $2::bigint = $2"),
     "factor: tries have no end": ("AND tries < $2", "AND $2::bigint = $2"),
+})
+POSTGRES_PASSKEYS = for_postgres(SQLITE_PASSKEYS, {
+    "passkey: any challenge will do": ("integerAt(borrow r, 0, 0)? == askedNumber(asked) && maybeIdAt(borrow r, 0, 1)? == askedUser(asked)", "true"),
+    "passkey: a question for one thing does for another": ("integerAt(borrow r, 0, 0)? == askedNumber(asked) && ", ""),
+    "passkey: a question for one user does for another": (" && maybeIdAt(borrow r, 0, 1)? == askedUser(asked)", ""),
+    "passkey: challenges have no end": ("WHERE digest = $1 AND $2 < expires_at", "WHERE digest = $1 AND $2::bigint = $2"),
+    "passkey: anybody's passkey is good": ("WHERE id = $1 AND user_id = $2", "WHERE id = $1 AND $2::uuid = $2"),
+    "passkey: everybody's counter changes": ("used_at = $4 WHERE id = $1", "used_at = $4 WHERE $1::uuid = $1"),
+    "passkey: everybody's challenges end": ("FROM ceeauth_challenges WHERE user_id = $1", "FROM ceeauth_challenges WHERE $1::uuid = $1"),
+    "passkey: everybody's passkeys go": ("DELETE FROM ceeauth_passkeys WHERE user_id = $1", "DELETE FROM ceeauth_passkeys WHERE $1::uuid = $1"),
+    "passkey: everybody's switch goes": ("DELETE FROM ceeauth_only_passkeys WHERE user_id = $1", "DELETE FROM ceeauth_only_passkeys WHERE $1::uuid = $1"),
+    "passkey: everybody's are counted": ("SELECT count(*) FROM ceeauth_passkeys WHERE user_id = $1", "SELECT count(*) FROM ceeauth_passkeys WHERE $1::uuid = $1"),
+    "passkey: the list is everybody's": ("WHERE user_id = $1 ORDER BY created_at, id", "WHERE $1::uuid = $1 ORDER BY created_at, id"),
+    "passkey: anybody removes it": ("SELECT 1 FROM ceeauth_passkeys WHERE id = $1 AND user_id = $2", "SELECT 1 FROM ceeauth_passkeys WHERE id = $1 AND $2::uuid = $2"),
 })
 POSTGRES_ORGANIZATIONS = for_postgres(SQLITE_ORGANIZATIONS, {
     "a page begins with the last": ("user_id > $2::uuid)", "user_id >= $2::uuid)"),
@@ -525,6 +677,8 @@ POSTGRES_STORE = [(name.replace("purgeEvents takes one too many", "purgeEvents t
     ("postgres: purge takes live invitations", "ceeauth_invitations WHERE expires_at <= $1", "ceeauth_invitations WHERE $1 = $1", 0),
     ("postgres: purge takes good secrets", "drafts WHERE until <= $1", "drafts WHERE $1 = $1", 0),
     ("postgres: purge leaves secrets", "drafts WHERE until <= $1", "drafts WHERE until < 0 AND $1 = $1", 0),
+    ("postgres: passkey: purge leaves challenges", "challenges WHERE expires_at <= $1", "challenges WHERE expires_at < 0 AND $1 = $1", 0),
+    ("postgres: passkey: purge takes good challenges", "challenges WHERE expires_at <= $1", "challenges WHERE $1 = $1", 0),
     ("postgres: purge takes live throttles", "ceeauth_throttles WHERE until <= $1", "ceeauth_throttles WHERE $1 = $1", 0),
 ]
 POSTGRES_RUN = [
@@ -552,6 +706,7 @@ POSTGRES_SCHEMA = [
 HTTP_SITE = [
     ("http: any http origin is good", "if (!secure && !isLocal(place)) {", "if (false) {", 0),
     ("http: localhost.example.org is local", "(place.startsWith(host) && place.byteAt(host.length) == 58)", "place.startsWith(host)", 0),
+    ("http: passkey: passkeys of another origin", "if (auth.passkeySite() is Some(on) && on.origin != origin) {", "if (false) {", 0),
     ("http: the usual port in an origin", " || text == usual) {", ") {", 0),
     ("http: a client behind a proxy is the proxy", "if (this.proxied) ClientAddress.behindProxy(peer, request) else peer", "peer", 0),
     ("http: any client says who it is", "if (this.proxied) ClientAddress.behindProxy(peer, request) else peer", "ClientAddress.behindProxy(peer, request)", 0),
@@ -598,9 +753,87 @@ HTTP_ROUTES = [
     ("http: a refused code looks like a login", "await stopped(exchange, 403, borrow r)", "await stopped(exchange, 401, borrow r)", 0),
     ("http: recovery codes come without the new cookie", "this.site.admit(exchange, borrow done.login)?;", "", 0),
 ]
+HTTP_ROUTES += [
+    ("http: passkey: an answer of 8 KiB", "const ANSWER_MOST: usize = 16384;", "const ANSWER_MOST: usize = 8192;", 0),
+    ("http: passkey: an answer of any length", "const ANSWER_MOST: usize = 16384;", "const ANSWER_MOST: usize = 1048576;", 0),
+    ("http: passkey: every body is long", "_ => BODY_MOST,", "_ => ANSWER_MOST,", 0),
+    ("http: passkey: a login leaves the session before", "Ok(LoginResult.Done(login)) => {\n                await this.leave();", "Ok(LoginResult.Done(login)) => {", 1),
+    ("http: passkey: a device need not be unlocked", 'w.key("userVerification")?;\n    w.string("required")?;', 'w.key("userVerification")?;\n    w.string("preferred")?;', 0),
+    ("http: passkey: a new one need not be unlocked", 'w.key("userVerification")?;\n    w.string("required")?;', 'w.key("userVerification")?;\n    w.string("preferred")?;', 1),
+    ("http: passkey: a new one need not say whose it is", 'w.key("residentKey")?;\n    w.string("required")?;', 'w.key("residentKey")?;\n    w.string("preferred")?;', 0),
+    ("http: passkey: the passkeys there are not named", 'w.key("excludeCredentials")?;\n    listKnown(w, q.known.view())?;', 'w.key("excludeCredentials")?;\n    listKnown(w, q.known.view()[0..0])?;', 0),
+    ("http: passkey: the user's passkeys are not named", 'w.key("allowCredentials")?;\n    listKnown(w, q.known.view())?;', 'w.key("allowCredentials")?;\n    listKnown(w, q.known.view()[0..0])?;', 0),
+    ("http: passkey: a question for an hour", "let left = q.expiresAt - Clock.unixMillis();", "let left = 3600000i64;", 0),
+    ("http: passkey: the switch is not told of", "Ok(FactorResult.Done(f)) => f.onlyPasskeys.isSome(),", "Ok(FactorResult.Done(f)) => false,", 0),
+    ("http: passkey: the last one is refused as unknown", '"last-passkey"', '"not-found"', 0),
+]
 HTTP_PICTURE = [
     ("http: a picture without a margin", "const QUIET: usize = 4;", "const QUIET: usize = 0;", 0),
     ("http: a picture with a row left out", "for (y in 0..code.size) {", "for (y in 1..code.size) {", 0),
+]
+CBOR = [
+    ("reader: a longer form is taken", "if (value < least) null else Some(", "if (false) null else Some(", 0),
+    ("reader: a simple value in a longer form", "if (small == 24 && value < 32) null else", "if (false) null else", 0),
+    ("reader: a map has any length", "if (h.value > ENTRIES) {", "if (h.value > 65) {", 0),
+    ("reader: a key may be there twice", "if (this.bytes[from[k]..until[k]].equals(this.bytes[from[i]..until[i]])) {", "if (false) {", 0),
+    ("reader: a tag is skipped", "if (h.major == 6 || deeper == 0) {", "if (deeper == 0) {", 0),
+    ("reader: a text of any bytes", "return StringView.fromUtf8(text).isSome();", "return text.length < 1000000;", 0),
+    ("reader: a text is a string of bytes", "if (h.major == 2) this.take(h.value) else null", "if (h.major == 2 || h.major == 3) this.take(h.value) else null", 0),
+    ("reader: a value nests a level less", "const DEEPEST: u32 = 8;", "const DEEPEST: u32 = 7;", 0),
+    ("reader: a value nests a level more", "const DEEPEST: u32 = 8;", "const DEEPEST: u32 = 9;", 0),
+    ("reader: a map has 63 entries", "const ENTRIES: u64 = 64;", "const ENTRIES: u64 = 63;", 0),
+]
+KEYS = [
+    ("reader: a key's kind may be there twice", "if (kind.isSome()) {", "if (false) {", 0),
+    ("reader: a key's algorithm may be there twice", "if (algorithm.isSome()) {", "if (false) {", 0),
+    ("reader: a key's curve may be there twice", "if (curve.isSome() || first.isSome()) {", "if (false) {", 0),
+    ("reader: a key's x may be there twice", "if (second.isSome()) {", "if (false) {", 0),
+    ("reader: a key's y may be there twice", "if (third.isSome()) {", "if (false) {", 0),
+    ("reader: P-256 of any kind", "if (shape != 2 || curve != Some(1) || ", "if (curve != Some(1) || ", 0),
+    ("reader: P-256 on any curve", "if (shape != 2 || curve != Some(1) || ", "if (shape != 2 || ", 0),
+    ("reader: P-256 off the curve", " || pointOf(x, y).isNull()) {", ") {", 0),
+    ("reader: Ed25519 of any kind", "if (shape != 1 || curve != Some(6) || ", "if (curve != Some(6) || ", 0),
+    ("reader: Ed25519 on any curve", "if (shape != 1 || curve != Some(6) || ", "if (shape != 1 || ", 0),
+    ("reader: Ed25519 with a y", "curve != Some(6) || third.isSome() || ", "curve != Some(6) || ", 0),
+    ("reader: Ed25519 of any length", " || x.length != 32) {\n                    return null;\n                }\n                return Some(Key.Ed25519(x));", ") {\n                    return null;\n                }\n                return Some(Key.Ed25519(x));", 0),
+    ("reader: RSA with a third number", "if (shape != 3 || third.isSome() || ", "if (shape != 3 || ", 0),
+    ("reader: RSA of any numbers", " || RsaPublicKey.fromComponents(modulus, x).isNull()) {", ") {", 0),
+    ("reader: every signature of P-256 is right", "return key.verifyDer(Sha256.of(message)[..], signature);", "return true;", 0),
+    ("reader: every signature of Ed25519 is right", "return Ed25519.verify(x, message, signature);", "return true;", 0),
+    ("reader: every signature of RSA is right", "return key.verifyPkcs1(RsaHash.Sha256, Sha256.of(message)[..], signature);", "return true;", 0),
+]
+READER = [
+    ("reader: a new passkey has any name", "if (!fresh.name.equals(id.view())) {", "if (false) {", 0),
+    ("reader: a login is taken for a new passkey", '"webauthn.create", site', '"webauthn.get", site', 0),
+    ("reader: what was done is not looked at", '!is(borrow doc, "type", what) || ', "", 0),
+    ("reader: any page may ask", ' || !is(borrow doc, "origin", origin)', "", 0),
+    ("reader: a page in a frame may ask", ' || doc.get("topOrigin").isSome()', "", 0),
+    ("reader: a page across sites may ask", "crosses.asBool() != Some(false)", "crosses.asBool().isNull()", 0),
+    ("reader: whether it crosses is any value", "crosses.asBool() != Some(false)", "crosses.asBool() == Some(true)", 0),
+    ("reader: a challenge of any length", "if (challenge.length == 32) Some(", "if (challenge.length < 1000) Some(", 0),
+    ("reader: a handle of any length", "if (handle.length != 16) {", "if (handle.length < 16) {", 0),
+    ("reader: a login may have a key in it", "if (data.fresh.isSome()) {", "if (false) {", 0),
+    ("reader: what the page says is not signed", "signed.extend(Sha256.of(client.view())[..])?;", "", 0),
+    ("reader: a stored key with something after it", "return from.atEnd() && known.verify(", "return known.verify(", 0),
+    ("reader: an answer of any length", "if (text.length > LONGEST) {", "if (false) {", 0),
+    ("reader: an answer nests deeper", "options.maxDepth = 8;", "options.maxDepth = 64;", 0),
+    ("reader: a name twice in an answer", "options.rejectDuplicateKeys = true;", "options.rejectDuplicateKeys = false;", 0),
+    ("reader: a credential of any type", 'if (!is(doc, "type", "public-key")) {', "if (false) {", 0),
+    ("reader: a passkey without a name", "if (id.length == 0 || ", "if (", 0),
+    ("reader: a name of any length", " || id.length > NAME_MOST", "", 0),
+    ("reader: two names of a passkey differ", " || !raw.view().equals(id.view())", "", 0),
+    ("reader: the mark is read", "if (marked) client[3..client.length] else client", "client", 0),
+    ("reader: something after the attestation", "if (!whole.skip(DEEPEST) || !whole.atEnd()) {", "if (!whole.skip(DEEPEST)) {", 0),
+    ("reader: an attestation is not read as a whole", "if (!whole.skip(DEEPEST) || !whole.atEnd()) {", "if (false) {", 0),
+    ("reader: a passkey of any site", " || !bytes[0..32].equals(Sha256.of(site.bytes())[..])", "", 0),
+    ("reader: nobody touched the device", "if (!bit(flags, 1) || ", "if (", 0),
+    ("reader: nobody unlocked the device", " || !bit(flags, 4)", "", 0),
+    ("reader: a backup of what has none", " || (bit(flags, 16) && !bit(flags, 8))", "", 0),
+    ("reader: something after what the device says", "if (!from.atEnd()) {\n            return null;\n        }\n        return Some(Device", "return Some(Device", 0),
+    ("reader: extensions are not skipped", "if (bit(flags, 128) && !from.skip(DEEPEST)) {", "if (false) {", 0),
+    ("reader: the counter without its top", "(bytes[33] as u32) << 24 | ", "", 0),
+    ("reader: synced and backed up are one", "synced: bit(flags, 8),", "synced: bit(flags, 16),", 0),
+    ("reader: a backup is not told of", "backedUp: bit(flags, 16),", "backedUp: false,", 0),
 ]
 # This one passes the token on, for the mutation above.
 HTTP_ROUTES = [m if m[0] != "http: a token in a body" else (m[0], [
@@ -613,19 +846,26 @@ SETS = [
     (STORE, "src/memory.cee", "conformance", ["--filter", "theMemoryStoreKeepsTheRules"]),
     (AUTH, "src/auth.cee", ".", []),
     (TOTP, "src/totp.cee", ".", []),
+    (SITES, "src/passkeys.cee", ".", []),
+    (TEXTS, "src/text.cee", ".", []),
     (PASSWORD, "password/src/hasher.cee", "password", []),
     (PHC, "password/src/phc.cee", "password", []),
     (SQLITE_ACCOUNTS, "sqlite/src/accounts.cee", "sqlite", ["--filter", "theSqliteStoreKeepsTheRules"]),
     (SQLITE_FACTORS, "sqlite/src/factors.cee", "sqlite", ["--filter", "theSqliteStoreKeepsTheRules"]),
+    (SQLITE_PASSKEYS, "sqlite/src/passkeys.cee", "sqlite", ["--filter", "theSqliteStoreKeepsTheRules"]),
     (SQLITE_ORGANIZATIONS, "sqlite/src/organizations.cee", "sqlite", ["--filter", "theSqliteStoreKeepsTheRules"]),
     (SQLITE_STORE, "sqlite/src/store.cee", "sqlite", []),
     (SQLITE_SCHEMA, "sqlite/src/schema.cee", "sqlite", []),
     (POSTGRES_ACCOUNTS, "postgres/src/accounts.cee", "postgres", ["--filter", "thePostgresStoreKeepsTheRules"]),
     (POSTGRES_FACTORS, "postgres/src/factors.cee", "postgres", ["--filter", "thePostgresStoreKeepsTheRules"]),
+    (POSTGRES_PASSKEYS, "postgres/src/passkeys.cee", "postgres", ["--filter", "thePostgresStoreKeepsTheRules"]),
     (POSTGRES_ORGANIZATIONS, "postgres/src/organizations.cee", "postgres", ["--filter", "thePostgresStoreKeepsTheRules"]),
     (POSTGRES_STORE, "postgres/src/store.cee", "postgres", []),
     (POSTGRES_RUN, "postgres/src/run.cee", "postgres", []),
     (POSTGRES_SCHEMA, "postgres/src/schema.cee", "postgres", []),
+    (CBOR, "passkey/src/cbor.cee", "passkey", []),
+    (KEYS, "passkey/src/key.cee", "passkey", []),
+    (READER, "passkey/src/reader.cee", "passkey", []),
     (HTTP_SITE, "http/src/site.cee", "http", []),
     (HTTP_GUARD, "http/src/guard.cee", "http", []),
     (HTTP_ROUTES, "http/src/routes.cee", "http", []),
@@ -648,32 +888,52 @@ def reason(out):
     return next((a.split()[1].rstrip(":") + ": " + b.strip() for a, b in zip(lines, lines[1:]) if a.startswith("---- ")), "?")
 
 
+def outcome(copy, job):
+    """What the tests say of one mutation, made in the sources in `copy`."""
+    (name, old, new, nth), file, package, more = job
+    source = copy / file
+    original = source.read_text(encoding="utf-8")
+    changed = original
+    for a, b in old if isinstance(old, list) else [(old, new)]:
+        changed = replaced(changed, a, b, nth, file)
+    source.write_text(changed, encoding="utf-8", newline="\n")
+    # Without optimisation, which takes a C compiler longer than the tests take.
+    plain = "-Od" if sys.platform == "win32" else "-O0"
+    try:
+        r = subprocess.run(["ceesafec", "test", *more, "--cflag", plain], cwd=copy / package, capture_output=True,
+                           text=True, encoding="utf-8", errors="replace")
+    finally:
+        source.write_text(original, encoding="utf-8", newline="\n")
+    return r.stdout + r.stderr
+
+
 def main():
     wanted = sys.argv[1] if len(sys.argv) > 1 else ""
-    survived, broken, ran, skipped = [], [], 0, []
-    with tempfile.TemporaryDirectory() as tmp:
-        copy = pathlib.Path(tmp) / "ceeauth"
-        shutil.copytree(ROOT, copy, ignore=shutil.ignore_patterns(".git", "out"))
-        for mutations, file, package, more in SETS:
-            source = copy / file
-            original = source.read_text(encoding="utf-8")
-            for name, old, new, nth in mutations:
-                if wanted not in name:
-                    continue
-                if package == "http" and sys.platform == "win32":
-                    skipped.append("httpserver does not build on Windows")
-                    continue
-                if package == "postgres" and "CEEAUTH_PG_PORT" not in os.environ:
-                    skipped.append("there is no server; use tools/postgres.py")
-                    continue
+    survived, broken, ran, skipped, jobs = [], [], 0, [], queue.Queue()
+    for mutations, file, package, more in SETS:
+        for m in mutations:
+            if wanted not in m[0]:
+                continue
+            if package == "http" and sys.platform == "win32":
+                skipped.append("httpserver does not build on Windows")
+            elif package == "postgres" and "CEEAUTH_PG_PORT" not in os.environ:
+                skipped.append("there is no server; use tools/postgres.py")
+            else:
                 ran += 1
-                changed = original
-                for a, b in old if isinstance(old, list) else [(old, new)]:
-                    changed = replaced(changed, a, b, nth, file)
-                source.write_text(changed, encoding="utf-8", newline="\n")
-                r = subprocess.run(["ceesafec", "test", *more], cwd=copy / package, capture_output=True, text=True,
-                                   encoding="utf-8", errors="replace")
-                out = r.stdout + r.stderr
+                jobs.put((m, file, package, more))
+
+    said = threading.Lock()
+
+    def work(folder):
+        copy = pathlib.Path(folder) / "ceeauth"
+        shutil.copytree(ROOT, copy, ignore=shutil.ignore_patterns(".git", "out"))
+        while True:
+            try:
+                job = jobs.get_nowait()
+            except queue.Empty:
+                return
+            name, out = job[0][0], outcome(copy, job)
+            with said:
                 if ", 0 failed" in out:
                     survived.append(name)
                     verdict = "SURVIVED"
@@ -683,7 +943,12 @@ def main():
                     broken.append(name)
                     verdict = "DID NOT BUILD\n" + out[-800:]
                 print(f"{name:46} {verdict}", flush=True)
-            source.write_text(original, encoding="utf-8", newline="\n")
+
+    # Each worker has a copy of its own.
+    with tempfile.TemporaryDirectory() as tmp, concurrent.futures.ThreadPoolExecutor() as pool:
+        workers = [pathlib.Path(tmp) / str(n) for n in range(int(os.environ.get("MUTATE_JOBS", "4")))]
+        for done in [pool.submit(work, w) for w in workers]:
+            done.result()
     for reason_not in sorted(set(skipped)):
         print(f"{skipped.count(reason_not)} NOT RUN: {reason_not}")
     print(f"{ran} mutations, {len(survived)} survived, {len(broken)} did not build")

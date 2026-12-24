@@ -64,7 +64,15 @@ device, and, for a user without a second factor, a mailbox that the attacker rea
 | A second factor turned off with a stolen session and password | what makes a login recent asks for a code too | built |
 | Stolen database: the apps' secrets | sealed with a key that the application keeps elsewhere, each under a key of its own for its user | built |
 | Stolen database: recovery codes | SHA-256 of 80 random bits and the user's id | built |
-| A false page that asks for the code and uses it at once | passkeys | phase 4 |
+| A false page that asks for the password and the code and uses them at once | passkeys ([decision 0006](decisions/0006-passkeys.md)), **for a user who has turned the password off** (`requirePasskeys`) | built |
+| A passkey's answer used twice, by two requests at once, or for something else | the challenge is good once, for one purpose and one user, and is used up in the transaction that acts on it | built |
+| An answer that a page of another origin got | the origin that the browser signs has to be the site's own; a page in another site's frame is refused | built |
+| A passkey added by a password thief, as a way in that lasts | it takes a link that was mailed to the user, or a second factor; the user is told | built |
+| A passkey of somebody who was in the account before a reset | the form for the new password has a box that removes them all | built |
+| A lost device | removing its passkey ends every other session; the device asks for a finger, a face or a PIN | built |
+| A copy of a passkey | a counter that does not go up is refused and the user told. Most passkeys count nothing | built |
+| Stolen database: passkeys | there are public keys in it only | built |
+| The mailbox used to get past the switch | a reset does not log in, and does not remove passkeys then | built |
 | Taking an account through another provider | never joined by an unverified address | phase 5 |
 
 ## Known limits
@@ -77,14 +85,21 @@ device, and, for a user without a second factor, a mailbox that the attacker rea
   make sure of who is asking. So can nobody who has a second factor and has lost the phone and the recovery codes log in.
 - **A second factor is each user's choice,** and whoever has not turned it on has the password and the mailbox only. An
   organisation cannot demand it of its members yet.
-- **Codes from an app do not stop phishing.**
+- **Codes from an app do not stop phishing, nor does a passkey as long as the password logs in too.** With the switch on,
+  a false page can still ask for the password and a recovery code. That is good once, and the user is told.
+- Whoever can unlock the user's device can use its passkeys. Passkeys that are on all of somebody's devices are as safe as
+  their account with Apple, Google or their password manager.
+- A passkey is good for one RP ID. A site that changes it loses all of them.
+- The challenge of a login is not bound to the browser that asked for it. Somebody who takes a whole answer on its way,
+  which takes breaking HTTPS or a script in the page, can use it once.
 - If the application loses its key, every app's codes stop working. Whoever has both the key and the database can make
   everybody's codes.
 - Somebody who has the password can stop the codes of the app within two hours. The user has been told by then, and
   their recovery codes work.
 - An audit event can be lost: it is written after what it tells of, and its failure stops nothing.
-- ceetls, CeeSafe's TLS library, says it has had no outside review. ceeauth does not use it; an application that
-  serves HTTPS with it has that risk as well.
+- **ceetls, CeeSafe's TLS library, says it has had no outside review.** `ceeauth_passkey` checks signatures with it: a
+  mistake there could let somebody in as anybody. An application without passkeys does not use it, unless it serves HTTPS
+  with it.
 - Somebody who keeps trying an account from many addresses keeps password logins to it waiting (decision 0003 §4).
 - How long the answer to a login takes shows a little of the store's work, and of hashes that were made at another cost.
 - A script that runs in one of the site's own pages can do what the user can. ceeauth cannot see that; the application

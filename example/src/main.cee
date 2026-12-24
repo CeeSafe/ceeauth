@@ -15,6 +15,7 @@ import web_http;
 import httpserver;
 import ceeauth;
 import ceeauth_http;
+import ceeauth_passkey;
 import ceeauth_password;
 import ceeauth_sqlite;
 
@@ -32,10 +33,11 @@ impl Mailer for Shown {
     async fn send(borrow this, mail: Mail) {
         let path = match (mail.kind) {
             MailKind.ChoosePassword => "/choose-password",
-            MailKind.ResetPassword => "/choose-password",
+            MailKind.ResetPassword => "/new-password",
             MailKind.ChangeEmail => "/change-email",
             MailKind.VerifyEmail => "/confirm-email",
             MailKind.SecondFactor => "/second-factor",
+            MailKind.AddPasskey => "/add-passkey",
             _ => "/",
         };
         let what = match (mail.kind) {
@@ -49,6 +51,15 @@ impl Mailer for Shown {
                 "Set your authenticator app up. If you did not ask for this, somebody knows your password: change it.",
             MailKind.SecondFactorOn => "Logging in takes a code from your app now.",
             MailKind.SecondFactorOff => "Logging in takes no code any more. If it was not you, change your password:",
+            MailKind.AddPasskey =>
+                "Add a passkey. If you did not ask for this, somebody knows your password: change it.",
+            MailKind.PasskeyAdded =>
+                "This passkey logs you in now. If it was not you, remove it and change your password:",
+            MailKind.PasskeyRemoved => "This passkey was removed. If it was not you, change your password:",
+            MailKind.PasskeyCopied => "This passkey was refused, because somebody may have a copy of it. Remove it:",
+            MailKind.OnlyPasskeysOn => "Your password alone logs nobody in any more: it takes a passkey now.",
+            MailKind.OnlyPasskeysOff =>
+                "Your password logs you in again, without a passkey. If it was not you, change it:",
             MailKind.CodesRefused =>
                 "Somebody has your password and is guessing codes. If it is not you, change your password:",
             MailKind.RecoveryCodeUsed =>
@@ -66,8 +77,12 @@ impl Mailer for Shown {
             null => Ok(String.create()),
         };
         let Ok(more) = left else { return; };
+        let named = match (borrow mail.passkey) {
+            Some(name) => name.view(),
+            null => "",
+        };
         if (AuthSite.link(this.origin.view(), path, token) is Ok(link)) {
-            if (String.format($"\nMail to {to}\n  {what}{more}\n  {link}") is Ok(text)) {
+            if (String.format($"\nMail to {to}\n  {what}{more} {named}\n  {link}") is Ok(text)) {
                 let _ = await AsyncConsole.writeLine(text.view());
             }
         }
@@ -149,6 +164,14 @@ fn site(path: StringView, origin: StringView) -> Arc<AuthSite> {
     let passwords: Box<dyn PasswordHasher + Send + Share> = Box.create(Argon2Passwords.defaults()!)!;
     let mailer: Box<dyn Mailer + Send + Share> = Box.create(Shown { origin: String.from(origin)! })!;
     var auth = Auth.create(store, passwords, mailer, AuthSettings.defaults())!;
+    // The passkeys are for this host for good: another one makes all of them useless.
+    let pages = PasskeySite.create(
+        "ceeauth example",
+        origin,
+        null,
+    )! ?? { die("example: no passkeys for that origin"); };
+    let reader: Box<dyn PasskeyReader + Send + Share> = Box.create(WebAuthn.create())!;
+    auth = auth.withPasskeys(pages, reader);
     if (Environment.variable("CEEAUTH_KEY") is Some(hex)) {
         var keys = Vector<SecretKey>.create();
         keys.push(SecretKey.parse(hex) ?? { die("example: CEEAUTH_KEY is not 64 hexadecimal digits"); })!;
@@ -185,9 +208,11 @@ fn application(site: borrow Arc<AuthSite>) -> Result<App<St>, RouteError> {
         "/log-in",
         "/forgot",
         "/choose-password",
+        "/new-password",
         "/change-email",
         "/confirm-email",
         "/second-factor",
+        "/add-passkey",
         "/account",
     ]) {
         app.get(path, boxed(Fixed.Page)?)?;

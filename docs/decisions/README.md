@@ -10,4 +10,4 @@ the alternatives, the consequences, how it is tested, and the questions the owne
 | [0003](0003-login-flows.md) | Signing up, logging in, sessions, resetting a password and changing an address | Accepted 2026-12-24; built (§7) |
 | [0004](0004-http-and-stores.md) | Cookies, middleware and routes for httpserver; stores on SQLite and PostgreSQL | Accepted 2026-12-24; built (§7) |
 | [0005](0005-second-factor.md) | Codes from an authenticator app, and recovery codes | Accepted 2026-12-24; built (§7) |
-| [0006](0006-passkeys.md) | Passkeys, and a switch that makes the password no longer enough | Accepted 2026-12-24; being built |
+| [0006](0006-passkeys.md) | Passkeys, and a switch that makes the password no longer enough | Accepted 2026-12-24; built (§7) |
