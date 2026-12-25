@@ -35,7 +35,8 @@ impl Place {
     async fn does(borrow this, sql: StringView) -> Result<bool, TestFailure> =>
         await does(this.port, this.name.view(), sql);
 
-    async fn must(borrow this, sql: StringView) -> Result<void, TestFailure> => Check.isTrue(await this.does(sql)?, sql);
+    async fn must(borrow this, sql: StringView) -> Result<void, TestFailure> =>
+        Check.isTrue(await this.does(sql)?, sql);
 
     /// The number that `sql` gives.
     async fn number(borrow this, sql: StringView) -> Result<i64, TestFailure> {
@@ -162,6 +163,20 @@ async fn alsoInADatabaseWithOtherSettings() -> Result<void, TestFailure> => awai
         return await conforms(place);
     },
 );
+
+/// An index in the database's own order is wrong once an update of the operating system changes that order.
+@test
+async fn noIndexIsInTheDatabasesOwnOrder() -> Result<void, TestFailure> => await within("", async (place) => {
+    await place.migrate()?;
+    let texts = """
+        SELECT count(*) FROM pg_index i JOIN pg_class t ON t.oid = i.indrelid, unnest(i.indcollation) AS c (id)
+        WHERE t.relname LIKE 'ceeauth%' AND c.id <> 0
+        """;
+    // The address of a user and of an invitation, and the issuer and subject of an identity.
+    Check.equalI64(4, await place.number(texts)?)?;
+    let bytes = String.format($"{texts} AND c.id = '\"C\"'::regcollation").mapErr(memory)?;
+    return Check.equalI64(4, await place.number(bytes.view())?);
+});
 
 fn person(n: u64, email: StringView) -> Result<User, TestFailure> => Ok(User {
     id: Id.fromU64(n),
@@ -370,7 +385,8 @@ async fn aDatabaseOfVersionThreeIsBroughtUpToDate() -> Result<void, TestFailure>
 async fn theTablesRefuseNonsense() -> Result<void, TestFailure> => await within("", async (place) => {
     await place.migrate()?;
     let nobody = "'00000000-0000-0000-0000-000000000000'";
-    let user = "INSERT INTO ceeauth_users VALUES ('00000000-0000-0000-0000-000000000000', 'a@x', NULL, NULL, false, 0, 0)";
+    let user =
+        "INSERT INTO ceeauth_users VALUES ('00000000-0000-0000-0000-000000000000', 'a@x', NULL, NULL, false, 0, 0)";
     await place.must(user)?;
     let sql = [
         user,
@@ -412,7 +428,10 @@ async fn theTablesRefuseNonsense() -> Result<void, TestFailure> => await within(
         Check.isFalse(await place.does(sql[i])?, sql[i])?;
     }
     // And the same without the nonsense is taken.
-    for (right in ["INSERT INTO ceeauth_identities VALUES (gen_random_uuid(), '00000000-0000-0000-0000-000000000000', 'good', '1', NULL, 0, NULL)", "INSERT INTO ceeauth_visits VALUES (sha256('g'), 'acme', 1, '00000000-0000-0000-0000-000000000000', 0, 'i', '1', NULL, sha256('v'), 'a@x')"]) {
+    for (right in [
+        "INSERT INTO ceeauth_identities VALUES (gen_random_uuid(), '00000000-0000-0000-0000-000000000000', 'good', '1', NULL, 0, NULL)",
+        "INSERT INTO ceeauth_visits VALUES (sha256('g'), 'acme', 1, '00000000-0000-0000-0000-000000000000', 0, 'i', '1', NULL, sha256('v'), 'a@x')",
+    ]) {
         await place.must(right)?;
     }
     return Ok();
@@ -450,7 +469,9 @@ async fn unknownValuesAreCorrupt() -> Result<void, TestFailure> => await within(
 async fn aUserWhoMayOnlyChangeRows() -> Result<void, TestFailure> => await within("", async (place) => {
     await place.migrate()?;
     let user = place.name.view();
-    let sql = String.format($"CREATE ROLE {user} LOGIN PASSWORD 'ceeauth_test_pw'; GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO {user}").mapErr(memory)?;
+    let sql = String.format(
+        $"CREATE ROLE {user} LOGIN PASSWORD 'ceeauth_test_pw'; GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO {user}",
+    ).mapErr(memory)?;
     await place.must(sql.view())?;
     let store = done(await PostgresStore.open(configFor(place.port, user, user)?, 2, Trust.Certificate))?;
     let _ = ok(await store.createUser(person(1, "a@x")?))?;
@@ -474,18 +495,26 @@ async fn aUserWhoMayOnlyChangeRows() -> Result<void, TestFailure> => await withi
 async fn aLockedRowIsWaitedFor() -> Result<void, TestFailure> => await within("", async (place) => {
     let store = await place.store()?;
     let _ = ok(await store.createUser(person(1, "a@x")?))?;
-    var other = (await PgConnection.connect(borrow place.config()?)).mapErr((e) => TestFailure.create("no connection"))?;
+    var other = (await PgConnection.connect(borrow place.config()?)).mapErr(
+        (e) => TestFailure.create("no connection"),
+    )?;
     let begun = await other.batch("BEGIN; UPDATE ceeauth_users SET disabled = true");
     Check.isTrue(begun.isOk(), "another writes")?;
     let before = ok(await store.userByEmail("a@x"))?;
     Check.isTrue(before is Some(u) && !u.disabled, "reading goes on")?;
     let started = Clock.unixMillis();
-    Check.isTrue((await store.setPassword(Id.fromU64(1), 0, "h", null, null)) is Err(StoreError.Unavailable), "it gives up")?;
+    Check.isTrue(
+        (await store.setPassword(Id.fromU64(1), 0, "h", null, null)) is Err(StoreError.Unavailable),
+        "it gives up",
+    )?;
     let took = Clock.unixMillis() - started;
     Check.isTrue(took > 3000 && took < 8000, "after a few seconds")?;
     let ended = await other.batch("ROLLBACK");
     Check.isTrue(ended.isOk(), "the other is done")?;
-    return Check.isTrue(ok(await store.setPassword(Id.fromU64(1), 0, "h", null, null))? == Opened.Done, "and changing goes on");
+    return Check.isTrue(
+        ok(await store.setPassword(Id.fromU64(1), 0, "h", null, null))? == Opened.Done,
+        "and changing goes on",
+    );
 });
 
 /// A server that was restarted leaves a pool full of connections that are gone.
@@ -528,7 +557,10 @@ fn manyPeopleAtOnce() -> Result<void, TestFailure> => Async.runWorkers(4, within
             s.spawnSend(async move () => {
                 let id = Id.fromU64(n as u64);
                 Check.isTrue(ok(await shared.setPassword(id, 0, "h", null, null))? == Opened.Done, "a new password")?;
-                Check.isTrue(ok(await shared.createSession(visit(n as u64, n), 1, Proof.Password))? == Opened.Done, "a session opens")?;
+                Check.isTrue(
+                    ok(await shared.createSession(visit(n as u64, n), 1, Proof.Password))? == Opened.Done,
+                    "a session opens",
+                )?;
                 return Ok();
             });
         }

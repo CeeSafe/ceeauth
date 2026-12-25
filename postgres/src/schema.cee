@@ -64,8 +64,9 @@ fn trusted(config: borrow PgConfig, trust: Trust) -> Result<void, OpenError> {
 }
 
 /// The steps, each of which takes the tables from the version of its place to the next. One that has been released is
-/// never changed: databases have been through it. Text is compared by its bytes (`"C"`), whatever the database's own
-/// collation is: that one may take two addresses for one, and changes when the operating system is updated.
+/// never changed: databases have been through it. Text that is looked up or listed is in the order of its bytes (`"C"`),
+/// whatever the database's own collation is: that one has another order, and an index in it is wrong once an update of the
+/// operating system changes it.
 const STEPS: [StringView; 4] = [
     """
     CREATE TABLE ceeauth_users (

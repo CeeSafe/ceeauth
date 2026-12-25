@@ -808,6 +808,9 @@ POSTGRES_SCHEMA = [
     ("postgres: verify-ca is enough", "SslMode.VerifyFull => true,", "SslMode.VerifyFull => true,\n        SslMode.VerifyCa => true,", 0),
     ("postgres: a name that begins as this machine's", 'host == "127.0.0.1"', 'host.startsWith("127.0.0.1")', 0),
     ("postgres: the database's own order", 'email text COLLATE "C" NOT NULL UNIQUE', "email text NOT NULL UNIQUE", 0),
+    ("postgres: invitations in the database's own order", 'email text COLLATE "C" NOT NULL,', "email text NOT NULL,", 1),
+    ("postgres: issuers in the database's own order", 'issuer text COLLATE "C" NOT NULL', "issuer text NOT NULL", 0),
+    ("postgres: subjects in the database's own order", 'subject text COLLATE "C" NOT NULL', "subject text NOT NULL", 0),
 ]
 
 # The middleware and the routes.
