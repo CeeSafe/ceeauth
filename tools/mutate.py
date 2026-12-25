@@ -307,6 +307,8 @@ AUTH_PROVIDERS = [
     ("auth: provider: removing needs no recent login", "        if (!this.isRecent(borrow session)) {\n            return Ok(IdentityResult.LoginAgain);\n        }\n", "", 0),
     ("auth: provider: the provider need not ask again", "asked != Asked.LogIn)) {", "false)) {", 0),
     ("auth: provider: visits have no limit", "return Ok(ProviderStart.Wait(wait));", "", 0),
+    ("auth: provider: answers have no limit", "        let wait = await this.tryAnswer(client, now)?;\n        if (wait > 0) {\n            return Ok(ProviderResult.Wait(wait));\n        }\n", "", 0),
+    ("auth: provider: codes after a provider have no limit", "        let wait = await this.tryAnswer(client, now)?;\n        if (wait > 0) {\n            return Ok(ProviderResult.Wait(wait));\n        }\n", "", 1),
     ("auth: provider: a visit takes an hour", "expiresAt: this.clock.now() + this.settings.visitMs,", "expiresAt: this.clock.now() + this.settings.resetMs,", 0),
     ("auth: provider: a link lasts as long as a visit", "(if (known.isSome()) this.settings.visitMs else this.settings.resetMs)", "this.settings.visitMs", 0),
     ("auth: provider: connecting is not told", "await this.tellOfProvider(MailKind.ProviderConnected, u.email.view(), name, borrow identity.email)?;", "", 0),
@@ -894,6 +896,8 @@ HTTP_VISITS = [
     ("http: provider: a link leaves the visit's cookie", 'this.site.setCookie(exchange, this.site.visitName(), "", 0)?;', "", 2),
     ("http: provider: connecting leaves the visit's cookie", 'this.site.setCookie(exchange, this.site.visitName(), "", 0)?;', "", 3),
     ("http: provider: an account is not said to be taken", 'ProviderResult.Taken => "taken"', 'ProviderResult.Taken => "refused"', 0),
+    ("http: provider: the way back does not tell a wait", 'ProviderResult.Wait(_) => "too-many"', 'ProviderResult.Wait(_) => "refused"', 0),
+    ("http: provider: a wait for a code is not told", "ProviderResult.Wait(ms) => await tooMany(exchange, ms),", "ProviderResult.Wait(ms) => await codeRefused(exchange, 403),", 0),
     ("http: provider: a wait is not told", "Ok(ProviderStart.Wait(ms)) => { return await tooMany(exchange, ms); }", "Ok(ProviderStart.Wait(ms)) => { return await providerDown(exchange); }", 0),
 ]
 HTTP_PICTURE = [

@@ -80,6 +80,7 @@ device, and, for a user without a second factor, a mailbox that the attacker rea
 | A provider connected by a password thief, as a way in that lasts | it takes a recent login, and a link that was mailed to the user or a second factor; the user is told | built |
 | A provider connected by somebody who was in the account before a reset | the box that removes the passkeys removes these too | built |
 | Stolen database: other providers | there is who somebody is there, and no token. The secrets of a visit are not in it, only a digest | built |
+| Filling the audit log through a visit to a provider | starting one, and each answer or code that goes on with it, is throttled by address | built |
 | The site sending users elsewhere after a login | the page is the application's own, and no request names it | built |
 
 ## Known limits

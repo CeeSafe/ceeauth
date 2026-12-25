@@ -230,6 +230,10 @@ example with its buttons.
 - The user says who they are again at the provider with an account that is connected already. Another one is refused, and
   not offered.
 - A user has ten connections at most (`AuthSettings.identitiesMost`).
+- **Going on with a visit is limited by network address too:** 30 answers and codes, then one in five seconds
+  (`AuthSettings.visitsByAddress`, counted apart from the visits). At first only starting one was. A single visit could be
+  answered wrongly without end, and each time was a row in the audit log. Who has to wait keeps the visit, and the
+  provider's code.
 - A provider that says no address, or something that cannot be one, makes no account (`no-address`). The user signs up with
   their address, and connects it from the account page. An address is not needed to log in with what is connected.
 - **For a fresh login** ceeauth sends `max_age=0`, and `prompt=login`, or `prompt=select_account` to Google, which has no

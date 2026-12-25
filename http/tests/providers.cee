@@ -201,7 +201,20 @@ async fn theAppsCodeAfterAProvider() -> Result<void, TestFailure> {
     let u = await w.sets(START, "")?;
     let _ = await w.back(borrow u, "", "2%20kim%40acme.test", "mailed")?;
     let _ = await w.mail(MailKind.ProviderNeedsLogin)?;
-    return Ok();
+
+    // What is no code can be tried so many times, and then no answer is taken either.
+    let v = await w.sets(START, "")?;
+    let _ = await w.back(borrow v, "", "1", "needs-code")?;
+    for (i in 0..1000u32) {
+        let answer = await w.walk(path, "", v.visit.view(), "{\"code\":\"x\"}")?;
+        if (answer.status != 403) {
+            Check.isTrue(i > 0, "the first is looked at")?;
+            answer.has("retry-after: ")?;
+            answer.refused(429, "too-many")?;
+            return (await w.back(borrow v, "", "1", "too-many")?).lacks("set-cookie");
+        }
+    }
+    return Check.fail("tries are counted");
 }
 
 @test

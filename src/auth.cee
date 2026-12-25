@@ -1433,6 +1433,11 @@ impl Auth {
             Some(v) => v,
             null => { return Ok(ProviderResult.NoVisit); }
         };
+        // Before the code is spent, too: after the wait it is still good.
+        let wait = await this.tryAnswer(client, now)?;
+        if (wait > 0) {
+            return Ok(ProviderResult.Wait(wait));
+        }
         let secrets = VisitSecrets.of(browser).mapErr(noMemory)?;
         let ours = ConstantTime.equal(secrets.state.view().bytes(), answer.state.view().bytes());
         if (visit.outsider.isSome() || visit.provider.view() != name || !ours) {
@@ -1508,8 +1513,9 @@ impl Auth {
         code: StringView,
         client: borrow Client,
     ) -> Result<ProviderResult, AuthError> {
+        let now = this.clock.now();
         let digest = tokenDigest(browser) ?? { return Ok(ProviderResult.NoVisit); };
-        let visit = match ((await this.accounts.visit(digest, this.clock.now())).mapErr(stored)?) {
+        let visit = match ((await this.accounts.visit(digest, now)).mapErr(stored)?) {
             Some(v) => v,
             null => { return Ok(ProviderResult.NoVisit); }
         };
@@ -1517,6 +1523,10 @@ impl Auth {
             Some(o) => o,
             null => { return Ok(ProviderResult.NoVisit); }
         };
+        let wait = await this.tryAnswer(client, now)?;
+        if (wait > 0) {
+            return Ok(ProviderResult.Wait(wait));
+        }
         match ((await this.accounts.identity(came.issuer.view(), came.subject.view())).mapErr(stored)?) {
             Some(identity) => {
                 return await this.enter(digest, visit.asked, borrow identity, Some(code), token, client);
@@ -1653,6 +1663,11 @@ impl Auth {
             null => { return Ok(false); }
         }
     }
+
+    /// Takes a try to go on with a visit; how long to wait, or 0. One visit could else be answered wrongly without end, and
+    /// each time would be an event. It is not the limit of `depart`: a login takes one of that, and two or three of this.
+    async fn tryAnswer(borrow this, client: borrow Client, now: i64) -> Result<u64, AuthError> =>
+        await this.tryAddress("provider answer", client, this.settings.visitsByAddress, now);
 
     /// Logs the user of `identity` in, or renews the session of `token`, when they came back from the visit of `browser`.
     async fn enter(

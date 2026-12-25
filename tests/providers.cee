@@ -599,6 +599,41 @@ async fn whatComesBackHasToBeRight() -> Result<void, TestFailure> {
     return Check.isTrue(off is ProviderStart.NotSetUp, "there are none");
 }
 
+/// Whoever has begun a visit could else fill the audit log with wrong answers to it.
+@test
+async fn answersAreThrottled() -> Result<void, TestFailure> {
+    let a = abroad()?;
+    let w = borrow a.w;
+    let token = await a.first("1 kim@x.org", "kim@x.org")?;
+    let careful = await turnOn(w, token.view(), "kim@x.org")?;
+    w.pass(600000);
+
+    // Another provider's answer, thirty times; and then not the right one either, nor in another visit.
+    let d = await a.leave("acme")?;
+    let e = await a.leave("acme")?;
+    for (i in 0..30u32) {
+        is("Refused", await a.back(borrow d, "", "other", "1")?)?;
+    }
+    is("Wait", await a.back(borrow d, "", "other", "1")?)?;
+    is("Wait", await a.back(borrow d, "", "acme", "1")?)?;
+    is("Wait", await a.back(borrow e, "", "acme", "1")?)?;
+    // After the wait the visit goes on.
+    w.pass(5000);
+    is("NeedsCode", await a.back(borrow d, "", "acme", "1")?)?;
+
+    // What is no code at all takes none of the tries for codes, but one of these.
+    is("Wait", await a.continue_(borrow d, "", "zzz")?)?;
+    w.pass(150000);
+    for (i in 0..30u32) {
+        is("WrongCode", await a.continue_(borrow d, "", "zzz")?)?;
+    }
+    is("Wait", await a.continue_(borrow d, "", "zzz")?)?;
+    is("Wait", await a.continue_(borrow d, "", careful.codes[0].view())?)?;
+    w.pass(5000);
+    let _ = arrived(await a.continue_(borrow d, "", careful.codes[0].view())?)?;
+    return Ok();
+}
+
 @test
 async fn visitsAreThrottled() -> Result<void, TestFailure> {
     let a = abroad()?;

@@ -35,7 +35,7 @@ public struct AuthSettings {
     public challengeMs: i64;
     /// How many passkeys a user may have.
     public passkeysMost: u32;
-    /// Visits to other providers, from one network address.
+    /// Visits to other providers, from one network address; and as many answers and codes that go on with one.
     public visitsByAddress: Pace;
     /// How long a user may take at another provider, and then to type a code.
     public visitMs: i64;
