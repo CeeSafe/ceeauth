@@ -196,8 +196,9 @@ fn known(c: borrow mut Connection) -> Result<void, OpenError> {
 }
 
 /// A connection to the file at `name`, which has a write-ahead log from now on: that stays with the file. It cannot be
-/// turned on inside a transaction, and a program that finds another one doing it is told "locked" at once, without the
-/// wait that a transaction has. So the wait is here, and each try is a new connection.
+/// turned on inside a transaction, and an engine from before CeeSafe/sqlite's pull request 5 tells a program that finds
+/// another one doing it "locked" at once, without the wait that a transaction has. So the wait is here, and each try is
+/// a new connection.
 fn logged(name: OsStringView) -> Result<Connection, OpenError> {
     var waited: i64 = 0;
     loop {

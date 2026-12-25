@@ -9,4 +9,4 @@ ceesafec = ">=0.95.121"
 [dependencies]
 ceeauth = { path = ".." }
 ceeauth_conformance = { path = "../conformance" }   # the tests'
-sqlite = { git = "https://github.com/CeeSafe/sqlite.git", rev = "24677c44e1d14399953b09a352e0d9e53416293f" }
+sqlite = { git = "https://github.com/CeeSafe/sqlite.git", rev = "1a7ec50059eecfe458206484e80ac40428b90c05" }
