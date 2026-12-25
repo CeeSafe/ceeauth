@@ -73,14 +73,15 @@ class Served:
 
 
 # What each process says after a round, in this order: whether it was the one to get it.
-NAMES = ("address", "session", "token", "try", "code", "recovery code", "guess", "passkey", "new passkey")
+NAMES = ("address", "session", "token", "try", "code", "recovery code", "guess", "passkey", "new passkey", "way back", "provider",
+         "provider's login")
 
 
 def races(databases, rounds):
     for n in range(20):
         file = databases.new(f"m{n}")
         finish([start("migrate", file) for _ in range(PROCESSES)])
-        expect("versions", [("3",)], databases.rows(file, "SELECT version FROM ceeauth_schema"))
+        expect("versions", [("4",)], databases.rows(file, "SELECT version FROM ceeauth_schema"))
     print(f"{PROCESSES} processes migrate one new database, 20 times: ok")
 
     file = databases.new("race")

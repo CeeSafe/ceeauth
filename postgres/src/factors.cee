@@ -7,6 +7,14 @@ import postgres.PgConnection;
 async fn prove(c: borrow mut PgConnection, user: Id, proof: Proof, asked: Asked) -> Result<Opened, Failure> {
     match (proof) {
         Proof.Passkey(p) => { return await provePasskey(c, user, p, asked); }
+        Proof.Provider(p) => { return await proveProvider(c, user, p, asked); }
+        _ => { return await proveOwn(c, user, proof); }
+    }
+}
+
+/// The same for what is good without a challenge or a visit.
+async fn proveOwn(c: borrow mut PgConnection, user: Id, proof: Proof) -> Result<Opened, Failure> {
+    match (proof) {
         Proof.Password => {
             match (await secondFactor(c, user)?) {
                 Some(f) => { return Ok(if (f.onlyPasskeys.isSome()) Opened.NeedsPasskey else Opened.NeedsCode); }
@@ -32,6 +40,7 @@ async fn prove(c: borrow mut PgConnection, user: Id, proof: Proof, asked: Asked)
             )?;
             return Ok(if (taken > 0) Opened.Done else Opened.BadCode);
         }
+        _ => { return Ok(Opened.Refused); }
     }
 }
 

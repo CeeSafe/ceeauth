@@ -258,6 +258,7 @@ public struct Auth {
     private issuer: String;
     private keys: Vector<SecretKey>;
     private passkeySetup: Passkeys?;
+    private outside: Box<dyn Providers + Send + Share>?;
 }
 
 impl Auth {
@@ -288,6 +289,7 @@ impl Auth {
         issuer: String.create(),
         keys: Vector<SecretKey>.create(),
         passkeySetup: null,
+        outside: null,
     };
 
     /// These flows, with a second factor for whoever turns it on. `issuer` is the site's name, as the app will show it.
@@ -304,6 +306,13 @@ impl Auth {
     public fn withPasskeys(this, site: PasskeySite, reader: Box<dyn PasskeyReader + Send + Share>) -> Auth {
         var a = this;
         a.passkeySetup = Some(Passkeys { site: site, reader: reader });
+        return a;
+    }
+
+    /// These flows, with accounts at other providers for whoever connects one. `ceeauth_oidc` has `providers`.
+    public fn withProviders(this, providers: Box<dyn Providers + Send + Share>) -> Auth {
+        var a = this;
+        a.outside = Some(providers);
         return a;
     }
 
@@ -359,17 +368,7 @@ impl Auth {
         }
         var found = (await this.accounts.userByEmail(email.view())).mapErr(stored)?;
         if (signingUp && found.isNull()) {
-            let fresh = User {
-                id: Id.random().mapErr((e) => AuthError.NoRandom)?,
-                email: email.clone().mapErr(noMemory)?,
-                emailVerifiedAt: null,
-                passwordHash: null,
-                disabled: false,
-                epoch: 0,
-                createdAt: now,
-            };
-            let id = fresh.id;
-            if ((await this.accounts.createUser(fresh)).mapErr(stored)? == Created.Done) {
+            if (await this.addUser(borrow email, now)? is Some(id)) {
                 await this.note(EventKind.UserCreated, Some(id), client, now);
             }
             // Also when somebody else has just made it.
@@ -382,14 +381,7 @@ impl Auth {
         let unfinished = user.passwordHash.isNull() && user.emailVerifiedAt.isNull();
         if (signingUp && !unfinished) {
             await this.mailer.send(
-                Mail {
-                    kind: MailKind.AccountExists,
-                    to: user.email,
-                    token: null,
-                    expiresAt: null,
-                    codesLeft: null,
-                    passkey: null,
-                },
+                Mail.plain(MailKind.AccountExists, user.email),
             );
             return Ok(MailResult.Sent);
         }
@@ -411,13 +403,13 @@ impl Auth {
 
     /// Chooses the password of the user whom `mailToken` was mailed to, uses the token up, and logs them in. Every other
     /// session of theirs ends. A user with a second factor is not logged in (`PasswordResult.LogIn`). Their passkeys
-    /// stay, unless `dropPasskeys` says that somebody else may have added one; those of a user with a second factor stay
-    /// even then.
+    /// stay, and so do the accounts at other providers that they connected, unless `dropOthers` says that somebody else may
+    /// have added one; those of a user with a second factor stay even then.
     public async fn choosePassword(
         borrow this,
         mailToken: StringView,
         password: StringView,
-        dropPasskeys: bool,
+        dropOthers: bool,
         client: borrow Client,
     ) -> Result<PasswordResult, AuthError> {
         let now = this.clock.now();
@@ -434,7 +426,7 @@ impl Auth {
         let hash = (await this.passwords.hash(password)).mapErr(hashing)?;
         // The clock again: a hash may have waited for its turn, and the token ends when it ends.
         let at = this.clock.now();
-        let changed = (await this.accounts.resetPassword(digest, hash.view(), dropPasskeys, at)).mapErr(
+        let changed = (await this.accounts.resetPassword(digest, hash.view(), dropOthers, at)).mapErr(
             stored,
         )?;
         if (changed.isNull()) {
@@ -1335,6 +1327,547 @@ impl Auth {
         return Ok(FactorResult.Done(true));
     }
 
+    // ---- Other providers
+
+    /// Sends a browser to the provider that the application calls `name`, to log in. `Departure.token` goes in a cookie, and
+    /// what the browser brings back to `returnFromProvider`.
+    public async fn startLogin(
+        borrow this,
+        name: StringView,
+        client: borrow Client,
+    ) -> Result<ProviderStart, AuthError> => await this.depart(name, Asked.LogIn, client);
+
+    /// The same for somebody who is logged in, to prove again who they are: an identity of theirs is what `confirmLogin`
+    /// takes a password for. It is worth what the provider asks of them.
+    public async fn startConfirming(
+        borrow this,
+        token: StringView,
+        name: StringView,
+        client: borrow Client,
+    ) -> Result<ProviderStart, AuthError> {
+        let user = match (await this.session(token)?) {
+            Some(s) => s.user,
+            null => { return Ok(ProviderStart.NoSession); }
+        };
+        return await this.depart(name, Asked.Confirm(user), client);
+    }
+
+    /// The same for a user who logged in recently, to connect an account at the provider to theirs.
+    public async fn startConnecting(
+        borrow this,
+        token: StringView,
+        name: StringView,
+        client: borrow Client,
+    ) -> Result<ProviderStart, AuthError> {
+        let user = match (await this.session(token)?) {
+            Some(s) => {
+                if (!this.isRecent(borrow s)) {
+                    return Ok(ProviderStart.LoginAgain);
+                }
+                s.user
+            }
+            null => { return Ok(ProviderStart.NoSession); }
+        };
+        return await this.depart(name, Asked.Add(user), client);
+    }
+
+    async fn depart(
+        borrow this,
+        name: StringView,
+        asked: Asked,
+        client: borrow Client,
+    ) -> Result<ProviderStart, AuthError> {
+        let providers = match (borrow this.outside) {
+            Some(p) => p,
+            null => { return Ok(ProviderStart.NotSetUp); }
+        };
+        if (!providers.knows(name)) {
+            return Ok(ProviderStart.NotSetUp);
+        }
+        let now = this.clock.now();
+        let wait = await this.tryAddress("provider", client, this.settings.visitsByAddress, now)?;
+        if (wait > 0) {
+            return Ok(ProviderStart.Wait(wait));
+        }
+        let token = newToken()?;
+        let secrets = VisitSecrets.of(token.view()).mapErr(noMemory)?;
+        let address = match (await providers.address(name, borrow secrets, asked != Asked.LogIn)) {
+            Ok(a) => a,
+            Err(ProviderError.Unavailable) => { return Ok(ProviderStart.Down); }
+            Err(ProviderError.OutOfMemory) => { return Err(AuthError.OutOfMemory); }
+        };
+        let visit = Visit {
+            browser: Digest.of(token.view().bytes()),
+            provider: String.from(name).mapErr(noMemory)?,
+            asked: asked,
+            expiresAt: this.clock.now() + this.settings.visitMs,
+            outsider: null,
+            link: null,
+        };
+        (await this.accounts.putVisit(visit)).mapErr(stored)?;
+        // The visit, and then the time that a mail has.
+        let keep = this.settings.visitMs + this.settings.resetMs;
+        return Ok(ProviderStart.Go(Departure { address: address, token: token, keepMs: keep }));
+    }
+
+    /// Takes what a browser brought back from the provider called `name`. `browser` is the token of its visit, from its cookie,
+    /// and `token` that of its session, for a visit that began with one.
+    ///
+    /// A user whom the provider's account belongs to is logged in, or asked for a code. For anybody else a mail goes to the
+    /// address that the provider says, since only its mailbox shows whose it is.
+    public async fn returnFromProvider(
+        borrow this,
+        browser: StringView,
+        token: StringView,
+        name: StringView,
+        answer: borrow ProviderAnswer,
+        client: borrow Client,
+    ) -> Result<ProviderResult, AuthError> {
+        let providers = match (borrow this.outside) {
+            Some(p) => p,
+            null => { return Ok(ProviderResult.NotSetUp); }
+        };
+        let now = this.clock.now();
+        let digest = tokenDigest(browser) ?? { return Ok(ProviderResult.NoVisit); };
+        let visit = match ((await this.accounts.visit(digest, now)).mapErr(stored)?) {
+            Some(v) => v,
+            null => { return Ok(ProviderResult.NoVisit); }
+        };
+        let secrets = VisitSecrets.of(browser).mapErr(noMemory)?;
+        let ours = ConstantTime.equal(secrets.state.view().bytes(), answer.state.view().bytes());
+        if (visit.outsider.isSome() || visit.provider.view() != name || !ours) {
+            await this.note(EventKind.ProviderRefused, null, client, now);
+            return Ok(ProviderResult.Refused);
+        }
+        if (answer.code.length == 0) {
+            return Ok(ProviderResult.Refused);
+        }
+        // Before the code is spent.
+        let owner = travellerOf(visit.asked);
+        if (owner.isSome() && !await this.isOpenOf(token, owner)?) {
+            return Ok(ProviderResult.NoSession);
+        }
+        var came = match (await providers.outsider(name, answer, borrow secrets, owner.isSome(), now)) {
+            Ok(Some(o)) => o,
+            Ok(null) => {
+                await this.note(EventKind.ProviderRefused, owner, client, now);
+                return Ok(ProviderResult.Refused);
+            }
+            Err(ProviderError.Unavailable) => { return Ok(ProviderResult.Down); }
+            Err(ProviderError.OutOfMemory) => { return Err(AuthError.OutOfMemory); }
+        };
+        // Who somebody is for good: what no store could keep, or tell from another, is nobody.
+        if (!isName(came.issuer.view(), 2048) || !isName(came.subject.view(), 255)) {
+            await this.note(EventKind.ProviderRefused, owner, client, now);
+            return Ok(ProviderResult.Refused);
+        }
+        // It goes into mails. What cannot be an address is none.
+        came.email = match (borrow came.email) {
+            Some(e) => normalEmail(e.view()).mapErr(noMemory)?,
+            null => null,
+        };
+        let known = (await this.accounts.identity(came.issuer.view(), came.subject.view())).mapErr(stored)?;
+        // The provider may have taken its time.
+        let at = this.clock.now();
+        // A mail may be on its way for a while.
+        let until = at + (if (known.isSome()) this.settings.visitMs else this.settings.resetMs);
+        let kept = came.copy().mapErr(noMemory)?;
+        if (!(await this.accounts.returnVisit(digest, kept, at, until)).mapErr(stored)?) {
+            return Ok(ProviderResult.Refused);
+        }
+        match (known) {
+            Some(identity) => {
+                if (visit.asked is Asked.Add(_)) {
+                    return Ok(ProviderResult.Taken);
+                }
+                return await this.enter(digest, visit.asked, borrow identity, null, token, client);
+            }
+            null => {}
+        }
+        match (visit.asked) {
+            Asked.LogIn => {
+                let began = Clock.monotonicNanos();
+                let done = await this.mailOutsider(digest, name, borrow came, until, client);
+                await this.settle(began);
+                return done;
+            }
+            Asked.Add(user) => { return await this.offer(digest, user, name, borrow came, token, until, client); }
+            Asked.Confirm(_) => {
+                await this.note(EventKind.ProviderRefused, owner, client, at);
+                return Ok(ProviderResult.Refused);
+            }
+        }
+    }
+
+    /// Goes on with a visit that `returnFromProvider` answered `NeedsCode` or `NeedsPasskey` to, with a code of the user's
+    /// app or a recovery code.
+    public async fn continueVisit(
+        borrow this,
+        browser: StringView,
+        token: StringView,
+        code: StringView,
+        client: borrow Client,
+    ) -> Result<ProviderResult, AuthError> {
+        let digest = tokenDigest(browser) ?? { return Ok(ProviderResult.NoVisit); };
+        let visit = match ((await this.accounts.visit(digest, this.clock.now())).mapErr(stored)?) {
+            Some(v) => v,
+            null => { return Ok(ProviderResult.NoVisit); }
+        };
+        let came = match (visit.outsider) {
+            Some(o) => o,
+            null => { return Ok(ProviderResult.NoVisit); }
+        };
+        match ((await this.accounts.identity(came.issuer.view(), came.subject.view())).mapErr(stored)?) {
+            Some(identity) => {
+                return await this.enter(digest, visit.asked, borrow identity, Some(code), token, client);
+            }
+            null => { return Ok(ProviderResult.NoVisit); }
+        }
+    }
+
+    /// Takes the token of a link that `returnFromProvider` had mailed, in the browser that began the visit: `browser` and
+    /// `token` are as there. It logs in the user whose address it is, whom the provider logs in from now on, and makes an
+    /// account if there is none; or connects the provider to the account of a user who is logged in.
+    ///
+    /// The link by itself is nothing. Somebody could have a provider say another's address, and their click on a mail that
+    /// they did not ask for must not let them in.
+    public async fn followVisitLink(
+        borrow this,
+        browser: StringView,
+        token: StringView,
+        link: StringView,
+        client: borrow Client,
+    ) -> Result<ProviderResult, AuthError> {
+        let now = this.clock.now();
+        let digest = tokenDigest(browser) ?? { return Ok(ProviderResult.NoVisit); };
+        let shown = tokenDigest(link) ?? { return Ok(ProviderResult.NoVisit); };
+        let visit = match ((await this.accounts.visit(digest, now)).mapErr(stored)?) {
+            Some(v) => v,
+            null => { return Ok(ProviderResult.NoVisit); }
+        };
+        // To make no account without it. `connectIdentity` looks again, and is what decides.
+        let email = match (visit.link) {
+            Some(l) => {
+                if (l.token != shown) {
+                    return Ok(ProviderResult.NoVisit);
+                }
+                l.email
+            }
+            null => { return Ok(ProviderResult.NoVisit); }
+        };
+        let came = match (visit.outsider) {
+            Some(o) => o,
+            null => { return Ok(ProviderResult.NoVisit); }
+        };
+        if (travellerOf(visit.asked) is Some(user)) {
+            return await this.connect(digest, user, visit.provider.view(), borrow came, Some(shown), token, client);
+        }
+        var before = true;
+        var found = (await this.accounts.userByEmail(email.view())).mapErr(stored)?;
+        if (found.isNull()) {
+            before = false;
+            if (await this.addUser(borrow email, now)? is Some(id)) {
+                await this.note(EventKind.UserCreated, Some(id), client, now);
+            }
+            found = (await this.accounts.userByEmail(email.view())).mapErr(stored)?;
+        }
+        let user = match (found) {
+            Some(u) => u,
+            null => { return Ok(ProviderResult.Refused); }
+        };
+        let identity = this.identityFor(user.id, borrow came, now)?;
+        let kept = identity.copy().mapErr(noMemory)?;
+        let most = this.settings.identitiesMost;
+        match ((await this.accounts.connectIdentity(kept, digest, Some(shown), null, most, now)).mapErr(stored)?) {
+            IdentityConnected.Done => {}
+            why => { return Ok(notConnected(why)); }
+        }
+        await this.note(EventKind.ProviderConnected, Some(user.id), client, now);
+        if (before) {
+            await this.tellOfProvider(
+                MailKind.ProviderConnected,
+                user.email.view(),
+                visit.provider.view(),
+                borrow identity.email,
+            )?;
+        }
+        return await this.enter(digest, Asked.LogIn, borrow identity, null, token, client);
+    }
+
+    /// The accounts at other providers that log the user of this session in, the oldest first.
+    public async fn identities(borrow this, token: StringView) -> Result<IdentityResult<Vector<Identity>>, AuthError> {
+        let session = match (await this.session(token)?) {
+            Some(s) => s,
+            null => { return Ok(IdentityResult.NoSession); }
+        };
+        return Ok(IdentityResult.Done((await this.accounts.identitiesOf(session.user)).mapErr(stored)?));
+    }
+
+    /// What the application calls the provider of `identity`; null if it does not know it any more.
+    public fn providerOf(borrow this, identity: borrow Identity) -> Result<String?, AuthError> =>
+        match (borrow this.outside) {
+            Some(p) => p.nameOf(identity.issuer.view()).mapErr(noMemory),
+            null => Ok(null),
+        };
+
+    /// Removes an identity of a user who logged in recently. It logs nobody in any more, and every other session of theirs
+    /// ends. It can be the last one: the user's mailbox is a way in.
+    public async fn removeIdentity(
+        borrow this,
+        token: StringView,
+        id: Id,
+        client: borrow Client,
+    ) -> Result<IdentityResult<bool>, AuthError> {
+        let session = match (await this.session(token)?) {
+            Some(s) => s,
+            null => { return Ok(IdentityResult.NoSession); }
+        };
+        if (!this.isRecent(borrow session)) {
+            return Ok(IdentityResult.LoginAgain);
+        }
+        let own = (await this.accounts.identitiesOf(session.user)).mapErr(stored)?;
+        if (!(await this.accounts.removeIdentity(session.user, id, Some(session.token))).mapErr(stored)?) {
+            return Ok(IdentityResult.Missing);
+        }
+        await this.note(EventKind.ProviderRemoved, Some(session.user), client, this.clock.now());
+        let to = match ((await this.accounts.userById(session.user)).mapErr(stored)?) {
+            Some(u) => u.email,
+            null => { return Ok(IdentityResult.Done(true)); }
+        };
+        for (i in 0..own.length) {
+            if (own[i].id == id) {
+                let name = match (this.providerOf(borrow own[i])?) {
+                    Some(n) => n,
+                    null => own[i].issuer.clone().mapErr(noMemory)?,
+                };
+                await this.tellOfProvider(MailKind.ProviderRemoved, to.view(), name.view(), borrow own[i].email)?;
+            }
+        }
+        return Ok(IdentityResult.Done(true));
+    }
+
+    /// Whether `token` opens a session of `user`.
+    async fn isOpenOf(borrow this, token: StringView, user: Id?) -> Result<bool, AuthError> {
+        match (await this.session(token)?) {
+            Some(s) => { return Ok(Some(s.user) == user); }
+            null => { return Ok(false); }
+        }
+    }
+
+    /// Logs the user of `identity` in, or renews the session of `token`, when they came back from the visit of `browser`.
+    async fn enter(
+        borrow this,
+        browser: Digest,
+        asked: Asked,
+        identity: borrow Identity,
+        code: StringView?,
+        token: StringView,
+        client: borrow Client,
+    ) -> Result<ProviderResult, AuthError> {
+        let now = this.clock.now();
+        let user = match ((await this.accounts.userById(identity.user)).mapErr(stored)?) {
+            Some(u) => u,
+            null => { return Ok(ProviderResult.Refused); }
+        };
+        if (user.disabled) {
+            await this.note(EventKind.ProviderRefused, Some(user.id), client, now);
+            return Ok(ProviderResult.Refused);
+        }
+        let beside = match (await this.second(borrow user, code, client, now)?) {
+            Second.Proven(Proof.Password) => Beside.Nothing,
+            Second.Proven(Proof.Code(step)) => Beside.Code(step),
+            Second.Proven(Proof.Recovery(digest)) => Beside.Recovery(digest),
+            s => { return Ok(notEntered(s)); }
+        };
+        let proof = Proof.Provider(ProviderProof { visit: browser, identity: identity.id, beside: beside, now: now });
+        if (asked == Asked.LogIn) {
+            match (await this.open(borrow user, proof, client, now)?) {
+                Entry.In(login) => {
+                    await this.note(EventKind.LoggedIn, Some(user.id), client, now);
+                    await this.proven(borrow user, proof, client, now);
+                    return Ok(ProviderResult.Done(login));
+                }
+                Entry.Not(why) => { return Ok(notEntered(await this.unproven(borrow user, why, client, now))); }
+            }
+        }
+        let session = match (await this.session(token)?) {
+            Some(s) => s,
+            null => { return Ok(ProviderResult.NoSession); }
+        };
+        let next = newToken()?;
+        let renewal = Renewal { token: session.token, next: Digest.of(next.view().bytes()), now: now };
+        let done = (await this.accounts.renewSession(renewal, proof)).mapErr(stored)?;
+        if (done != Opened.Done) {
+            return Ok(notEntered(await this.unproven(borrow user, done, client, now)));
+        }
+        await this.proven(borrow user, proof, client, now);
+        match (await this.renewed(next, now)?) {
+            Some(login) => { return Ok(ProviderResult.Done(login)); }
+            null => { return Ok(ProviderResult.NoSession); }
+        }
+    }
+
+    /// Mails the address that a provider says somebody has whom nobody here is connected to.
+    async fn mailOutsider(
+        borrow this,
+        browser: Digest,
+        name: StringView,
+        came: borrow Outsider,
+        until: i64,
+        client: borrow Client,
+    ) -> Result<ProviderResult, AuthError> {
+        let now = this.clock.now();
+        let email = match (borrow came.email) {
+            Some(e) => e.clone().mapErr(noMemory)?,
+            null => { return Ok(ProviderResult.NoAddress); }
+        };
+        let wait = await this.tryAddress("mail", client, this.settings.mailsByAddress, now)?;
+        if (wait > 0) {
+            return Ok(ProviderResult.Wait(wait));
+        }
+        // Too many mails to one address: none is sent, and nobody is told.
+        if (await this.tryKey("mail to", email.view(), this.settings.mailsByAccount, now)? > 0) {
+            return Ok(ProviderResult.Mailed);
+        }
+        if ((await this.accounts.userByEmail(email.view())).mapErr(stored)? is Some(user)) {
+            if (user.disabled) {
+                return Ok(ProviderResult.Mailed);
+            }
+            if ((await this.accounts.secondFactor(user.id)).mapErr(stored)?.isSome()) {
+                await this.tellOfProvider(MailKind.ProviderNeedsLogin, email.view(), name, borrow came.email)?;
+                return Ok(ProviderResult.Mailed);
+            }
+        }
+        await this.mailLink(browser, MailKind.ProviderLogin, email, name, borrow came.email, until)?;
+        return Ok(ProviderResult.Mailed);
+    }
+
+    /// Connects whom a provider knows to `user`, who set out from their account, or mails them the link that it takes.
+    async fn offer(
+        borrow this,
+        browser: Digest,
+        user: Id,
+        name: StringView,
+        came: borrow Outsider,
+        token: StringView,
+        until: i64,
+        client: borrow Client,
+    ) -> Result<ProviderResult, AuthError> {
+        if ((await this.accounts.secondFactor(user)).mapErr(stored)?.isSome()) {
+            return await this.connect(browser, user, name, came, null, token, client);
+        }
+        let now = this.clock.now();
+        let email = match ((await this.accounts.userById(user)).mapErr(stored)?) {
+            Some(u) => u.email,
+            null => { return Ok(ProviderResult.NoSession); }
+        };
+        let wait = await this.tryAddress("mail", client, this.settings.mailsByAddress, now)?;
+        if (wait > 0) {
+            return Ok(ProviderResult.Wait(wait));
+        }
+        let full = await this.tryKey("mail to", email.view(), this.settings.mailsByAccount, now)?;
+        if (full > 0) {
+            return Ok(ProviderResult.Wait(full));
+        }
+        await this.mailLink(browser, MailKind.ConnectProvider, email, name, borrow came.email, until)?;
+        return Ok(ProviderResult.Mailed);
+    }
+
+    /// Mails `to` a link that goes on with the visit of `browser`.
+    async fn mailLink(
+        borrow this,
+        browser: Digest,
+        kind: MailKind,
+        to: String,
+        provider: StringView,
+        outside: borrow String?,
+        until: i64,
+    ) -> Result<void, AuthError> {
+        let token = newToken()?;
+        let link = VisitLink { token: Digest.of(token.view().bytes()), email: to.clone().mapErr(noMemory)? };
+        if ((await this.accounts.linkVisit(browser, link, this.clock.now())).mapErr(stored)?) {
+            var mail = mailOfProvider(kind, to, provider, outside).mapErr(noMemory)?;
+            mail.token = Some(token);
+            mail.expiresAt = Some(until);
+            await this.mailer.send(mail);
+        }
+        return Ok();
+    }
+
+    /// Connects whom a provider knows to `user`, whose session `token` opens.
+    async fn connect(
+        borrow this,
+        browser: Digest,
+        user: Id,
+        name: StringView,
+        came: borrow Outsider,
+        link: Digest?,
+        token: StringView,
+        client: borrow Client,
+    ) -> Result<ProviderResult, AuthError> {
+        let now = this.clock.now();
+        if (!await this.isOpenOf(token, Some(user))?) {
+            return Ok(ProviderResult.NoSession);
+        }
+        let identity = this.identityFor(user, came, now)?;
+        let kept = identity.copy().mapErr(noMemory)?;
+        let own = tokenDigest(token);
+        let most = this.settings.identitiesMost;
+        match ((await this.accounts.connectIdentity(kept, browser, link, own, most, now)).mapErr(stored)?) {
+            IdentityConnected.Done => {}
+            why => { return Ok(notConnected(why)); }
+        }
+        await this.note(EventKind.ProviderConnected, Some(user), client, now);
+        if ((await this.accounts.userById(user)).mapErr(stored)? is Some(u)) {
+            await this.tellOfProvider(MailKind.ProviderConnected, u.email.view(), name, borrow identity.email)?;
+        }
+        return Ok(ProviderResult.Connected(identity));
+    }
+
+    fn identityFor(borrow this, user: Id, came: borrow Outsider, now: i64) -> Result<Identity, AuthError> {
+        let email: String? = match (borrow came.email) {
+            Some(e) => Some(e.clone().mapErr(noMemory)?),
+            null => null,
+        };
+        return Ok(Identity {
+            id: Id.random().mapErr((e) => AuthError.NoRandom)?,
+            user: user,
+            issuer: came.issuer.clone().mapErr(noMemory)?,
+            subject: came.subject.clone().mapErr(noMemory)?,
+            email: email,
+            createdAt: now,
+            usedAt: null,
+        });
+    }
+
+    async fn tellOfProvider(
+        borrow this,
+        kind: MailKind,
+        to: StringView,
+        provider: StringView,
+        outside: borrow String?,
+    ) -> Result<void, AuthError> {
+        let copy = String.from(to).mapErr(noMemory)?;
+        await this.mailer.send(mailOfProvider(kind, copy, provider, outside).mapErr(noMemory)?);
+        return Ok();
+    }
+
+    /// Makes an account for `email`; its id, or null if somebody else has just made it.
+    async fn addUser(borrow this, email: borrow String, now: i64) -> Result<Id?, AuthError> {
+        let fresh = User {
+            id: Id.random().mapErr((e) => AuthError.NoRandom)?,
+            email: email.clone().mapErr(noMemory)?,
+            emailVerifiedAt: null,
+            passwordHash: null,
+            disabled: false,
+            epoch: 0,
+            createdAt: now,
+        };
+        let id = fresh.id;
+        let made = (await this.accounts.createUser(fresh)).mapErr(stored)?;
+        return Ok(if (made == Created.Done) Some(id) else null);
+    }
+
     /// Keeps a new challenge, and says what to ask with it: `user`'s passkeys, or anybody's.
     async fn question(borrow this, asked: Asked, user: Id?, now: i64) -> Result<PasskeyQuestion, AuthError> {
         var bytes = [0u8; 32];
@@ -1502,26 +2035,29 @@ impl Auth {
         match (proof) {
             Proof.Password => {}
             Proof.Passkey(_) => {}
-            Proof.Code(_) => { await this.forget("code of", user.email.view()); }
-            Proof.Recovery(_) => {
-                await this.note(EventKind.RecoveryCodeUsed, Some(user.id), client, now);
-                let left: u32? = match (await this.accounts.secondFactor(user.id)) {
-                    Ok(Some(f)) => Some(f.codesLeft),
-                    _ => null,
-                };
-                if (user.email.clone() is Ok(to)) {
-                    await this.mailer.send(
-                        Mail {
-                            kind: MailKind.RecoveryCodeUsed,
-                            to: to,
-                            token: null,
-                            expiresAt: null,
-                            codesLeft: left,
-                            passkey: null,
-                        },
-                    );
+            Proof.Provider(p) => {
+                match (p.beside) {
+                    Beside.Nothing => {}
+                    Beside.Code(_) => { await this.forget("code of", user.email.view()); }
+                    Beside.Recovery(_) => { await this.recovered(user, client, now); }
                 }
             }
+            Proof.Code(_) => { await this.forget("code of", user.email.view()); }
+            Proof.Recovery(_) => { await this.recovered(user, client, now); }
+        }
+    }
+
+    /// Notes that a recovery code was used, and tells the user.
+    async fn recovered(borrow this, user: borrow User, client: borrow Client, now: i64) {
+        await this.note(EventKind.RecoveryCodeUsed, Some(user.id), client, now);
+        let left: u32? = match (await this.accounts.secondFactor(user.id)) {
+            Ok(Some(f)) => Some(f.codesLeft),
+            _ => null,
+        };
+        if (user.email.clone() is Ok(to)) {
+            var mail = Mail.plain(MailKind.RecoveryCodeUsed, to);
+            mail.codesLeft = left;
+            await this.mailer.send(mail);
         }
     }
 
@@ -1533,6 +2069,10 @@ impl Auth {
             Opened.BadCode => {
                 await this.note(EventKind.CodeRefused, Some(user.id), client, now);
                 return Some(Second.WrongCode);
+            }
+            Opened.BadProvider => {
+                await this.note(EventKind.ProviderRefused, Some(user.id), client, now);
+                return null;
             }
             _ => { return null; }
         }
@@ -1688,16 +2228,10 @@ impl Auth {
             expiresAt: until,
         };
         if ((await this.accounts.putToken(kept, proof, this.clock.now())).mapErr(stored)?) {
-            await this.mailer.send(
-                Mail {
-                    kind: kind,
-                    to: to,
-                    token: Some(token),
-                    expiresAt: Some(until),
-                    codesLeft: null,
-                    passkey: null,
-                },
-            );
+            var mail = Mail.plain(kind, to);
+            mail.token = Some(token);
+            mail.expiresAt = Some(until);
+            await this.mailer.send(mail);
         }
         return Ok();
     }
@@ -1713,9 +2247,9 @@ impl Auth {
             Some(p) => Some(String.from(p).mapErr(noMemory)?),
             null => null,
         };
-        await this.mailer.send(
-            Mail { kind: kind, to: copy, token: null, expiresAt: null, codesLeft: null, passkey: name },
-        );
+        var mail = Mail.plain(kind, copy);
+        mail.passkey = name;
+        await this.mailer.send(mail);
         return Ok();
     }
 
@@ -1756,6 +2290,56 @@ fn notChanged(why: Second?) -> PasswordResult => match (why) {
     Some(Second.Wait(ms)) => PasswordResult.Wait(ms),
     _ => PasswordResult.Refused,
 };
+
+/// The same for a visit to another provider.
+fn notEntered(why: Second?) -> ProviderResult => match (why) {
+    Some(Second.NeedsCode) => ProviderResult.NeedsCode,
+    Some(Second.WrongCode) => ProviderResult.WrongCode,
+    Some(Second.CodesStopped) => ProviderResult.CodesStopped,
+    Some(Second.NeedsPasskey) => ProviderResult.NeedsPasskey,
+    Some(Second.Wait(ms)) => ProviderResult.Wait(ms),
+    _ => ProviderResult.Refused,
+};
+
+/// Whether `t` can be part of an identity: 1 to `most` characters of ASCII that can be seen (OpenID Connect Core §2).
+fn isName(t: StringView, most: usize) -> bool {
+    for (c in t.bytes()) {
+        if (c <= ' ' || c > '~') {
+            return false;
+        }
+    }
+    return t.length > 0 && t.length <= most;
+}
+
+/// Why an identity was not connected.
+fn notConnected(why: IdentityConnected) -> ProviderResult => match (why) {
+    IdentityConnected.NeedsLink => ProviderResult.NoVisit,
+    IdentityConnected.NeedsSession => ProviderResult.LogInFirst,
+    IdentityConnected.Full => ProviderResult.Full,
+    IdentityConnected.Taken => ProviderResult.Taken,
+    _ => ProviderResult.Refused,
+};
+
+/// Who set out on a visit for `asked`, if they were logged in.
+fn travellerOf(asked: Asked) -> Id? => match (asked) {
+    Asked.LogIn => null,
+    Asked.Confirm(user) => Some(user),
+    Asked.Add(user) => Some(user),
+};
+
+fn mailOfProvider(
+    kind: MailKind,
+    to: String,
+    provider: StringView,
+    outside: borrow String?,
+) -> Result<Mail, AllocError> {
+    var mail = Mail.plain(kind, to);
+    mail.provider = Some(String.from(provider)?);
+    if (outside is Some(address)) {
+        mail.outside = Some(address.clone()?);
+    }
+    return Ok(mail);
+}
 
 /// `typed` as a passkey's name: without space around it, and the first 100 bytes. Null if nothing is left, or if it would
 /// end a line of a mail.

@@ -14,6 +14,8 @@ public enum SiteError {
     NotSecure,
     /// The passkeys of the `Auth` are for the pages of another origin (`Auth.withPasskeys`), so none would be taken here.
     OtherPasskeys,
+    /// The page for `AuthSite.returningTo` is no path of this site.
+    BadPage,
     OutOfMemory,
 }
 
@@ -23,6 +25,7 @@ public struct AuthSite {
     private origin: String;
     private secure: bool;
     private proxied: bool;
+    private page: String;
 }
 
 impl AuthSite {
@@ -48,6 +51,7 @@ impl AuthSite {
             origin: String.from(origin).mapErr((e) => SiteError.OutOfMemory)?,
             secure: secure,
             proxied: false,
+            page: String.from("/provider").mapErr((e) => SiteError.OutOfMemory)?,
         });
     }
 
@@ -58,6 +62,26 @@ impl AuthSite {
         site.proxied = true;
         return site;
     }
+
+    /// The page that a browser comes to after it was at another provider (`Auth.withProviders`), in place of `/provider`:
+    /// `path` with `?result=` and what came of it, as the table of `AuthRoutes` has it.
+    public fn returningTo(this, path: StringView) -> Result<AuthSite, SiteError> {
+        // A second slash, or what browsers take for one, would be another site.
+        if (!path.startsWith("/") || path.startsWith("//")) {
+            return Err(SiteError.BadPage);
+        }
+        for (c in path.bytes()) {
+            if (c <= ' ' || c > '~' || c == '?' || c == '#' || c == '\\') {
+                return Err(SiteError.BadPage);
+            }
+        }
+        var site = this;
+        site.page = String.from(path).mapErr((e) => SiteError.OutOfMemory)?;
+        return Ok(site);
+    }
+
+    fn resultPage(borrow this, result: StringView) -> Result<String, AllocError> =>
+        String.format($"{this.page}?result={result}");
 
     /// The flows.
     public fn auth(borrow this) -> borrow Auth => borrow this.flows;
@@ -89,20 +113,26 @@ impl AuthSite {
     /// subdomain can set one that is sent here.
     fn cookieName(borrow this) -> StringView => if (this.secure) "__Host-session" else "session";
 
+    /// The same for the cookie of a browser that is at another provider.
+    fn visitName(borrow this) -> StringView => if (this.secure) "__Host-visit" else "visit";
+
     /// The token in the request's cookie; empty when there is none.
-    fn token<region r>(borrow this, request: borrow(r) Request<r>) -> StringView<r> {
-        let value = Cookies.get(request, this.cookieName()) ?? { return ""; };
-        return StringView.fromUtf8(value) ?? "";
-    }
+    fn token<region r>(borrow this, request: borrow(r) Request<r>) -> StringView<r> =>
+        cookieIn(request, this.cookieName());
+
+    /// The token of the browser's visit to another provider; empty when there is none.
+    fn visit<region r>(borrow this, request: borrow(r) Request<r>) -> StringView<r> =>
+        cookieIn(request, this.visitName());
 
     fn setCookie(
         borrow this,
         exchange: borrow mut Exchange,
+        name: StringView,
         token: StringView,
         seconds: u32,
     ) -> Result<void, HandlerError> {
-        // `Lax` and not `Strict`: whoever follows a link from a mail is still logged in.
-        var cookie = SetCookie.create(this.cookieName(), token.bytes()).withMaxAge(seconds);
+        // `Lax` and not `Strict`: whoever follows a link from a mail, or comes back from a provider, is still logged in.
+        var cookie = SetCookie.create(name, token.bytes()).withMaxAge(seconds);
         if (this.secure) {
             cookie = cookie.withSecure();
         }
@@ -112,7 +142,7 @@ impl AuthSite {
     /// Gives the browser the session of `login`.
     fn admit(borrow this, exchange: borrow mut Exchange, login: borrow Login) -> Result<void, HandlerError> {
         let left = (login.session.expiresAt - Clock.unixMillis()) / 1000;
-        return this.setCookie(exchange, login.token.view(), saturatingTruncate<u32>(left));
+        return this.setCookie(exchange, this.cookieName(), login.token.view(), saturatingTruncate<u32>(left));
     }
 
     /// Whether `request` may be another site's doing. A browser sends this site's cookie also with requests that pages of
@@ -137,8 +167,13 @@ impl AuthSite {
             null => {}
         }
         // No browser of these days. Without a cookie there is nothing to abuse.
-        return Cookies.get(request, this.cookieName()).isSome();
+        return Cookies.get(request, this.cookieName()).isSome() || Cookies.get(request, this.visitName()).isSome();
     }
+}
+
+fn cookieIn<region r>(request: borrow(r) Request<r>, name: StringView) -> StringView<r> {
+    let value = Cookies.get(request, name) ?? { return ""; };
+    return StringView.fromUtf8(value) ?? "";
 }
 
 /// Whether `place` is a host, and a port that is not `usual`, as they are in an `Origin`.

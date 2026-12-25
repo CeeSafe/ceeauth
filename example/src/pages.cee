@@ -52,8 +52,8 @@ const PAGE: StringView = """
       <h2>Choose a password</h2>
       <form id="choose-password">
         <label>New password <input name="password" type="password" autocomplete="new-password" required></label>
-        <label id="remove-passkeys" class="box" hidden><input name="removePasskeys" type="checkbox">
-          Remove my passkeys too: somebody else was in my account</label>
+        <label id="remove-passkeys" class="box" hidden><input name="removeOthers" type="checkbox">
+          Remove my passkeys and the other providers too: somebody else was in my account</label>
         <button>Use this password</button>
       </form>
     </section>
@@ -320,7 +320,7 @@ const SCRIPT: StringView = """
     onSubmit("sign-up", (f) => send("/sign-up", f, checkMail));
     onSubmit("forgot", (f) => send("/password-reset", f, checkMail));
     onSubmit("log-in", (f, form) => send("/login", f, () => location.assign("/account"), form));
-    onSubmit("choose-password", (f) => send("/password", { token, password: f.password, removePasskeys: !!f.removePasskeys },
+    onSubmit("choose-password", (f) => send("/password", { token, password: f.password, removeOthers: !!f.removeOthers },
       // Without a session: the user has a second factor, and logs in with it.
       (session) => location.assign(session ? "/account" : "/log-in")));
     onSubmit("confirm-email", () => send("/confirm-email", { token }, () => location.assign("/account")));

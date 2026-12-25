@@ -176,13 +176,13 @@ impl AuthStore for PostgresStore {
         borrow this,
         token: Digest,
         passwordHash: StringView,
-        dropPasskeys: bool,
+        dropOthers: bool,
         now: i64,
     ) -> Result<Id?, StoreError> {
         return await asked<Id?>(
             borrow this.pool,
             Kind.Whole,
-            async (c) => await resetPassword(c, token, passwordHash, dropPasskeys, now),
+            async (c) => await resetPassword(c, token, passwordHash, dropOthers, now),
         );
     }
 
@@ -300,6 +300,68 @@ impl AuthStore for PostgresStore {
             borrow this.pool,
             Kind.Whole,
             async (c) => await requirePasskeys(c, user, codes, keep, proof),
+        );
+    }
+
+    async fn putVisit(borrow this, visit: Visit) -> Result<void, StoreError> {
+        return await asked<void>(borrow this.pool, Kind.Single, async (c) => await putVisit(c, borrow visit));
+    }
+
+    async fn visit(borrow this, browser: Digest, now: i64) -> Result<Visit?, StoreError> {
+        return await asked<Visit?>(borrow this.pool, Kind.Reading, async (c) => await visit(c, browser, now));
+    }
+
+    async fn returnVisit(
+        borrow this,
+        browser: Digest,
+        outsider: Outsider,
+        now: i64,
+        until: i64,
+    ) -> Result<bool, StoreError> {
+        return await asked<bool>(
+            borrow this.pool,
+            Kind.Single,
+            async (c) => await returnVisit(c, browser, borrow outsider, now, until),
+        );
+    }
+
+    async fn linkVisit(borrow this, browser: Digest, link: VisitLink, now: i64) -> Result<bool, StoreError> {
+        return await asked<bool>(
+            borrow this.pool,
+            Kind.Single,
+            async (c) => await linkVisit(c, browser, borrow link, now),
+        );
+    }
+
+    async fn connectIdentity(
+        borrow this,
+        identity: Identity,
+        browser: Digest,
+        link: Digest?,
+        session: Digest?,
+        most: u32,
+        now: i64,
+    ) -> Result<IdentityConnected, StoreError> {
+        return await asked<IdentityConnected>(
+            borrow this.pool,
+            Kind.Whole,
+            async (c) => await connectIdentity(c, borrow identity, browser, link, session, most, now),
+        );
+    }
+
+    async fn identity(borrow this, issuer: StringView, subject: StringView) -> Result<Identity?, StoreError> {
+        return await asked<Identity?>(borrow this.pool, Kind.Reading, async (c) => await identity(c, issuer, subject));
+    }
+
+    async fn identitiesOf(borrow this, user: Id) -> Result<Vector<Identity>, StoreError> {
+        return await asked<Vector<Identity>>(borrow this.pool, Kind.Reading, async (c) => await identitiesOf(c, user));
+    }
+
+    async fn removeIdentity(borrow this, user: Id, identity: Id, keep: Digest?) -> Result<bool, StoreError> {
+        return await asked<bool>(
+            borrow this.pool,
+            Kind.Whole,
+            async (c) => await removeIdentity(c, user, identity, keep),
         );
     }
 
@@ -454,6 +516,7 @@ impl AuthStore for PostgresStore {
             "DELETE FROM ceeauth_sessions WHERE idle_until <= $1 OR expires_at <= $1",
             "DELETE FROM ceeauth_tokens WHERE expires_at <= $1",
             "DELETE FROM ceeauth_challenges WHERE expires_at <= $1",
+            "DELETE FROM ceeauth_visits WHERE expires_at <= $1",
             "DELETE FROM ceeauth_second_factor_drafts WHERE until <= $1",
             "DELETE FROM ceeauth_invitations WHERE expires_at <= $1",
             "DELETE FROM ceeauth_throttles WHERE until <= $1",

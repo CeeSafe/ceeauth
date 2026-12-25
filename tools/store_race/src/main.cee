@@ -143,8 +143,49 @@ async fn inviting(store: borrow Box<dyn AuthStore + Send + Share>, n: u64) -> Re
     return Ok();
 }
 
+fn outsider(n: u64) -> Outsider => Outsider {
+    issuer: text("https://acme.test"),
+    subject: numbered(n),
+    email: Some(String.format($"travelling{n}@x")!),
+};
+
+fn identityOf(owner: Id, id: u64, n: u64) -> Identity => Identity {
+    id: Id.fromU64(id),
+    user: owner,
+    issuer: text("https://acme.test"),
+    subject: numbered(n),
+    email: null,
+    createdAt: 1,
+    usedAt: null,
+};
+
+fn travel(browser: Digest) -> Visit =>
+    Visit { browser: browser, provider: text("acme"), asked: Asked.LogIn, expiresAt: 1000, outsider: null, link: null };
+
+/// A user who is number `n`, and three visits to a provider: one that nobody has come back from, one with a link that was
+/// mailed to them, and one of an identity that is theirs already.
+async fn travelling(store: borrow Box<dyn AuthStore + Send + Share>, n: u64) -> Result<void, StoreError> {
+    let who = Id.fromU64(n);
+    let mailed = VisitLink { token: digest(22, n), email: String.format($"travelling{n}@x")! };
+    let first = VisitLink { token: digest(24, n), email: String.format($"travelling{n}@x")! };
+    let _ = await store.createUser(person(n, String.format($"travelling{n}@x")!))?;
+    await store.putVisit(travel(digest(20, n)))?;
+    await store.putVisit(travel(digest(21, n)))?;
+    await store.putVisit(travel(digest(23, n)))?;
+    let here = await store.returnVisit(digest(21, n), outsider(n), 1, 1000)? &&
+        await store.linkVisit(digest(21, n), mailed, 1)? &&
+        await store.returnVisit(digest(23, n), outsider(n + 5000000), 1, 1000)? &&
+        await store.linkVisit(digest(23, n), first, 1)?;
+    let old = identityOf(who, n, n + 5000000);
+    let link = Some(digest(24, n));
+    if (!here || await store.connectIdentity(old, digest(23, n), link, null, 10, 1)? != IdentityConnected.Done) {
+        Process.exit(5);
+    }
+    return Ok();
+}
+
 /// What the races are about: for each round a session, a token to reset a password, a second factor, a question for a
-/// passkey, and a link to add one.
+/// passkey, a link to add one, and three visits to a provider.
 async fn prepare(place: StringView, rounds: u64) -> Result<void, StoreError> {
     let store = await opened(place);
     for (r in 0..rounds) {
@@ -160,6 +201,7 @@ async fn prepare(place: StringView, rounds: u64) -> Result<void, StoreError> {
         }, null, 0)?;
         await careful(borrow store, 1500000 + r)?;
         await inviting(borrow store, 1700000 + r)?;
+        await travelling(borrow store, 1800000 + r)?;
     }
     return await careful(borrow store, 1499999);
 }
@@ -211,9 +253,24 @@ async fn race(place: StringView, rounds: u64, me: u64) -> Result<void, StoreErro
             20,
             2,
         )? == PasskeyAdded.Done;
-        await AsyncConsole.writeLine(
-            String.format($"{created} {renewed} {reset} {tried} {coded} {recovered} {guessed} {keyed} {more}")!.view(),
+        let guest = 1800000 + r;
+        let came = await store.returnVisit(digest(20, guest), outsider(mine), 2, 1000)?;
+        let theirs = identityOf(Id.fromU64(guest), 80000000 + mine, guest);
+        let mailed = Some(digest(22, guest));
+        let joined =
+            await store.connectIdentity(theirs, digest(21, guest), mailed, null, 10, 2)? == IdentityConnected.Done;
+        let fourth = visit(Id.fromU64(guest), 80000000 + mine, digest(25, mine), text(""));
+        let through = ProviderProof {
+            visit: digest(23, guest),
+            identity: Id.fromU64(guest),
+            beside: Beside.Nothing,
+            now: 2,
+        };
+        let entered = await store.createSession(fourth, 0, Proof.Provider(through))? == Opened.Done;
+        let before = String.format(
+            $"{created} {renewed} {reset} {tried} {coded} {recovered} {guessed} {keyed} {more}",
         )!;
+        await AsyncConsole.writeLine(String.format($"{before} {came} {joined} {entered}")!.view())!;
     }
     return Ok();
 }

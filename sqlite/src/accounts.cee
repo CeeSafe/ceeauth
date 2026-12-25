@@ -126,6 +126,7 @@ fn setDisabled(c: borrow mut Connection, user: Id, disabled: bool) -> Result<boo
     dropTokens(c, user)?;
     dropDraft(c, user)?;
     dropChallenges(c, user)?;
+    dropVisits(c, user)?;
     dropInvitationsBy(c, user, null, Role.Member)?;
     return Ok(true);
 }
@@ -145,7 +146,9 @@ fn deleteUser(c: borrow mut Connection, user: Id) -> Result<Change, StoreError> 
     dropTokens(c, user)?;
     let _ = dropSecondFactor(c, user, null)?;
     dropPasskeys(c, user)?;
+    dropIdentities(c, user)?;
     dropChallenges(c, user)?;
+    dropVisits(c, user)?;
     dropInvitationsBy(c, user, null, Role.Member)?;
     let _ = run(c, "DELETE FROM ceeauth_members WHERE user_id = ?1", Args.none().id(user)?)?;
     let _ = run(c, "DELETE FROM ceeauth_users WHERE id = ?1", Args.none().id(user)?)?;
@@ -264,7 +267,7 @@ fn resetPassword(
     c: borrow mut Connection,
     token: Digest,
     hash: StringView,
-    dropsPasskeys: bool,
+    dropsOthers: bool,
     now: i64,
 ) -> Result<Id?, StoreError> {
     let user = tokenOwner(c, token, Purpose.ResetPassword, now)? ?? { return Ok(null); };
@@ -275,8 +278,9 @@ fn resetPassword(
     )?;
     let _ = dropSessions(c, user, null)?;
     dropLinks(c, user)?;
-    if (dropsPasskeys && secondFactor(c, user)?.isNull()) {
+    if (dropsOthers && secondFactor(c, user)?.isNull()) {
         dropPasskeys(c, user)?;
+        dropIdentities(c, user)?;
     }
     return Ok(Some(user));
 }
@@ -319,6 +323,7 @@ fn purge(c: borrow mut Connection, now: i64) -> Result<u64, StoreError> {
     )?;
     gone += run(c, "DELETE FROM ceeauth_tokens WHERE expires_at <= ?1", Args.none().integer(now)?)?;
     gone += run(c, "DELETE FROM ceeauth_challenges WHERE expires_at <= ?1", Args.none().integer(now)?)?;
+    gone += run(c, "DELETE FROM ceeauth_visits WHERE expires_at <= ?1", Args.none().integer(now)?)?;
     gone += run(c, "DELETE FROM ceeauth_second_factor_drafts WHERE until <= ?1", Args.none().integer(now)?)?;
     gone += run(c, "DELETE FROM ceeauth_invitations WHERE expires_at <= ?1", Args.none().integer(now)?)?;
     gone += run(c, "DELETE FROM ceeauth_throttles WHERE until <= ?1", Args.none().integer(now)?)?;

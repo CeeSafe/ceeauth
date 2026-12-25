@@ -446,8 +446,14 @@ fn aSealedSecretIsItsUsers() -> Result<void, TestFailure> {
     Check.isFalse(again == sealed, "the same secret is sealed in another way each time")?;
     let digits = "0123456789abcdef0123456789ABCDEF0123456789abcdef0123456789abcde";
     Check.isTrue(SecretKey.parse(digits).isNull(), "a key has 64 digits")?;
-    Check.isTrue(SecretKey.parse("g123456789abcdef0123456789ABCDEF0123456789abcdef0123456789abcdef").isNull(), "hexadecimal ones")?;
-    return Check.isTrue(SecretKey.parse(" 0123456789abcdef0123456789ABCDEF0123456789abcdef0123456789abcdef\n").isSome(), "a file may end its line");
+    Check.isTrue(
+        SecretKey.parse("g123456789abcdef0123456789ABCDEF0123456789abcdef0123456789abcdef").isNull(),
+        "hexadecimal ones",
+    )?;
+    return Check.isTrue(
+        SecretKey.parse(" 0123456789abcdef0123456789ABCDEF0123456789abcdef0123456789abcdef\n").isSome(),
+        "a file may end its line",
+    );
 }
 
 /// What `text` is read as, for the user `n`, if it is a recovery code.
@@ -466,7 +472,13 @@ fn whatPeopleType() -> Result<void, TestFailure> {
     }
     Check.isFalse(recovery(1, "0101-ABCD-0101-WXYV") == digest, "another code")?;
     Check.isFalse(recovery(2, code) == digest, "the same code is another for another user")?;
-    for (none in ["0101-ABCD-0101-WXYU", "0101-ABCD-0101-WXY", "0101-ABCD-0101-WXYZ0", "0101-ABCD-0101-WXY!", "123456"]) {
+    for (none in [
+        "0101-ABCD-0101-WXYU",
+        "0101-ABCD-0101-WXY",
+        "0101-ABCD-0101-WXYZ0",
+        "0101-ABCD-0101-WXY!",
+        "123456",
+    ]) {
         Check.isTrue(recovery(1, none).isNull(), none)?;
     }
     for (six in ["123456", "123 456", " 12-34-56 "]) {

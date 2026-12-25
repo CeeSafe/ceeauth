@@ -130,6 +130,7 @@ async fn setDisabled(c: borrow mut PgConnection, user: Id, disabled: bool) -> Re
     await dropTokens(c, user)?;
     await dropDraft(c, user)?;
     await dropChallenges(c, user)?;
+    await dropVisits(c, user)?;
     await dropInvitationsBy(c, user, null, Role.Member)?;
     return Ok(true);
 }
@@ -149,7 +150,9 @@ async fn deleteUser(c: borrow mut PgConnection, user: Id) -> Result<Change, Fail
     await dropTokens(c, user)?;
     let _ = await dropSecondFactor(c, user, null)?;
     await dropPasskeys(c, user)?;
+    await dropIdentities(c, user)?;
     await dropChallenges(c, user)?;
+    await dropVisits(c, user)?;
     await dropInvitationsBy(c, user, null, Role.Member)?;
     let _ = await run(c, "DELETE FROM ceeauth_members WHERE user_id = $1", Args.none().id(user)?)?;
     let _ = await run(c, "DELETE FROM ceeauth_users WHERE id = $1", Args.none().id(user)?)?;
@@ -273,7 +276,7 @@ async fn resetPassword(
     c: borrow mut PgConnection,
     token: Digest,
     hash: StringView,
-    dropsPasskeys: bool,
+    dropsOthers: bool,
     now: i64,
 ) -> Result<Id?, Failure> {
     let user = await tokenOwner(c, token, Purpose.ResetPassword, now)? ?? { return Ok(null); };
@@ -284,8 +287,9 @@ async fn resetPassword(
     )?;
     let _ = await dropSessions(c, user, null)?;
     await dropLinks(c, user)?;
-    if (dropsPasskeys && await secondFactor(c, user)?.isNull()) {
+    if (dropsOthers && await secondFactor(c, user)?.isNull()) {
         await dropPasskeys(c, user)?;
+        await dropIdentities(c, user)?;
     }
     return Ok(Some(user));
 }

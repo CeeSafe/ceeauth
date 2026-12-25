@@ -1,0 +1,494 @@
+// The rules about other providers.
+import ceeauth;
+
+/// The account `n` at a provider.
+fn outsiderOf(n: u8) -> Result<Outsider, TestFailure> => Ok(Outsider {
+    issuer: text("https://acme.test")?,
+    subject: String.format($"{n}").mapErr((e) => TestFailure.create("out of memory"))?,
+    email: Some(text("zoë@acme.test")?),
+});
+
+/// The same, connected to `owner`.
+fn identityOf(owner: Id, n: u8) -> Result<Identity, TestFailure> {
+    let o = outsiderOf(n)?;
+    return Ok(Identity {
+        id: Id.fromU64(700 + n as u64),
+        user: owner,
+        issuer: o.issuer,
+        subject: o.subject,
+        email: o.email,
+        createdAt: 1000,
+        usedAt: null,
+    });
+}
+
+/// Keeps the visit `n`, good until 1600.
+async fn set(store: borrow dyn AuthStore, n: u8, asked: Asked) -> Result<void, TestFailure> => ok(await store.putVisit(
+    Visit {
+        browser: digest(n),
+        provider: text("acme")?,
+        asked: asked,
+        expiresAt: 1600,
+        outsider: null,
+        link: null,
+    },
+));
+
+/// The account `who` comes back from the visit `n`, which is good until 2000 then.
+async fn back(store: borrow dyn AuthStore, n: u8, who: u8) -> Result<bool, TestFailure> =>
+    ok(await store.returnVisit(digest(n), outsiderOf(who)?, 1000, 2000));
+
+/// Both.
+async fn been(store: borrow dyn AuthStore, n: u8, asked: Asked, who: u8) -> Result<void, TestFailure> {
+    await set(store, n, asked)?;
+    return Check.isTrue(await back(store, n, who)?, "somebody comes back");
+}
+
+/// Mails the link `n` to `email`, for the visit `n`.
+async fn mailed(store: borrow dyn AuthStore, n: u8, email: StringView) -> Result<bool, TestFailure> =>
+    ok(await store.linkVisit(digest(n), VisitLink { token: digest(n + 1), email: text(email)? }, 1000));
+
+/// Connects the account `who` to `owner` after the visit `n`, with the link `link` and the session `session`.
+async fn tie(
+    store: borrow dyn AuthStore,
+    owner: Id,
+    who: u8,
+    n: u8,
+    link: u8?,
+    session: u8?,
+) -> Result<IdentityConnected, TestFailure> => await tieAt(store, owner, who, n, link, session, 1000);
+
+async fn tieAt(
+    store: borrow dyn AuthStore,
+    owner: Id,
+    who: u8,
+    n: u8,
+    link: u8?,
+    session: u8?,
+    now: i64,
+) -> Result<IdentityConnected, TestFailure> {
+    let l: Digest? = match (link) {
+        Some(x) => Some(digest(x)),
+        null => null,
+    };
+    let s: Digest? = match (session) {
+        Some(x) => Some(digest(x)),
+        null => null,
+    };
+    return ok(await store.connectIdentity(identityOf(owner, who)?, digest(n), l, s, 3, now));
+}
+
+/// Connects the account `who` to `owner`, whose address is `email`, by the visit 210 to log in, which is left.
+async fn connected(store: borrow dyn AuthStore, owner: Id, email: StringView, who: u8) -> Result<void, TestFailure> {
+    await been(store, 210, Asked.LogIn, who)?;
+    Check.isTrue(await mailed(store, 210, email)?, "a link is kept")?;
+    let r = await tie(store, owner, who, 210, Some(211), null)?;
+    Check.isTrue(r == IdentityConnected.Done, "an identity is connected")?;
+    // So that the next one can use the name again.
+    let done = await enterWithProvider(store, owner, 212, who, 210, Beside.Nothing)?;
+    Check.isTrue(done == Opened.Done, "and logs in")?;
+    let _ = ok(await store.endSession(digest(212)))?;
+    return Ok();
+}
+
+fn vouched(who: u8, n: u8, beside: Beside) -> Proof => Proof.Provider(ProviderProof {
+    visit: digest(n),
+    identity: Id.fromU64(700 + who as u64),
+    beside: beside,
+    now: 1000,
+});
+
+/// Opens the session `session` for `owner` as the account `who`, after the visit `n`.
+async fn enterWithProvider(
+    store: borrow dyn AuthStore,
+    owner: Id,
+    session: u8,
+    who: u8,
+    n: u8,
+    beside: Beside,
+) -> Result<Opened, TestFailure> {
+    let epoch = await user(store, owner)?.epoch;
+    return ok(await store.createSession(visit(owner, session)?, epoch, vouched(who, n, beside)));
+}
+
+async fn ownIdentities(store: borrow dyn AuthStore, owner: Id) -> Result<u64, TestFailure> =>
+    Ok(ok(await store.identitiesOf(owner))?.length as u64);
+
+async fn visits(store: borrow dyn AuthStore) -> Result<void, TestFailure> {
+    let a = await add(store, 1, "a@x")?;
+    Check.isTrue(ok(await store.visit(digest(10), 1000))?.isNull(), "there is none at first")?;
+    await set(store, 10, Asked.LogIn)?;
+    await set(store, 20, Asked.Confirm(a))?;
+    await set(store, 30, Asked.Add(a))?;
+    for (n in [10u8, 20, 30]) {
+        let v = ok(await store.visit(digest(n), 1599))? ?? { return Check.fail("a visit is kept"); };
+        let asked = if (n == 10) Asked.LogIn else if (n == 20) Asked.Confirm(a) else Asked.Add(a);
+        Check.isTrue(v.asked == asked && v.browser == digest(n) && v.expiresAt == 1600, "as it was given")?;
+        Check.equalText("acme", v.provider.view())?;
+        Check.isTrue(v.outsider.isNull() && v.link.isNull(), "with nobody in it")?;
+    }
+    Check.isTrue(ok(await store.visit(digest(10), 1600))?.isNull(), "it is over when it says")?;
+    Check.isFalse(await mailed(store, 10, "a@x")?, "there is no link before somebody comes back")?;
+
+    // Somebody comes back once, in time.
+    let late = ok(await store.returnVisit(digest(10), outsiderOf(1)?, 1600, 2000))?;
+    Check.isFalse(late, "nobody comes back too late")?;
+    Check.isFalse(await back(store, 11, 1)?, "nor from no visit")?;
+    Check.isTrue(await back(store, 10, 1)?, "somebody comes back")?;
+    Check.isFalse(await back(store, 10, 2)?, "once")?;
+    let v = ok(await store.visit(digest(10), 1999))? ?? { return Check.fail("it is good for longer then"); };
+    Check.isTrue(ok(await store.visit(digest(10), 2000))?.isNull(), "until it says")?;
+    let who = v.outsider ?? { return Check.fail("who came back is kept"); };
+    Check.equalText("https://acme.test", who.issuer.view())?;
+    Check.equalText("1", who.subject.view())?;
+    Check.isTrue(who.email == Some(text("zoë@acme.test")?), "with the address")?;
+    var bare = outsiderOf(3)?;
+    bare.email = null;
+    Check.isTrue(ok(await store.returnVisit(digest(20), bare, 1000, 2000))?, "somebody comes back")?;
+    let without = ok(await store.visit(digest(20), 1000))? ?? { return Check.fail("a visit is kept"); };
+    let nobody = without.outsider ?? { return Check.fail("who came back is kept"); };
+    Check.isTrue(nobody.email.isNull(), "no address stays none")?;
+
+    // One link is mailed.
+    let old = ok(await store.linkVisit(digest(10), VisitLink { token: digest(11), email: text("a@x")? }, 2000))?;
+    Check.isFalse(old, "not when it is over")?;
+    Check.isTrue(await mailed(store, 10, "o'zoë@x")?, "a link is kept")?;
+    Check.isFalse(await mailed(store, 10, "b@x")?, "once")?;
+    let linked = ok(await store.visit(digest(10), 1000))? ?? { return Check.fail("a visit is kept"); };
+    let link = linked.link ?? { return Check.fail("the link is kept"); };
+    Check.isTrue(link.token == digest(11), "with its token")?;
+    Check.equalText("o'zoë@x", link.email.view())?;
+
+    // What is over goes, and what was asked of a user goes with them.
+    Check.equalU64(1, ok(await store.purge(1600))?)?;
+    Check.isTrue(ok(await store.visit(digest(30), 1000))?.isNull(), "what is over is purged")?;
+    Check.isTrue(ok(await store.visit(digest(10), 1000))?.isSome(), "what is not stays")?;
+    await set(store, 30, Asked.Add(a))?;
+    Check.isTrue(ok(await store.setDisabled(a, true))?, "a user is disabled")?;
+    for (n in [20u8, 30]) {
+        Check.isTrue(ok(await store.visit(digest(n), 1000))?.isNull(), "their visits end")?;
+    }
+    Check.isTrue(ok(await store.setDisabled(a, false))?, "a user is enabled")?;
+    await set(store, 30, Asked.Add(a))?;
+    Check.isTrue(ok(await store.deleteUser(a))? == Change.Done, "a user is deleted")?;
+    Check.isTrue(ok(await store.visit(digest(30), 1000))?.isNull(), "their visits end")?;
+    return Check.isTrue(ok(await store.visit(digest(10), 1000))?.isSome(), "one to log in is nobody's");
+}
+
+async fn connectingByMail(store: borrow dyn AuthStore) -> Result<void, TestFailure> {
+    let a = await add(store, 1, "a@x")?;
+    let b = await add(store, 2, "b@x")?;
+    await set(store, 10, Asked.LogIn)?;
+    Check.isTrue(await tie(store, a, 1, 10, null, null)? == IdentityConnected.Refused, "nobody came back")?;
+    Check.isTrue(await back(store, 10, 1)?, "somebody comes back")?;
+    Check.isTrue(await tie(store, a, 1, 10, null, null)? == IdentityConnected.NeedsLink, "it takes a link")?;
+    Check.isTrue(await tie(store, a, 1, 10, Some(11), null)? == IdentityConnected.NeedsLink, "that was mailed")?;
+    Check.isTrue(await mailed(store, 10, "a@x")?, "a link is kept")?;
+    let links: [u8?; 3] = [null, Some(10), Some(12)];
+    for (l in links) {
+        Check.isTrue(await tie(store, a, 1, 10, l, null)? == IdentityConnected.NeedsLink, "it takes this link")?;
+    }
+    Check.isTrue(await tie(store, b, 1, 10, Some(11), null)? == IdentityConnected.NeedsLink, "of this user")?;
+    Check.isTrue(await tie(store, a, 2, 10, Some(11), null)? == IdentityConnected.Refused, "for who came back")?;
+    Check.isTrue(await tie(store, a, 1, 11, Some(11), null)? == IdentityConnected.Refused, "in this browser")?;
+    Check.isTrue(await tie(store, Id.fromU64(9), 1, 10, Some(11), null)? == IdentityConnected.Refused, "a user")?;
+    let late = await tieAt(store, a, 1, 10, Some(11), null, 2000)?;
+    Check.isTrue(late == IdentityConnected.Refused, "in time")?;
+    Check.isTrue(ok(await store.setDisabled(a, true))?, "a user is disabled")?;
+    Check.isTrue(await tie(store, a, 1, 10, Some(11), null)? == IdentityConnected.Refused, "who may log in")?;
+    Check.isTrue(ok(await store.setDisabled(a, false))?, "a user is enabled")?;
+    Check.isTrue(await user(store, a)?.emailVerifiedAt.isNull(), "nothing has changed")?;
+    Check.isTrue(ok(await store.identity("https://acme.test", "1"))?.isNull(), "nobody is connected")?;
+
+    Check.isTrue(await tieAt(store, a, 1, 10, Some(11), null, 1200)? == IdentityConnected.Done, "it connects")?;
+    Check.isTrue(await user(store, a)?.emailVerifiedAt == Some(1200), "the mailbox is verified")?;
+    let i = ok(await store.identity("https://acme.test", "1"))? ?? { return Check.fail("it is found"); };
+    Check.isTrue(i.id == Id.fromU64(701) && i.user == a && i.createdAt == 1000 && i.usedAt.isNull(), "as it was")?;
+    Check.isTrue(i.email == Some(text("zoë@acme.test")?), "with its address")?;
+    for (s in ["2", "1 ", ""]) {
+        Check.isTrue(ok(await store.identity("https://acme.test", s))?.isNull(), "by its own name only")?;
+    }
+    Check.isTrue(ok(await store.identity("https://ACME.test", "1"))?.isNull(), "of its own provider")?;
+    // The link is used up, and the visit is not.
+    let v = ok(await store.visit(digest(10), 1000))? ?? { return Check.fail("the visit goes on"); };
+    Check.isTrue(v.link.isNull() && v.outsider.isSome(), "without its link")?;
+    let again = await tie(store, a, 1, 10, Some(11), null)?;
+    Check.isTrue(again == IdentityConnected.NeedsLink, "a link is good once")?;
+    Check.isTrue(await enterWithProvider(store, a, 1, 1, 10, Beside.Nothing)? == Opened.Done, "it logs in")?;
+
+    // One account there is one user's, and a refusal uses up nothing.
+    await been(store, 20, Asked.LogIn, 1)?;
+    Check.isTrue(await mailed(store, 20, "b@x")?, "a link is kept")?;
+    Check.isTrue(await tie(store, b, 1, 20, Some(21), null)? == IdentityConnected.Taken, "it is taken")?;
+    Check.isTrue(await user(store, b)?.emailVerifiedAt.isNull(), "nothing has changed")?;
+    let kept = ok(await store.visit(digest(20), 1000))? ?? { return Check.fail("the visit is there"); };
+    Check.isTrue(kept.link.isSome(), "with its link")?;
+
+    // Not at an address that the user has left, and not beside a second factor.
+    await been(store, 30, Asked.LogIn, 2)?;
+    Check.isTrue(await mailed(store, 30, "old@x")?, "a link is kept")?;
+    Check.isTrue(
+        await tie(store, b, 2, 30, Some(31), null)? == IdentityConnected.NeedsLink,
+        "the address is another",
+    )?;
+    await been(store, 40, Asked.LogIn, 2)?;
+    Check.isTrue(await mailed(store, 40, "b@x")?, "a link is kept")?;
+    await open(store, b, 3, 0)?;
+    await turnedOn(store, b, "b@x", 3, 60)?;
+    let protected = await tie(store, b, 2, 40, Some(41), Some(3))?;
+    Check.isTrue(protected == IdentityConnected.NeedsSession, "a mailbox is not enough beside a second factor")?;
+
+    // An address that was verified keeps its time.
+    await connected(store, a, "a@x", 3)?;
+    Check.isTrue(await user(store, a)?.emailVerifiedAt == Some(1200), "it was verified then")?;
+    await connected(store, a, "a@x", 4)?;
+    await been(store, 50, Asked.LogIn, 5)?;
+    Check.isTrue(await mailed(store, 50, "a@x")?, "a link is kept")?;
+    Check.isTrue(await tie(store, a, 5, 50, Some(51), null)? == IdentityConnected.Full, "a user has so many")?;
+    Check.equalU64(3, await ownIdentities(store, a)?)?;
+    return Check.equalU64(0, await ownIdentities(store, b)?);
+}
+
+async fn connectingInASession(store: borrow dyn AuthStore) -> Result<void, TestFailure> {
+    let a = await add(store, 1, "a@x")?;
+    let b = await add(store, 2, "b@x")?;
+    await open(store, a, 1, 0)?;
+    await open(store, b, 2, 0)?;
+    await been(store, 10, Asked.Add(a), 1)?;
+    Check.isTrue(await tie(store, a, 1, 10, null, Some(1))? == IdentityConnected.NeedsLink, "it takes a link")?;
+    Check.isTrue(await mailed(store, 10, "a@x")?, "a link is kept")?;
+    let sessions: [u8?; 3] = [null, Some(2), Some(9)];
+    for (s in sessions) {
+        let r = await tie(store, a, 1, 10, Some(11), s)?;
+        Check.isTrue(r == IdentityConnected.Refused, "it takes the user's session")?;
+    }
+    Check.isTrue(await tie(store, b, 1, 10, Some(11), Some(2))? == IdentityConnected.Refused, "and their visit")?;
+    await been(store, 20, Asked.Confirm(a), 1)?;
+    Check.isTrue(await mailed(store, 20, "a@x")?, "a link is kept")?;
+    Check.isTrue(await tie(store, a, 1, 20, Some(21), Some(1))? == IdentityConnected.Refused, "for this")?;
+    Check.isTrue(await tie(store, a, 1, 10, Some(11), Some(1))? == IdentityConnected.Done, "it connects")?;
+    Check.isTrue(ok(await store.visit(digest(10), 1000))?.isNull(), "the visit is used up")?;
+    Check.isTrue(await live(store, 1, 1000)?, "the session goes on")?;
+
+    // With a second factor the session is enough.
+    await turnedOn(store, b, "b@x", 2, 60)?;
+    await been(store, 30, Asked.Add(b), 2)?;
+    Check.isTrue(await tie(store, b, 2, 30, null, null)? == IdentityConnected.Refused, "it takes a session")?;
+    let over = await tieAt(store, b, 2, 30, null, Some(2), 2000)?;
+    Check.isTrue(over == IdentityConnected.Refused, "that is live")?;
+    Check.isTrue(await tie(store, b, 2, 30, null, Some(2))? == IdentityConnected.Done, "it connects")?;
+    await been(store, 40, Asked.Add(b), 1)?;
+    Check.isTrue(await tie(store, b, 1, 40, null, Some(2))? == IdentityConnected.Taken, "one is one user's")?;
+
+    // They are listed from the oldest, and removed with every other session.
+    for (n in [6u8, 5]) {
+        await been(store, 50, Asked.Add(b), n)?;
+        Check.isTrue(await tie(store, b, n, 50, null, Some(2))? == IdentityConnected.Done, "it connects")?;
+    }
+    let own = ok(await store.identitiesOf(b))?;
+    Check.isTrue(own.length == 3 && own[0].subject == "2" && own[1].subject == "5", "in one order")?;
+    ok(await store.record(happened(1, EventKind.ProviderConnected, Some(b), "")?))?;
+    await been(store, 60, Asked.LogIn, 2)?;
+    let login = await enterWithProvider(store, b, 7, 2, 60, Beside.Code(101))?;
+    Check.isTrue(login == Opened.Done, "it logs in")?;
+    Check.isFalse(ok(await store.removeIdentity(a, Id.fromU64(702), Some(digest(1))))?, "nobody removes another's")?;
+    Check.isTrue(await live(store, 7, 1000)?, "a refusal ends nothing")?;
+    Check.isTrue(ok(await store.removeIdentity(b, Id.fromU64(702), Some(digest(2))))?, "it is removed")?;
+    Check.isFalse(ok(await store.removeIdentity(b, Id.fromU64(702), Some(digest(2))))?, "once")?;
+    Check.isTrue(await live(store, 2, 1000)? && !await live(store, 7, 1000)?, "the other sessions end")?;
+    Check.isTrue(await live(store, 1, 1000)?, "another user's do not")?;
+    Check.isTrue(ok(await store.identity("https://acme.test", "2"))?.isNull(), "it logs nobody in")?;
+    Check.isTrue(ok(await store.deleteUser(b))? == Change.Done, "a user is deleted")?;
+    Check.isTrue(ok(await store.identity("https://acme.test", "5"))?.isNull(), "with what they had")?;
+    return Check.equalU64(1, await ownIdentities(store, a)?);
+}
+
+async fn providerProofs(store: borrow dyn AuthStore) -> Result<void, TestFailure> {
+    let a = await add(store, 1, "a@x")?;
+    let b = await add(store, 2, "b@x")?;
+    await connected(store, a, "a@x", 1)?;
+    await connected(store, b, "b@x", 2)?;
+    let none = Beside.Nothing;
+    let bad = Opened.BadProvider;
+
+    await set(store, 10, Asked.LogIn)?;
+    Check.isTrue(await enterWithProvider(store, a, 1, 1, 10, none)? == bad, "nobody came back")?;
+    Check.isTrue(await back(store, 10, 1)?, "somebody comes back")?;
+    Check.isTrue(await enterWithProvider(store, b, 1, 1, 10, none)? == bad, "it is another user's")?;
+    Check.isTrue(await enterWithProvider(store, b, 1, 2, 10, none)? == bad, "somebody else came back")?;
+    Check.isTrue(await enterWithProvider(store, a, 1, 9, 10, none)? == bad, "there is no such identity")?;
+    Check.isTrue(await enterWithProvider(store, a, 1, 1, 11, none)? == bad, "there is no such visit")?;
+    let old = Proof.Provider(ProviderProof { visit: digest(10), identity: Id.fromU64(701), beside: none, now: 2000 });
+    Check.isTrue(ok(await store.createSession(visit(a, 1)?, 0, old))? == bad, "it is over")?;
+    let epoch = ok(await store.createSession(visit(a, 1)?, 7, vouched(1, 10, none)))?;
+    Check.isTrue(epoch != Opened.Done, "the user has changed since")?;
+    Check.isTrue(await enterWithProvider(store, a, 1, 1, 10, none)? == Opened.Done, "it logs in")?;
+    Check.isTrue(await enterWithProvider(store, a, 2, 1, 10, none)? == bad, "once")?;
+    let i = ok(await store.identity("https://acme.test", "1"))? ?? { return Check.fail("it is there"); };
+    Check.isTrue(i.usedAt == Some(1000), "when it was used is kept")?;
+
+    // The same name at another provider is somebody else.
+    await set(store, 15, Asked.LogIn)?;
+    var other = outsiderOf(1)?;
+    other.issuer = text("https://other.test")?;
+    Check.isTrue(ok(await store.returnVisit(digest(15), other, 1000, 2000))?, "somebody comes back")?;
+    Check.isTrue(await enterWithProvider(store, a, 2, 1, 15, none)? == bad, "from another provider")?;
+    Check.isTrue(await mailed(store, 15, "a@x")?, "a link is kept")?;
+    Check.isTrue(await tie(store, a, 1, 15, Some(16), null)? == IdentityConnected.Refused, "nor is it connected")?;
+    var theirs = identityOf(a, 1)?;
+    theirs.id = Id.fromU64(799);
+    theirs.issuer = text("https://other.test")?;
+    let both = ok(await store.connectIdentity(theirs, digest(15), Some(digest(16)), null, 3, 1000))?;
+    Check.isTrue(both == IdentityConnected.Done, "both can be connected")?;
+    Check.isTrue(ok(await store.removeIdentity(a, Id.fromU64(799), Some(digest(1))))?, "and one removed")?;
+    Check.equalU64(1, await ownIdentities(store, a)?)?;
+
+    // What a visit was for is what it is good for.
+    await been(store, 20, Asked.Confirm(a), 1)?;
+    await been(store, 30, Asked.Add(a), 1)?;
+    await been(store, 40, Asked.LogIn, 1)?;
+    for (n in [20u8, 30]) {
+        Check.isTrue(await enterWithProvider(store, a, 2, 1, n, none)? == bad, "it is not to log in")?;
+    }
+    for (n in [30u8, 40]) {
+        let r = ok(await store.renewSession(renewal(1, 2, 1000), vouched(1, n, none)))?;
+        Check.isTrue(r == bad, "it is not to prove it again")?;
+    }
+    Check.isTrue(await live(store, 1, 1000)?, "a refusal changes nothing")?;
+    let renewed = ok(await store.renewSession(renewal(1, 2, 1000), vouched(1, 20, none)))?;
+    Check.isTrue(renewed == Opened.Done, "this one is")?;
+    Check.isTrue(await live(store, 2, 1000)? && !await live(store, 1, 1000)?, "the session has another token")?;
+
+    // Beside a second factor a code is needed too, and both are used up together, or neither.
+    await turnedOn(store, a, "a@x", 2, 60)?;
+    Check.isTrue(await enterWithProvider(store, a, 3, 1, 40, none)? == Opened.NeedsCode, "it takes a code")?;
+    let codes = [Beside.Code(100), Beside.Recovery(digest(99))];
+    for (c in codes) {
+        Check.isTrue(await enterWithProvider(store, a, 3, 1, 40, c)? == Opened.BadCode, "a good one")?;
+    }
+    Check.isTrue(await enterWithProvider(store, a, 3, 1, 11, Beside.Code(101))? == bad, "and a visit")?;
+    Check.isTrue(await enterWithProvider(store, a, 3, 1, 11, Beside.Recovery(digest(60)))? == bad, "and a visit")?;
+    Check.equalU64(3, await left(store, a)? as u64)?;
+    Check.isTrue(await enterWithProvider(store, a, 3, 1, 40, Beside.Code(101))? == Opened.Done, "both log in")?;
+    await been(store, 50, Asked.LogIn, 1)?;
+    Check.isTrue(await enterWithProvider(store, a, 4, 1, 50, Beside.Code(101))? == Opened.BadCode, "a code once")?;
+    let r = await enterWithProvider(store, a, 4, 1, 50, Beside.Recovery(digest(60)))?;
+    Check.isTrue(r == Opened.Done && await left(store, a)? == 2, "or a recovery code")?;
+
+    // Where only a passkey logs in, a provider does not.
+    await open(store, b, 5, 0)?;
+    await addKey(store, b, "b@x", 5, 1, 0)?;
+    await ask(store, 70, Asked.Confirm(b))?;
+    let on = ok(await store.requirePasskeys(b, ([digest(80)])[..], renewal(5, 6, 1000), signed(1, 70, 0)))?;
+    Check.isTrue(on == Opened.Done, "only passkeys log in")?;
+    await been(store, 90, Asked.LogIn, 2)?;
+    let refused = ok(await store.createSession(visit(b, 7)?, 0, vouched(2, 90, none)))?;
+    Check.isTrue(refused == Opened.NeedsPasskey, "a provider is not enough")?;
+    let recovered = ok(await store.createSession(visit(b, 7)?, 0, vouched(2, 90, Beside.Recovery(digest(80)))))?;
+    Check.isTrue(recovered == Opened.Done, "with a recovery code it is")?;
+
+    // A new password by mail leaves the identities, unless the user asks; and those beside a second factor always.
+    let c = await add(store, 3, "c@x")?;
+    await connected(store, c, "c@x", 3)?;
+    for (drop in [false, true]) {
+        Check.isTrue(await give(store, c, 100, Purpose.ResetPassword, "c@x")?, "a token is kept")?;
+        Check.isTrue(ok(await store.resetPassword(digest(100), "new", drop, 1000))? == Some(c), "it is reset")?;
+        Check.equalU64(if (drop) 0 else 1, await ownIdentities(store, c)?)?;
+    }
+    Check.isTrue(await give(store, a, 101, Purpose.ResetPassword, "a@x")?, "a token is kept")?;
+    Check.isTrue(ok(await store.resetPassword(digest(101), "new", true, 1000))? == Some(a), "it is reset")?;
+    Check.equalU64(1, await ownIdentities(store, a)?)?;
+
+    // Nobody who is disabled comes in.
+    await been(store, 110, Asked.LogIn, 1)?;
+    Check.isTrue(ok(await store.setDisabled(a, true))?, "a user is disabled")?;
+    let u = await user(store, a)?;
+    let off = ok(await store.createSession(visit(a, 9)?, u.epoch, vouched(1, 110, Beside.Code(105))))?;
+    return Check.isTrue(off != Opened.Done, "a disabled user does not log in");
+}
+
+/// What several callers do at once.
+enum Trip {
+    Return,
+    Mail,
+    Connect,
+    LogIn,
+    Own,
+}
+
+async fn travelled(store: borrow Box<dyn AuthStore + Send + Share>, what: Trip) -> Result<u64, TestFailure> {
+    let won = AtomicU64.create(0);
+    let count = borrow won;
+    let a = Id.fromU64(1);
+    await Async.scope(TestFailure.create("out of memory"), (s) => {
+        for (n in 0..8u8) {
+            s.spawnSend(async move () => {
+                let got = match (what) {
+                    Trip.Return => await back(store, 10, 1)?,
+                    Trip.Mail => await mailed(store, 10, "a@x")?,
+                    // The same account there, for eight users who each came back with it.
+                    Trip.Connect => await tie(
+                        store,
+                        Id.fromU64(20 + n as u64),
+                        2,
+                        30 + 2 * n,
+                        Some(31 + 2 * n),
+                        null,
+                    )? == IdentityConnected.Done,
+                    Trip.LogIn => await enterWithProvider(store, a, 100 + n, 1, 10, Beside.Nothing)? == Opened.Done,
+                    // Eight accounts there for one user, who may have three.
+                    Trip.Own => await tie(store, a, 50 + n, 60 + 2 * n, Some(61 + 2 * n), null)? ==
+                        IdentityConnected.Done,
+                };
+                if (got) {
+                    let _ = count.fetchAdd(1);
+                }
+                return Ok();
+            });
+        }
+    })?;
+    return Ok(won.load());
+}
+
+async fn providerRaces(store: borrow Box<dyn AuthStore + Send + Share>) -> Result<void, TestFailure> {
+    let a = await add(store, 1, "a@x")?;
+    await set(store, 10, Asked.LogIn)?;
+    Check.equalU64(1, await travelled(store, Trip.Return)?)?;
+    Check.equalU64(1, await travelled(store, Trip.Mail)?)?;
+    Check.isTrue(await tie(store, a, 1, 10, Some(11), null)? == IdentityConnected.Done, "it connects")?;
+    Check.equalU64(1, await travelled(store, Trip.LogIn)?)?;
+    for (n in 0..8u8) {
+        let email = String.format($"{n}@x").mapErr((e) => TestFailure.create("out of memory"))?;
+        let _ = await add(store, 20 + n as u64, email.view())?;
+        await been(store, 30 + 2 * n, Asked.LogIn, 2)?;
+        Check.isTrue(await mailed(store, 30 + 2 * n, email.view())?, "a link is kept")?;
+        await been(store, 60 + 2 * n, Asked.LogIn, 50 + n)?;
+        Check.isTrue(await mailed(store, 60 + 2 * n, "a@x")?, "a link is kept")?;
+    }
+    Check.equalU64(1, await travelled(store, Trip.Connect)?)?;
+    Check.equalU64(2, await travelled(store, Trip.Own)?)?;
+    Check.equalU64(3, await ownIdentities(store, a)?)?;
+
+    // Logins with an identity while it is removed: none is left open.
+    let b = await add(store, 2, "b@x")?;
+    await open(store, b, 2, 0)?;
+    await connected(store, b, "b@x", 3)?;
+    for (n in 0..8u8) {
+        await been(store, 120 + n, Asked.LogIn, 3)?;
+    }
+    await Async.scope(TestFailure.create("out of memory"), (s) => {
+        for (n in 0..8u8) {
+            s.spawnSend(async move () => {
+                if (n == 4) {
+                    let gone = ok(await store.removeIdentity(b, Id.fromU64(703), Some(digest(2))))?;
+                    Check.isTrue(gone, "it is removed")?;
+                } else {
+                    let _ = await enterWithProvider(store, b, 130 + n, 3, 120 + n, Beside.Nothing)?;
+                }
+                return Ok();
+            });
+        }
+    })?;
+    let one = ok(await store.sessionsOf(b, 1000))?;
+    return Check.isTrue(one.length == 1 && one[0].token == digest(2), "only the session that removed it is open");
+}

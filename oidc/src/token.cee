@@ -1,0 +1,118 @@
+// ID tokens (OpenID Connect Core 1.0 §2 and §3.1.3.7), which are signed JSON (RFC 7515 and RFC 7519).
+import ceeauth.fromBase64url;
+import json;
+
+/// How far a provider's clock may be from this one, in seconds.
+const SKEW: i64 = 60;
+
+/// How old a token may be, in seconds. It comes straight from the provider.
+const AGE_MOST: i64 = 600;
+
+/// How long ago somebody may have proven who they are, who was sent to do it again, in seconds: as long as a visit takes.
+const FRESH: i64 = 900;
+
+/// A token that nothing is known of yet.
+struct Token<region r> {
+    algorithm: Algorithm;
+    /// The name of its key, if it says one.
+    key: String?;
+    /// What is signed.
+    signed: Slice<r, u8>;
+    signature: Vector<u8>;
+    claims: JsonValue;
+}
+
+impl<region r> Token<r> {
+    /// Takes `text` apart; null if it is no token, or one signed in another way.
+    fn read(text: StringView<r>) -> Result<Token<r>?, AllocError> {
+        let first = text.indexOf(".") ?? { return Ok(null); };
+        let last = text.lastIndexOf(".") ?? { return Ok(null); };
+        if (first == last) {
+            return Ok(null);
+        }
+        // Another dot between the two is in none of the parts.
+        let head = fromBase64url(text.sliceTo(first))? ?? { return Ok(null); };
+        let body = fromBase64url(text.slice(first + 1, last))? ?? { return Ok(null); };
+        let signature = fromBase64url(text.sliceFrom(last + 1))? ?? { return Ok(null); };
+        let header = parsed(head.view())? ?? { return Ok(null); };
+        // What this names has to be understood, and nothing of it is.
+        if (header.get("crit").isSome()) {
+            return Ok(null);
+        }
+        let named = textIn(borrow header, "alg") ?? { return Ok(null); };
+        let algorithm = Algorithm.named(named) ?? { return Ok(null); };
+        let key: String? = match (textIn(borrow header, "kid")) {
+            Some(k) => Some(String.from(k)?),
+            null => null,
+        };
+        let claims = parsed(body.view())? ?? { return Ok(null); };
+        return Ok(Some(Token {
+            algorithm: algorithm,
+            key: key,
+            signed: text.sliceTo(last).bytes(),
+            signature: signature,
+            claims: claims,
+        }));
+    }
+
+    /// The place in `keys` of the one that this is signed with: the one that it names, or the only one there is. Null if
+    /// there is none.
+    fn keyIn(borrow this, keys: borrow Vector<Key>) -> usize? {
+        var found: usize? = null;
+        for (i in 0..keys.length) {
+            let same = this.key.isNull() || keys[i].name == this.key;
+            if (keys[i].algorithm == this.algorithm && same) {
+                if (found.isSome()) {
+                    return null;
+                }
+                found = Some(i);
+            }
+        }
+        return found;
+    }
+
+    fn signedBy(borrow this, key: borrow Key) -> bool =>
+        key.algorithm == this.algorithm && key.verify(this.signed, this.signature.view());
+
+    /// Whether this is of `issuer`, for `client`, for the visit whose secret is `nonce`, and good at `now` (in seconds). With
+    /// `again`, the user has to have proven who they are a moment ago, if the token says when.
+    fn isFor(borrow this, issuer: StringView, client: StringView, nonce: StringView, again: bool, now: i64) -> bool {
+        let c = borrow this.claims;
+        if (textIn(c, "iss") != Some(issuer) || !this.isTo(client)) {
+            return false;
+        }
+        if (c.get("azp") is Some(party) && party.asStr() != Some(client)) {
+            return false;
+        }
+        let shown = textIn(c, "nonce") ?? { return false; };
+        if (!ConstantTime.equal(shown.bytes(), nonce.bytes())) {
+            return false;
+        }
+        let until = this.time("exp") ?? { return false; };
+        let since = this.time("iat") ?? { return false; };
+        if (until <= now - SKEW || since > now + SKEW || since < now - AGE_MOST - SKEW) {
+            return false;
+        }
+        if (again && c.get("auth_time").isSome()) {
+            let proven = this.time("auth_time") ?? { return false; };
+            return proven >= now - FRESH - SKEW;
+        }
+        return true;
+    }
+
+    /// Whether `client` is the only one that this is for.
+    fn isTo(borrow this, client: StringView) -> bool {
+        let to = this.claims.get("aud") ?? { return false; };
+        if (to.asArray() is Some(all)) {
+            return all.length == 1 && all[0].asStr() == Some(client);
+        }
+        return to.asStr() == Some(client);
+    }
+
+    /// The time in the claim `name`; null if it is none that is near ours, which nothing here overflows with.
+    fn time(borrow this, name: StringView) -> i64? {
+        let given = this.claims.get(name) ?? { return null; };
+        let seconds = given.asI64() ?? { return null; };
+        return if (seconds >= 0 && seconds < 1000000000000) Some(seconds) else null;
+    }
+}

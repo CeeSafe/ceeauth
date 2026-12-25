@@ -11,7 +11,7 @@ public interface StoreMaker {
 /// The checks.
 public struct Conformance {
     /// How many rules there are.
-    public fn count() -> u32 => 36;
+    public fn count() -> u32 => 41;
 
     /// Checks every rule, each on a store of its own; fails at the first one broken, with its name.
     public async fn run(maker: borrow dyn StoreMaker) -> Result<void, TestFailure> {
@@ -64,6 +64,11 @@ public struct Conformance {
             33 => { return await passkeySessions(store); }
             34 => { return await onlyPasskeys(store); }
             35 => { return await passkeyRaces(store); }
+            36 => { return await visits(store); }
+            37 => { return await connectingByMail(store); }
+            38 => { return await connectingInASession(store); }
+            39 => { return await providerProofs(store); }
+            40 => { return await providerRaces(store); }
             _ => { return Check.fail("no such rule"); }
         }
     }
@@ -106,6 +111,11 @@ fn ruleName(n: u32) -> StringView => match (n) {
     33 => "passkeySessions",
     34 => "onlyPasskeys",
     35 => "passkeyRaces",
+    36 => "visits",
+    37 => "connectingByMail",
+    38 => "connectingInASession",
+    39 => "providerProofs",
+    40 => "providerRaces",
     _ => "?",
 };
 
@@ -794,6 +804,9 @@ async fn exactValues(store: borrow dyn AuthStore) -> Result<void, TestFailure> {
         EventKind.PasskeyCopied,
         EventKind.OnlyPasskeysOn,
         EventKind.OnlyPasskeysOff,
+        EventKind.ProviderConnected,
+        EventKind.ProviderRemoved,
+        EventKind.ProviderRefused,
     ];
     let a = Id.fromU64(1);
     for (i in 0..kinds.length) {

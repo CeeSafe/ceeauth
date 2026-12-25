@@ -243,6 +243,9 @@ fn kindNumber(kind: EventKind) -> i64 => match (kind) {
     EventKind.PasskeyCopied => 30,
     EventKind.OnlyPasskeysOn => 31,
     EventKind.OnlyPasskeysOff => 32,
+    EventKind.ProviderConnected => 33,
+    EventKind.ProviderRemoved => 34,
+    EventKind.ProviderRefused => 35,
 };
 
 fn kindOf(n: i64) -> Result<EventKind, Failure> => match (n) {
@@ -278,6 +281,9 @@ fn kindOf(n: i64) -> Result<EventKind, Failure> => match (n) {
     30 => Ok(EventKind.PasskeyCopied),
     31 => Ok(EventKind.OnlyPasskeysOn),
     32 => Ok(EventKind.OnlyPasskeysOff),
+    33 => Ok(EventKind.ProviderConnected),
+    34 => Ok(EventKind.ProviderRemoved),
+    35 => Ok(EventKind.ProviderRefused),
     _ => Err(corrupt()),
 };
 
@@ -317,6 +323,42 @@ fn passkeyOf(r: borrow PgRows, n: usize) -> Result<Passkey, Failure> => Ok(Passk
     createdAt: integerAt(r, n, 8)?,
     usedAt: maybeIntegerAt(r, n, 9)?,
 });
+
+fn identityOf(r: borrow PgRows, n: usize) -> Result<Identity, Failure> => Ok(Identity {
+    id: idAt(r, n, 0)?,
+    user: idAt(r, n, 1)?,
+    issuer: textAt(r, n, 2)?,
+    subject: textAt(r, n, 3)?,
+    email: maybeTextAt(r, n, 4)?,
+    createdAt: integerAt(r, n, 5)?,
+    usedAt: maybeIntegerAt(r, n, 6)?,
+});
+
+fn visitOf(r: borrow PgRows, n: usize) -> Result<Visit, Failure> {
+    var outsider: Outsider? = null;
+    if (!r.isNull(n, 5)) {
+        outsider = Some(
+            Outsider { issuer: textAt(r, n, 5)?, subject: textAt(r, n, 6)?, email: maybeTextAt(r, n, 7)? },
+        );
+    }
+    var link: VisitLink? = null;
+    if (!r.isNull(n, 8)) {
+        link = Some(VisitLink { token: digestAt(r, n, 8)?, email: textAt(r, n, 9)? });
+    }
+    return Ok(Visit {
+        browser: digestAt(r, n, 0)?,
+        provider: textAt(r, n, 1)?,
+        asked: askedOf(integerAt(r, n, 2)?, maybeIdAt(r, n, 3)?)?,
+        expiresAt: integerAt(r, n, 4)?,
+        outsider: outsider,
+        link: link,
+    });
+}
+
+fn askedOf(n: i64, user: Id?) -> Result<Asked, Failure> => match (user) {
+    Some(u) => if (n == 2) Ok(Asked.Confirm(u)) else if (n == 3) Ok(Asked.Add(u)) else Err(corrupt()),
+    null => if (n == 1) Ok(Asked.LogIn) else Err(corrupt()),
+};
 
 fn memberOf(r: borrow PgRows, n: usize) -> Result<Member, Failure> => Ok(Member {
     organization: idAt(r, n, 0)?,

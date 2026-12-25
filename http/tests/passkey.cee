@@ -166,8 +166,12 @@ async fn addingAPasskeyAndLoggingIn() -> Result<void, TestFailure> {
     // The whole of what `navigator.credentials.create` is told.
     asked.has("{\"rp\":{\"id\":\"app.example.org\",\"name\":\"Kim & Co\"},\"user\":{\"id\":\"")?;
     asked.has("\",\"name\":\"kim@example.org\",\"displayName\":\"kim@example.org\"},\"challenge\":\"")?;
-    asked.has("\"pubKeyCredParams\":[{\"type\":\"public-key\",\"alg\":-7},{\"type\":\"public-key\",\"alg\":-8},{\"type\":\"public-key\",\"alg\":-257}],\"timeout\":")?;
-    asked.has(",\"excludeCredentials\":[],\"authenticatorSelection\":{\"residentKey\":\"required\",\"requireResidentKey\":true,\"userVerification\":\"required\"},\"attestation\":\"none\"}")?;
+    asked.has(
+        "\"pubKeyCredParams\":[{\"type\":\"public-key\",\"alg\":-7},{\"type\":\"public-key\",\"alg\":-8},{\"type\":\"public-key\",\"alg\":-257}],\"timeout\":",
+    )?;
+    asked.has(
+        ",\"excludeCredentials\":[],\"authenticatorSelection\":{\"residentKey\":\"required\",\"requireResidentKey\":true,\"userVerification\":\"required\"},\"attestation\":\"none\"}",
+    )?;
     let time = options.get("timeout") ?? { return Check.fail("no timeout"); };
     let left = time.asI64() ?? { return Check.fail("no number"); };
     Check.isTrue(left > 590000 && left <= 600000, "ten minutes")?;
@@ -357,10 +361,24 @@ async fn whatThePasskeyRoutesTake() -> Result<void, TestFailure> {
     let some = "0000000000000000000000000000000000000000000000000000000000000000";
     let half: Box<dyn AuthStore + Send + Share> = Box.create(Failing { down: false }).mapErr(memory)?;
     let v = worldOn(SITE, half)?;
-    for (what in ["POST /auth/login/passkey", "POST /auth/confirm-login/passkey", "PUT /auth/passkeys/only", "POST /auth/passkeys/0000000000000000000000000000004d", "POST /auth/change-password/passkey", "POST /auth/passkeys/options"]) {
+    for (what in [
+        "POST /auth/login/passkey",
+        "POST /auth/confirm-login/passkey",
+        "PUT /auth/passkeys/only",
+        "POST /auth/passkeys/0000000000000000000000000000004d",
+        "POST /auth/change-password/passkey",
+        "POST /auth/passkeys/options",
+    ]) {
         (await v.call(what, some, body)?).refused(503, "unavailable")?;
     }
-    for (what in ["GET /auth/passkeys", LOGIN, AGAIN, "POST /auth/passkeys/link", "DELETE /auth/passkeys/only", "DELETE /auth/passkeys/0000000000000000000000000000004d"]) {
+    for (what in [
+        "GET /auth/passkeys",
+        LOGIN,
+        AGAIN,
+        "POST /auth/passkeys/link",
+        "DELETE /auth/passkeys/only",
+        "DELETE /auth/passkeys/0000000000000000000000000000004d",
+    ]) {
         (await v.call(what, some, "")?).refused(503, "unavailable")?;
     }
     return Ok();
@@ -377,7 +395,12 @@ async fn whatIsTooMuch() -> Result<void, TestFailure> {
     }
     long.append("\"}").mapErr(memory)?;
     (await w.call("POST /auth/login/passkey", "", long.view())?).refused(401, "passkey-refused")?;
-    for (what in ["POST /auth/confirm-login/passkey", "POST /auth/change-password/passkey", "PUT /auth/passkeys/only", "POST /auth/passkeys"]) {
+    for (what in [
+        "POST /auth/confirm-login/passkey",
+        "POST /auth/change-password/passkey",
+        "PUT /auth/passkeys/only",
+        "POST /auth/passkeys",
+    ]) {
         (await w.call(what, h.token.view(), long.view())?).refused(403, "passkey-refused")?;
     }
     (await w.call("POST /auth/login", "", long.view())?).refused(413, "bad-request")?;

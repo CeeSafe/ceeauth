@@ -1,0 +1,677 @@
+// The package against a provider of the tests' own, which is no network, and whose clock is the test's.
+import ceeauth;
+import ceetls.P256PrivateKey;
+
+fn memory_(e: AllocError) -> TestFailure => TestFailure.create("out of memory");
+
+fn str(t: StringView) -> Result<String, TestFailure> => String.from(t).mapErr(memory_);
+
+/// What the provider answers, and what it was asked.
+struct Told {
+    metadata: String;
+    metadataStatus: u16;
+    keys: String;
+    keysStatus: u16;
+    token: String;
+    tokenStatus: u16;
+    asked: Vector<String>;
+}
+
+async fn noted(told: borrow AsyncMutex<Told>) -> Result<AsyncMutexGuard<Told>, TestFailure> {
+    match (await told.lock()) {
+        Ok(guard) => { return Ok(guard); }
+        Err(_) => { return Err(TestFailure.create("the network")); }
+    }
+}
+
+async fn opened(told: borrow AsyncMutex<Told>) -> Result<AsyncMutexGuard<Told>, ProviderError> {
+    match (await told.lock()) {
+        Ok(guard) => { return Ok(guard); }
+        Err(_) => { return Err(ProviderError.Unavailable); }
+    }
+}
+
+struct FakeNetwork {
+    told: Arc<AsyncMutex<Told>>;
+}
+
+impl Network for FakeNetwork {
+    async fn get(borrow this, url: StringView) -> Result<Answer, ProviderError> {
+        var guard = await opened(this.told.get())?;
+        let t = guard.data();
+        t.asked.push(String.format($"GET {url}").mapErr(memory)?).mapErr(memory)?;
+        let keys = url.endsWith("/keys");
+        let body = if (keys) t.keys.view() else t.metadata.view();
+        return answered(if (keys) t.keysStatus else t.metadataStatus, body);
+    }
+
+    async fn post(
+        borrow this,
+        url: StringView,
+        form: StringView,
+        authorization: StringView?,
+    ) -> Result<Answer, ProviderError> {
+        var guard = await opened(this.told.get())?;
+        let t = guard.data();
+        let shown = authorization ?? "-";
+        t.asked.push(String.format($"POST {url} {form} {shown}").mapErr(memory)?).mapErr(memory)?;
+        return answered(t.tokenStatus, t.token.view());
+    }
+}
+
+/// 0 is a provider that is not reached.
+fn answered(status: u16, body: StringView) -> Result<Answer, ProviderError> {
+    if (status == 0) {
+        return Err(ProviderError.Unavailable);
+    }
+    var bytes = Vector<u8>.create();
+    bytes.extend(body.bytes()).mapErr(memory)?;
+    return Ok(Answer { status: status, body: bytes });
+}
+
+const METADATA: StringView = """
+    {"issuer":"https://acme.test","authorization_endpoint":"https://acme.test/authorize","token_endpoint":"https://acme.test/token","jwks_uri":"https://acme.test/keys"}
+    """;
+
+/// The time of the tests, in seconds.
+const NOW: i64 = 1700000000;
+
+struct Provider_ {
+    oidc: Oidc;
+    told: Arc<AsyncMutex<Told>>;
+    secrets: VisitSecrets;
+}
+
+fn secrets() -> Result<VisitSecrets, TestFailure> => Ok(VisitSecrets {
+    state: str("the state")?,
+    nonce: str("n-0S6_WzA2Mj")?,
+    // RFC 7636, appendix B.
+    verifier: str("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk")?,
+});
+
+const PLACE: StringView = "https://site.test/auth/login/provider";
+
+fn acmeOf(issuer: StringView, metadata: StringView) -> Result<Provider_, TestFailure> {
+    let told = Arc<AsyncMutex<Told>>.create(AsyncMutex<Told>.create(Told {
+        metadata: str(metadata)?,
+        metadataStatus: 200,
+        keys: str("")?,
+        keysStatus: 200,
+        token: str("")?,
+        tokenStatus: 200,
+        asked: Vector<String>.create(),
+    }).mapErr(memory_)?).mapErr(memory_)?;
+    let network: Box<dyn Network + Send + Share> = Box.create(FakeNetwork { told: told.clone() }).mapErr(memory_)?;
+    var all = Vector<OidcProvider>.create();
+    all.push(OidcProvider.of("acme", issuer, "client", "se cret+/:").mapErr(memory_)?).mapErr(memory_)?;
+    let oidc = Oidc.create(all, PLACE, network).mapErr((e) => TestFailure.create("the provider is taken"))?;
+    return Ok(Provider_ { oidc: oidc, told: told, secrets: secrets()? });
+}
+
+fn acme() -> Result<Provider_, TestFailure> => acmeOf("https://acme.test", METADATA);
+
+/// The key `n` of the provider.
+fn signer(n: u8) -> Result<P256PrivateKey, TestFailure> {
+    let bytes = [n; 32];
+    return Ok(P256PrivateKey.fromBytes(bytes[..]) ?? { return Err(TestFailure.create("a key")); });
+}
+
+/// The key `n` as it is published, with more members in it.
+fn jwk(n: u8, more: StringView) -> Result<String, TestFailure> {
+    let point = signer(n)?.publicKey().toBytes();
+    let x = base64url(point[1..33]).mapErr(memory_)?;
+    let y = base64url(point[33..65]).mapErr(memory_)?;
+    var out = String.create();
+    for (part in ["{\"kty\":\"EC\",\"crv\":\"P-256\",\"x\":\"", x.view(), "\",\"y\":\"", y.view(), "\"", more, "}"]) {
+        out.append(part).mapErr(memory_)?;
+    }
+    return Ok(out);
+}
+
+fn keysOf(all: Slice<String>) -> Result<String, TestFailure> {
+    var out = str("{\"keys\":[")?;
+    for (i in 0..all.length) {
+        out.append(if (i > 0) "," else "").mapErr(memory_)?;
+        out.append(all[i].view()).mapErr(memory_)?;
+    }
+    out.append("]}").mapErr(memory_)?;
+    return Ok(out);
+}
+
+/// `header` and `claims`, signed with the key `n`.
+fn signed(n: u8, header: StringView, claims: StringView) -> Result<String, TestFailure> {
+    var out = base64url(header.bytes()).mapErr(memory_)?;
+    out.append(".").mapErr(memory_)?;
+    out.append(base64url(claims.bytes()).mapErr(memory_)?.view()).mapErr(memory_)?;
+    let signature = signer(n)?.signSha256(Sha256.of(out.view().bytes()));
+    out.append(".").mapErr(memory_)?;
+    out.append(base64url(signature[..]).mapErr(memory_)?.view()).mapErr(memory_)?;
+    return Ok(out);
+}
+
+const CLAIMS: StringView =
+    "{\"iss\":\"https://acme.test\",\"sub\":\"7\",\"aud\":\"client\",\"exp\":1700003600,\"iat\":1700000000,\"nonce\":\"n-0S6_WzA2Mj\",\"email\":\"Kim@acme.test\"}";
+
+const HEADER: StringView = "{\"alg\":\"ES256\",\"kid\":\"one\"}";
+
+impl Provider_ {
+    async fn asked(borrow this) -> Result<Vector<String>, TestFailure> {
+        var guard = await noted(this.told.get())?;
+        var out = Vector<String>.create();
+        swap(mut out, mut guard.data().asked);
+        return Ok(out);
+    }
+
+    /// Publishes `keys`.
+    async fn publish(borrow this, keys: Slice<String>) -> Result<void, TestFailure> {
+        var guard = await noted(this.told.get())?;
+        guard.data().keys = keysOf(keys)?;
+        return Ok();
+    }
+
+    async fn answer(borrow this, status: u16, body: StringView) -> Result<void, TestFailure> {
+        var guard = await noted(this.told.get())?;
+        guard.data().tokenStatus = status;
+        guard.data().token = str(body)?;
+        return Ok();
+    }
+
+    async fn statuses(borrow this, metadata: u16, keys: u16) -> Result<void, TestFailure> {
+        var guard = await noted(this.told.get())?;
+        guard.data().metadataStatus = metadata;
+        guard.data().keysStatus = keys;
+        return Ok();
+    }
+
+    /// Comes back at `now`, where the provider has `token` for the code.
+    async fn back(
+        borrow this,
+        token: StringView,
+        now: i64,
+        again: bool,
+    ) -> Result<Result<Outsider?, ProviderError>, TestFailure> {
+        let body = String.format(
+            $"\{\"access_token\":\"x\",\"token_type\":\"Bearer\",\"id_token\":\"{token}\"\}",
+        ).mapErr(memory_)?;
+        await this.answer(200, body.view())?;
+        return Ok(await this.comes(null, now, again)?);
+    }
+
+    async fn comes(
+        borrow this,
+        issuer: StringView?,
+        now: i64,
+        again: bool,
+    ) -> Result<Result<Outsider?, ProviderError>, TestFailure> {
+        let i: String? = match (issuer) {
+            Some(t) => Some(str(t)?),
+            null => null,
+        };
+        let answer = ProviderAnswer { code: str("a code&=+")?, state: str("the state")?, issuer: i };
+        return Ok(await this.oidc.outsider("acme", borrow answer, borrow this.secrets, again, now * 1000));
+    }
+
+    /// Whether `claims` are good enough, signed as they should be.
+    async fn takes(borrow this, claims: StringView, again: bool) -> Result<bool, TestFailure> {
+        let token = signed(1, HEADER, claims)?;
+        return known(await this.back(token.view(), NOW, again)?);
+    }
+}
+
+fn known(r: Result<Outsider?, ProviderError>) -> Result<bool, TestFailure> => match (r) {
+    Ok(who) => Ok(who.isSome()),
+    Err(_) => Err(TestFailure.create("the provider is down")),
+};
+
+fn isDown(r: Result<Outsider?, ProviderError>) -> bool => match (r) {
+    Err(ProviderError.Unavailable) => true,
+    _ => false,
+};
+
+/// `CLAIMS` with `old` replaced by `new`.
+fn but(old: StringView, new: StringView) -> Result<String, TestFailure> {
+    let at = CLAIMS.indexOf(old) ?? { return Err(TestFailure.create("it is in the claims")); };
+    var out = str(CLAIMS.sliceTo(at))?;
+    out.append(new).mapErr(memory_)?;
+    out.append(CLAIMS.sliceFrom(at + old.length)).mapErr(memory_)?;
+    return Ok(out);
+}
+
+async fn ready() -> Result<Provider_, TestFailure> {
+    let p = acme()?;
+    await p.publish(([jwk(1, ",\"kid\":\"one\"")?])[..])?;
+    return Ok(p);
+}
+
+@test
+async fn theBrowserIsSentThere() -> Result<void, TestFailure> {
+    let p = acme()?;
+    Check.isTrue(p.oidc.knows("acme") && !p.oidc.knows("Acme") && !p.oidc.knows(""), "it knows one")?;
+    let name = p.oidc.nameOf("https://acme.test").mapErr(memory_)?;
+    Check.isTrue(name == Some(str("acme")?), "by its issuer")?;
+    Check.isTrue(p.oidc.nameOf("https://acme.test/").mapErr(memory_)?.isNull(), "exactly")?;
+    let url = (await p.oidc.address("acme", borrow p.secrets, false)).mapErr((e) => TestFailure.create("an address"))?;
+    let wanted =
+        "https://acme.test/authorize?response_type=code&client_id=client&redirect_uri=https%3A%2F%2Fsite.test%2Fauth%2Flogin%2Fprovider%2Facme%2Fcallback&scope=openid%20email&state=the%20state&nonce=n-0S6_WzA2Mj&code_challenge=E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM&code_challenge_method=S256";
+    Check.equalText(wanted, url.view())?;
+    let again = (await p.oidc.address("acme", borrow p.secrets, true)).mapErr((e) => TestFailure.create("an address"))?;
+    Check.isTrue(
+        again.view().startsWith(wanted) && again.view().sliceFrom(wanted.length) == "&prompt=login&max_age=0",
+        "to prove it again",
+    )?;
+    // The metadata is read once.
+    let asked = await p.asked()?;
+    Check.equalU64(1, asked.length as u64)?;
+    return Check.equalText("GET https://acme.test/.well-known/openid-configuration", asked[0].view());
+}
+
+@test
+async fn aQueryThatIsThereStays() -> Result<void, TestFailure> {
+    let p = acmeOf("https://acme.test/", """
+        {"issuer":"https://acme.test/","authorization_endpoint":"https://acme.test/a?b=c","token_endpoint":"https://acme.test/token","jwks_uri":"https://acme.test/keys"}
+        """)?;
+    let url = (await p.oidc.address("acme", borrow p.secrets, false)).mapErr((e) => TestFailure.create("an address"))?;
+    Check.isTrue(
+        url.view().startsWith("https://acme.test/a?b=c&response_type=code&client_id="),
+        "with more behind it",
+    )?;
+    // One slash, where the issuer ends with one.
+    return Check.equalText("GET https://acme.test/.well-known/openid-configuration", (await p.asked()?)[0].view());
+}
+
+@test
+async fn somebodyComesBack() -> Result<void, TestFailure> {
+    let p = await ready()?;
+    let token = signed(1, HEADER, CLAIMS)?;
+    let who = match (await p.back(token.view(), NOW, false)?) {
+        Ok(Some(w)) => w,
+        _ => { return Check.fail("the token is good"); }
+    };
+    Check.equalText("https://acme.test", who.issuer.view())?;
+    Check.equalText("7", who.subject.view())?;
+    Check.isTrue(who.email == Some(str("Kim@acme.test")?), "with the address as it is there")?;
+    let asked = await p.asked()?;
+    Check.equalU64(3, asked.length as u64)?;
+    // The secret is in the header, escaped and then in base64: `client:se%20cret%2B%2F%3A`.
+    Check.equalText(
+        "POST https://acme.test/token grant_type=authorization_code&code=a%20code%26%3D%2B&redirect_uri=https%3A%2F%2Fsite.test%2Fauth%2Flogin%2Fprovider%2Facme%2Fcallback&code_verifier=dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk Basic Y2xpZW50OnNlJTIwY3JldCUyQiUyRiUzQQ==",
+        asked[1].view(),
+    )?;
+    Check.equalText("GET https://acme.test/keys", asked[2].view())?;
+    let bare = await p.back(signed(1, HEADER, but(",\"email\":\"Kim@acme.test\"", "")?.view())?.view(), NOW, false)?;
+    match (bare) {
+        Ok(Some(w)) => { Check.isTrue(w.email.isNull(), "the address may be missing")?; }
+        _ => { return Check.fail("the token is good"); }
+    }
+    // Everything but the code is known by now.
+    return Check.equalU64(1, await p.asked()?.length as u64);
+}
+
+@test
+async fn theSecretGoesWhereTheProviderWantsIt() -> Result<void, TestFailure> {
+    let p = acmeOf("https://acme.test", """
+        {"issuer":"https://acme.test","authorization_endpoint":"https://acme.test/authorize","token_endpoint":"https://acme.test/token","jwks_uri":"https://acme.test/keys","token_endpoint_auth_methods_supported":["client_secret_basic","client_secret_post"]}
+        """)?;
+    await p.publish(([jwk(1, ",\"kid\":\"one\"")?])[..])?;
+    Check.isTrue(await p.takes(CLAIMS, false)?, "the token is good")?;
+    let asked = await p.asked()?;
+    return Check.isTrue(
+        asked[1].view().endsWith("&client_id=client&client_secret=se%20cret%2B%2F%3A -"),
+        "in the form",
+    );
+}
+
+@test
+async fn tokensOfOpenSsl() -> Result<void, TestFailure> {
+    let p = acmeOf("https://node.test", """
+        {"issuer":"https://node.test","authorization_endpoint":"https://acme.test/authorize","token_endpoint":"https://acme.test/token","jwks_uri":"https://acme.test/keys"}
+        """)?;
+    {
+        var guard = await noted(p.told.get())?;
+        guard.data().keys = str(NODE_KEYS)?;
+    }
+    for (good in [NODE_RSA_2048, NODE_RSA_4096, NODE_EC]) {
+        match (await p.back(good, NOW, false)?) {
+            Ok(Some(w)) => { Check.equalText("248289761001", w.subject.view())?; }
+            _ => { return Check.fail(good.sliceTo(60)); }
+        }
+    }
+    // Another algorithm, the same key or not; another form of the signature; a key that is too short.
+    let bad = [NODE_HMAC, NODE_PSS, NODE_NONE, NODE_WRONG_HASH, NODE_EC_DER, NODE_WEAK];
+    for (token in bad) {
+        Check.isFalse(known(await p.back(token, NOW, false)?)?, token.sliceTo(60))?;
+    }
+    // One letter of each part.
+    for (at in [30usize, 200]) {
+        var other = str(NODE_EC.sliceTo(at))?;
+        other.append(if (NODE_EC.byteAt(at) == 'A') "B" else "A").mapErr(memory_)?;
+        other.append(NODE_EC.sliceFrom(at + 1)).mapErr(memory_)?;
+        Check.isFalse(known(await p.back(other.view(), NOW, false)?)?, "it was changed")?;
+    }
+    return Ok();
+}
+
+@test
+async fn whatTheTokenSaysHasToBeRight() -> Result<void, TestFailure> {
+    let p = await ready()?;
+    Check.isTrue(await p.takes(CLAIMS, false)?, "as it is")?;
+    let changes = [
+        ["\"iss\":\"https://acme.test\"", "\"iss\":\"https://acme.test/\""],
+        ["\"iss\":\"https://acme.test\",", ""],
+        ["\"aud\":\"client\"", "\"aud\":\"other\""],
+        ["\"aud\":\"client\"", "\"aud\":[\"client\",\"other\"]"],
+        ["\"aud\":\"client\"", "\"aud\":[]"],
+        ["\"aud\":\"client\",", ""],
+        ["\"aud\":\"client\"", "\"aud\":\"client\",\"azp\":\"other\""],
+        ["\"aud\":\"client\"", "\"aud\":\"client\",\"azp\":7"],
+        ["\"aud\":\"client\"", "\"aud\":\"other\",\"aud\":\"client\""],
+        ["n-0S6_WzA2Mj", "n-0S6_WzA2Mk"],
+        [",\"nonce\":\"n-0S6_WzA2Mj\"", ""],
+        ["\"exp\":1700003600", "\"exp\":1699999940"],
+        ["\"exp\":1700003600,", ""],
+        ["\"exp\":1700003600", "\"exp\":\"1700003600\""],
+        ["\"exp\":1700003600", "\"exp\":9223372036854775807"],
+        ["\"iat\":1700000000", "\"iat\":1700000061"],
+        ["\"iat\":1700000000", "\"iat\":1699999339"],
+        ["\"iat\":1700000000,", ""],
+        ["\"iat\":1700000000", "\"iat\":-9223372036854775808"],
+        ["\"sub\":\"7\",", ""],
+        ["\"sub\":\"7\"", "\"sub\":7"],
+    ];
+    for (i in 0..changes.length) {
+        let old = changes[i][0];
+        let new = changes[i][1];
+        Check.isFalse(await p.takes(but(old, new)?.view(), false)?, if (new.length == 0) old else new)?;
+    }
+    let fine = [
+        ["\"aud\":\"client\"", "\"aud\":[\"client\"]"],
+        ["\"aud\":\"client\"", "\"aud\":\"client\",\"azp\":\"client\""],
+        ["\"exp\":1700003600", "\"exp\":1699999941"],
+        ["\"iat\":1700000000", "\"iat\":1700000060"],
+        ["\"iat\":1700000000", "\"iat\":1699999340"],
+    ];
+    for (i in 0..fine.length) {
+        Check.isTrue(await p.takes(but(fine[i][0], fine[i][1])?.view(), false)?, fine[i][1])?;
+    }
+    return Ok();
+}
+
+@test
+async fn whoIsAskedAgainHasJustProvenIt() -> Result<void, TestFailure> {
+    let p = await ready()?;
+    let old = but("\"sub\":\"7\"", "\"sub\":\"7\",\"auth_time\":1699999039")?;
+    Check.isFalse(await p.takes(old.view(), true)?, "it was too long ago")?;
+    Check.isTrue(await p.takes(old.view(), false)?, "which matters only then")?;
+    let fresh = but("\"sub\":\"7\"", "\"sub\":\"7\",\"auth_time\":1699999040")?;
+    Check.isTrue(await p.takes(fresh.view(), true)?, "it was just now")?;
+    let text = but("\"sub\":\"7\"", "\"sub\":\"7\",\"auth_time\":\"now\"")?;
+    Check.isFalse(await p.takes(text.view(), true)?, "a time is a number")?;
+    return Check.isTrue(await p.takes(CLAIMS, true)?, "Google does not say it");
+}
+
+@test
+async fn whatIsNoTokenIsRefused() -> Result<void, TestFailure> {
+    let p = await ready()?;
+    let good = signed(1, HEADER, CLAIMS)?;
+    let cut = good.view().lastIndexOf(".") ?? { return Check.fail("a token has dots"); };
+    let more = String.format($"{good}.x").mapErr(memory_)?;
+    let twice = String.format($"{good}=").mapErr(memory_)?;
+    let unsigned = str(good.view().sliceTo(cut + 1))?;
+    for (text in ["", ".", "..", "a.b.c", more.view(), twice.view(), unsigned.view(), good.view().sliceTo(cut)]) {
+        Check.isFalse(known(await p.back(text, NOW, false)?)?, "it is no token")?;
+    }
+    for (header in [
+        "{\"alg\":\"ES256\",\"kid\":\"one\",\"crit\":[\"x\"],\"x\":1}",
+        "{\"alg\":\"none\",\"kid\":\"one\"}",
+        "{\"alg\":\"es256\",\"kid\":\"one\"}",
+        "{\"alg\":\"RS256\",\"kid\":\"one\"}",
+        "{\"alg\":\"none\",\"alg\":\"ES256\",\"kid\":\"one\"}",
+        "{\"kid\":\"one\"}",
+        "[]",
+    ]) {
+        let token = signed(1, header, CLAIMS)?;
+        Check.isFalse(known(await p.back(token.view(), NOW, false)?)?, header)?;
+    }
+    return Ok();
+}
+
+@test
+async fn keysChange() -> Result<void, TestFailure> {
+    let p = await ready()?;
+    let second = signed(2, "{\"alg\":\"ES256\",\"kid\":\"two\"}", CLAIMS)?;
+    Check.isTrue(await p.takes(CLAIMS, false)?, "the first key")?;
+    // Somebody's own key under the provider's name for one.
+    let forged = signed(2, HEADER, CLAIMS)?;
+    Check.isFalse(known(await p.back(forged.view(), NOW, false)?)?, "it is not the provider's")?;
+    let _ = await p.asked()?;
+    // A key that is not known is looked for once a minute.
+    await p.publish(([jwk(1, ",\"kid\":\"one\"")?, jwk(2, ",\"kid\":\"two\"")?])[..])?;
+    Check.isFalse(known(await p.back(second.view(), NOW + 59, false)?)?, "not yet")?;
+    Check.equalU64(1, await p.asked()?.length as u64)?;
+    Check.isTrue(known(await p.back(second.view(), NOW + 60, false)?)?, "the second key")?;
+    Check.equalU64(2, await p.asked()?.length as u64)?;
+    Check.isTrue(known(await p.back(second.view(), NOW + 120, false)?)?, "it is known now")?;
+    Check.equalU64(1, await p.asked()?.length as u64)?;
+    // Everything is read again after an hour, and a key that the provider took back is none.
+    await p.publish(([jwk(2, ",\"kid\":\"two\"")?])[..])?;
+    let late = but("\"iat\":1700000000", "\"iat\":1700003600")?;
+    let old = signed(1, HEADER, late.view())?;
+    Check.isFalse(known(await p.back(old.view(), NOW + 3660, false)?)?, "it is not a key any more")?;
+    return Check.equalU64(3, await p.asked()?.length as u64);
+}
+
+@test
+async fn whichKeyItIs() -> Result<void, TestFailure> {
+    let bare = signed(1, "{\"alg\":\"ES256\"}", CLAIMS)?;
+    let one = [jwk(1, ",\"kid\":\"one\"")?];
+    let two = [jwk(1, ",\"kid\":\"one\"")?, jwk(2, ",\"kid\":\"two\"")?];
+    let same = [jwk(2, ",\"kid\":\"one\"")?, jwk(1, ",\"kid\":\"one\"")?];
+    let right = jwk(1, ",\"kid\":\"one\"")?;
+    let at = right.view().indexOf("P-256") ?? { return Check.fail("a curve"); };
+    var curve = str(right.view().sliceTo(at))?;
+    curve.append("K").mapErr(memory_)?;
+    curve.append(right.view().sliceFrom(at + 1)).mapErr(memory_)?;
+    let wrong = [
+        curve,
+        jwk(1, ",\"kid\":\"one\",\"use\":\"enc\"")?,
+        jwk(1, ",\"kid\":\"one\",\"alg\":\"ES384\"")?,
+        jwk(1, ",\"kid\":\"one\",\"alg\":\"RS256\"")?,
+        str("{\"kty\":\"EC\",\"crv\":\"P-256\",\"x\":\"AA\",\"y\":\"AA\",\"kid\":\"one\"}")?,
+        str("7")?,
+    ];
+    let p = acme()?;
+    await p.publish(one[..])?;
+    Check.isTrue(known(await p.back(bare.view(), NOW, false)?)?, "there is only one")?;
+    let q = acme()?;
+    await q.publish(two[..])?;
+    Check.isFalse(known(await q.back(bare.view(), NOW, false)?)?, "there are two")?;
+    Check.isTrue(await q.takes(CLAIMS, false)?, "and one with this name")?;
+    let r = acme()?;
+    await r.publish(same[..])?;
+    Check.isFalse(await r.takes(CLAIMS, false)?, "there are two with this name")?;
+    for (i in 0..wrong.length) {
+        let s = acme()?;
+        await s.publish(wrong[i..i + 1])?;
+        Check.isFalse(await s.takes(CLAIMS, false)?, wrong[i].view())?;
+    }
+    // The only one for the token's algorithm.
+    let end = NODE_KEYS.indexOf("},") ?? { return Check.fail("a key"); };
+    let mixed = [str(NODE_KEYS.slice("{\"keys\":[".length, end + 1))?, jwk(1, "")?];
+    let u = acme()?;
+    await u.publish(mixed[..])?;
+    return Check.isTrue(known(await u.back(bare.view(), NOW, false)?)?, "the other is RSA");
+}
+
+@test
+async fn anotherProvidersAnswer() -> Result<void, TestFailure> {
+    let p = await ready()?;
+    let token = signed(1, HEADER, CLAIMS)?;
+    let body = String.format($"\{\"id_token\":\"{token}\"\}").mapErr(memory_)?;
+    await p.answer(200, body.view())?;
+    Check.isTrue(known(await p.comes(Some("https://acme.test"), NOW, false)?)?, "it says who it is")?;
+    let _ = await p.asked()?;
+    for (other in ["https://evil.test", "https://acme.test/", ""]) {
+        Check.isFalse(known(await p.comes(Some(other), NOW, false)?)?, "it is somebody else's")?;
+    }
+    Check.equalU64(0, await p.asked()?.length as u64)?;
+
+    // One that promises to say who it is has to.
+    let q = acmeOf("https://acme.test", """
+        {"issuer":"https://acme.test","authorization_endpoint":"https://acme.test/authorize","token_endpoint":"https://acme.test/token","jwks_uri":"https://acme.test/keys","authorization_response_iss_parameter_supported":true}
+        """)?;
+    await q.publish(([jwk(1, ",\"kid\":\"one\"")?])[..])?;
+    await q.answer(200, body.view())?;
+    Check.isFalse(known(await q.comes(null, NOW, false)?)?, "it does not say who it is")?;
+    Check.equalU64(1, await q.asked()?.length as u64)?;
+    return Check.isTrue(known(await q.comes(Some("https://acme.test"), NOW, false)?)?, "it says it");
+}
+
+@test
+async fn metadataHasToBeTheProviders() -> Result<void, TestFailure> {
+    for (text in [
+        "",
+        "[]",
+        """{"issuer":"https://evil.test","authorization_endpoint":"https://acme.test/a","token_endpoint":"https://acme.test/t","jwks_uri":"https://acme.test/keys"}""",
+        """{"issuer":"https://acme.test/","authorization_endpoint":"https://acme.test/a","token_endpoint":"https://acme.test/t","jwks_uri":"https://acme.test/keys"}""",
+        """{"issuer":"https://acme.test","authorization_endpoint":"http://acme.test/a","token_endpoint":"https://acme.test/t","jwks_uri":"https://acme.test/keys"}""",
+        """{"issuer":"https://acme.test","authorization_endpoint":"https://acme.test/a","token_endpoint":"http://acme.test/t","jwks_uri":"https://acme.test/keys"}""",
+        """{"issuer":"https://acme.test","authorization_endpoint":"https://acme.test/a","token_endpoint":"https://acme.test/t","jwks_uri":"http://acme.test/keys"}""",
+        """{"issuer":"https://acme.test","authorization_endpoint":"javascript:alert(1)","token_endpoint":"https://acme.test/t","jwks_uri":"https://acme.test/keys"}""",
+        """{"issuer":"https://acme.test","authorization_endpoint":"https://acme.test/a#b","token_endpoint":"https://acme.test/t","jwks_uri":"https://acme.test/keys"}""",
+        """{"issuer":"https://acme.test","authorization_endpoint":"http://localhost.evil.test/","token_endpoint":"https://acme.test/t","jwks_uri":"https://acme.test/keys"}""",
+        """{"issuer":"https://acme.test","token_endpoint":"https://acme.test/t","jwks_uri":"https://acme.test/keys"}""",
+        """{"issuer":"https://acme.test","issuer":"https://acme.test","authorization_endpoint":"https://acme.test/a","token_endpoint":"https://acme.test/t","jwks_uri":"https://acme.test/keys"}""",
+    ]) {
+        let p = acmeOf("https://acme.test", text)?;
+        let r = await p.oidc.address("acme", borrow p.secrets, false);
+        Check.isTrue(r is Err(ProviderError.Unavailable), text)?;
+    }
+    return Ok();
+}
+
+@test
+async fn aProviderThatIsDown() -> Result<void, TestFailure> {
+    let p = await ready()?;
+    for (status in [0u16, 301, 404, 500]) {
+        await p.statuses(status, 200)?;
+        let r = await p.oidc.address("acme", borrow p.secrets, false);
+        Check.isTrue(r is Err(ProviderError.Unavailable), "there is no metadata")?;
+    }
+    await p.statuses(200, 200)?;
+    let token = signed(1, HEADER, CLAIMS)?;
+    for (status in [0u16, 301, 500]) {
+        await p.statuses(200, status)?;
+        Check.isTrue(isDown(await p.back(token.view(), NOW, false)?), "there are no keys")?;
+    }
+    // It is asked again as soon as it is back.
+    await p.statuses(200, 200)?;
+    Check.isTrue(known(await p.back(token.view(), NOW, false)?)?, "it is there again")?;
+
+    // A code that it does not take is the browser's fault, and everything else its own or ours.
+    await p.answer(400, "{\"error\":\"invalid_grant\"}")?;
+    Check.isFalse(known(await p.comes(null, NOW, false)?)?, "the code is none")?;
+    let body = String.format($"\{\"id_token\":\"{token}\"\}").mapErr(memory_)?;
+    for (status in [0u16, 201, 302, 400, 401, 500]) {
+        await p.answer(status, body.view())?;
+        Check.isTrue(isDown(await p.comes(null, NOW, false)?), "it is no answer")?;
+    }
+    await p.answer(401, "{\"error\":\"invalid_client\"}")?;
+    Check.isTrue(isDown(await p.comes(null, NOW, false)?), "the secret is wrong")?;
+    for (text in ["", "{}", "[]", "{\"id_token\":7}"]) {
+        await p.answer(200, text)?;
+        Check.isTrue(isDown(await p.comes(null, NOW, false)?), "there is no token")?;
+    }
+    return Ok();
+}
+
+fn made(name: StringView, issuer: StringView, place: StringView, twice: bool) -> Result<OidcError?, TestFailure> {
+    let network: Box<dyn Network + Send + Share> =
+        Box.create(Web.local().mapErr((e) => TestFailure.create("a client"))?).mapErr(memory_)?;
+    var all = Vector<OidcProvider>.create();
+    for (i in 0..(if (twice) 2 else 1u32)) {
+        all.push(OidcProvider.of(name, issuer, "client", "secret").mapErr(memory_)?).mapErr(memory_)?;
+    }
+    match (Oidc.create(all, place, network)) {
+        Ok(_) => { return Ok(null); }
+        Err(e) => { return Ok(Some(e)); }
+    }
+}
+
+@test
+fn whichProvidersAreTaken() -> Result<void, TestFailure> {
+    Check.isTrue(made("a-1", "https://a.test/x", PLACE, false)?.isNull(), "one like this")?;
+    Check.isTrue(
+        made("a", "http://localhost:9000", "http://localhost:8080/auth", false)?.isNull(),
+        "or on this machine",
+    )?;
+    for (name in ["", "code", "link", "A", "a/b", "ä", "a b", "a.b"]) {
+        Check.isTrue(
+            made(name, "https://a.test", PLACE, false)? is Some(OidcError.BadName(_)),
+            "a name is in addresses",
+        )?;
+    }
+    Check.isTrue(made("a", "https://a.test", PLACE, true)? is Some(OidcError.BadName(_)), "each has its own")?;
+    for (issuer in [
+        "",
+        "a.test",
+        "http://a.test",
+        "https://",
+        "https:///x",
+        "https://a.test?b",
+        "http://localhostile.test",
+    ]) {
+        Check.isTrue(made("a", issuer, PLACE, false)? is Some(OidcError.BadIssuer(_)), "an issuer has https")?;
+    }
+    for (place in ["", "http://site.test/auth", "https://site.test/auth/", "https://site.test/?a"]) {
+        Check.isTrue(made("a", "https://a.test", place, false)? is Some(OidcError.BadCallback), "so has this site")?;
+    }
+    let g = OidcProvider.google("id", "secret").mapErr(memory_)?;
+    Check.equalText("https://accounts.google.com", g.issuer.view())?;
+    let m = OidcProvider.microsoft(OidcProvider.PERSONAL, "id", "secret").mapErr(memory_)?;
+    return Check.equalText(
+        "https://login.microsoftonline.com/9188040d-6c67-4c5b-b112-36a304b66dad/v2.0",
+        m.issuer.view(),
+    );
+}
+
+/// Tokens that end early, and with one letter changed, are none; and nothing that a provider sends stops the program.
+@test
+async fn whatIsBroken() -> Result<void, TestFailure> {
+    let p = await ready()?;
+    let good = signed(1, HEADER, CLAIMS)?;
+    Check.isTrue(known(await p.back(good.view(), NOW, false)?)?, "as it is")?;
+    for (n in 0..good.length) {
+        Check.isFalse(known(await p.back(good.view().sliceTo(n), NOW, false)?)?, "it ends early")?;
+    }
+    let letters = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_.{}\"";
+    var seed = 88172645463325252u64;
+    for (n in 0..1000u32) {
+        seed = seed ^ (seed << 13);
+        seed = seed ^ (seed >> 7);
+        seed = seed ^ (seed << 17);
+        let at = truncate<usize>(seed >> 8) % good.length;
+        let new = letters.byteAt(truncate<usize>(seed >> 40) % letters.length);
+        if (good.view().byteAt(at) == new || new == '"') {
+            continue;
+        }
+        var other = str(good.view().sliceTo(at))?;
+        let _ = other.appendChar(new as u32).mapErr(memory_)?;
+        other.append(good.view().sliceFrom(at + 1)).mapErr(memory_)?;
+        Check.isFalse(known(await p.back(other.view(), NOW, false)?)?, other.view())?;
+        // The same letter in what is not signed.
+        let where = at % METADATA.length;
+        var text = str(METADATA.sliceTo(where))?;
+        let _ = text.appendChar(new as u32).mapErr(memory_)?;
+        text.append(METADATA.sliceFrom(where + 1)).mapErr(memory_)?;
+        let _ = Metadata.read(text.view().bytes(), "https://acme.test").mapErr(memory_)?;
+        let spot = at % NODE_KEYS.length;
+        var keys = str(NODE_KEYS.sliceTo(spot))?;
+        let _ = keys.appendChar(new as u32).mapErr(memory_)?;
+        keys.append(NODE_KEYS.sliceFrom(spot + 1)).mapErr(memory_)?;
+        let _ = Key.readAll(keys.view().bytes()).mapErr(memory_)?;
+    }
+    for (n in 0..METADATA.length) {
+        Check.isTrue(Metadata.read(METADATA.sliceTo(n).bytes(), "https://acme.test").mapErr(memory_)?.isNull(), "cut")?;
+    }
+    return Ok();
+}

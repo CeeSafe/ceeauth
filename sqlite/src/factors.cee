@@ -7,6 +7,14 @@ import sqlite.Connection;
 fn prove(c: borrow mut Connection, user: Id, proof: Proof, asked: Asked) -> Result<Opened, StoreError> {
     match (proof) {
         Proof.Passkey(p) => { return provePasskey(c, user, p, asked); }
+        Proof.Provider(p) => { return proveProvider(c, user, p, asked); }
+        _ => { return proveOwn(c, user, proof); }
+    }
+}
+
+/// The same for what is good without a challenge or a visit.
+fn proveOwn(c: borrow mut Connection, user: Id, proof: Proof) -> Result<Opened, StoreError> {
+    match (proof) {
         Proof.Password => {
             match (secondFactor(c, user)?) {
                 Some(f) => { return Ok(if (f.onlyPasskeys.isSome()) Opened.NeedsPasskey else Opened.NeedsCode); }
@@ -32,6 +40,7 @@ fn prove(c: borrow mut Connection, user: Id, proof: Proof, asked: Asked) -> Resu
             )?;
             return Ok(if (taken > 0) Opened.Done else Opened.BadCode);
         }
+        _ => { return Ok(Opened.Refused); }
     }
 }
 

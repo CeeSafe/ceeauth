@@ -1,0 +1,425 @@
+// Logging in with other providers, over OpenID Connect: the code flow, with PKCE.
+import ceeauth;
+import json;
+
+/// A provider, and what it knows this application by.
+public struct OidcProvider {
+    /// What the application calls it: lower-case letters, digits and hyphens, since it is in addresses.
+    public name: String;
+    /// Exactly as the provider's metadata and tokens say it.
+    public issuer: String;
+    public clientId: String;
+    public clientSecret: String;
+    /// What `prompt` is for a user who has to prove who they are again.
+    public prompt: String;
+}
+
+impl OidcProvider {
+    /// Any provider that keeps to the standard, and has its metadata at `issuer` + `/.well-known/openid-configuration`.
+    public fn of(
+        name: StringView,
+        issuer: StringView,
+        clientId: StringView,
+        clientSecret: StringView,
+    ) -> Result<OidcProvider, AllocError> => Ok(OidcProvider {
+        name: String.from(name)?,
+        issuer: String.from(issuer)?,
+        clientId: String.from(clientId)?,
+        clientSecret: String.from(clientSecret)?,
+        prompt: String.from("login")?,
+    });
+
+    /// Google, called `google`. It asks which account it is, and not for the password, whatever it is asked for.
+    public fn google(clientId: StringView, clientSecret: StringView) -> Result<OidcProvider, AllocError> {
+        var p = OidcProvider.of("google", "https://accounts.google.com", clientId, clientSecret)?;
+        p.prompt = String.from("select_account")?;
+        return Ok(p);
+    }
+
+    /// Microsoft, called `microsoft`: the accounts of the company with the id `tenant`, or people's own ones with
+    /// `OidcProvider.PERSONAL`. Not `common` or `organizations`, which have no issuer that a token could be compared with.
+    public fn microsoft(
+        tenant: StringView,
+        clientId: StringView,
+        clientSecret: StringView,
+    ) -> Result<OidcProvider, AllocError> {
+        let issuer = String.format($"https://login.microsoftonline.com/{tenant}/v2.0")?;
+        return OidcProvider.of("microsoft", issuer.view(), clientId, clientSecret);
+    }
+
+    /// The tenant of the accounts at Microsoft that are people's own.
+    public const PERSONAL: StringView = "9188040d-6c67-4c5b-b112-36a304b66dad";
+}
+
+/// Why providers cannot be used.
+public enum OidcError {
+    /// This name is empty, `code` or `link`, there twice, or has something other than lower-case letters, digits and hyphens in it.
+    BadName(String),
+    /// The issuer of the provider with this name is no address with `https`, or it has a query.
+    BadIssuer(String),
+    /// The address that the browser comes back to is no address with `https`.
+    BadCallback,
+    OutOfMemory,
+}
+
+/// How long what a provider publishes is used, in milliseconds.
+const KEPT: i64 = 3600000;
+
+/// How long a key that is not known waits, in milliseconds, until they are all read again.
+const REREAD: i64 = 60000;
+
+/// What is known of a provider.
+struct Known {
+    metadata: Metadata?;
+    metadataAt: i64;
+    keys: Vector<Key>;
+    /// When the keys were asked for, whatever came of it.
+    keysAt: i64?;
+}
+
+struct Entry {
+    provider: OidcProvider;
+    known: AsyncMutex<Known>;
+}
+
+/// The providers of an application, for `Auth.withProviders`.
+public struct Oidc {
+    private entries: Vector<Entry>;
+    private network: Box<dyn Network + Send + Share>;
+    /// Where browsers come back to, up to the provider's name.
+    private place: String;
+}
+
+impl Oidc {
+    /// `place` is where `ceeauth_http` has its routes and `/login/provider`, such as
+    /// `https://example.org/auth/login/provider`. A browser comes back to `place` + `/` + the provider's name + `/callback`:
+    /// that address has to be registered at the provider.
+    public fn create(
+        providers: Vector<OidcProvider>,
+        place: StringView,
+        network: Box<dyn Network + Send + Share>,
+    ) -> Result<Oidc, OidcError> {
+        if (!isAddress(place) || place.contains("?") || place.endsWith("/")) {
+            return Err(OidcError.BadCallback);
+        }
+        var entries = Vector<Entry>.create();
+        var rest = providers;
+        while (rest.length > 0) {
+            let p = rest.remove(0);
+            for (i in 0..entries.length) {
+                if (entries[i].provider.name == p.name) {
+                    return Err(OidcError.BadName(p.name.clone().mapErr(noRoom)?));
+                }
+            }
+            if (!isName(p.name.view())) {
+                return Err(OidcError.BadName(p.name.clone().mapErr(noRoom)?));
+            }
+            if (!isAddress(p.issuer.view()) || p.issuer.view().contains("?")) {
+                return Err(OidcError.BadIssuer(p.name.clone().mapErr(noRoom)?));
+            }
+            let known = Known { metadata: null, metadataAt: 0, keys: Vector<Key>.create(), keysAt: null };
+            entries.push(Entry { provider: p, known: AsyncMutex<Known>.create(known).mapErr(noRoom)? }).mapErr(noRoom)?;
+        }
+        return Ok(Oidc { entries: entries, network: network, place: String.from(place).mapErr(noRoom)? });
+    }
+
+    fn entry(borrow this, name: StringView) -> borrow(this) Entry? {
+        for (i in 0..this.entries.length) {
+            if (this.entries[i].provider.name.view() == name) {
+                return Some(borrow this.entries[i]);
+            }
+        }
+        return null;
+    }
+
+    fn callback(borrow this, name: StringView) -> Result<String, AllocError> =>
+        String.format($"{this.place}/{name}/callback");
+
+    /// The metadata of `e`'s provider, which is asked for it once an hour.
+    async fn metadata(borrow this, e: borrow Entry, now: i64) -> Result<Metadata, ProviderError> {
+        {
+            var guard = await held(borrow e.known)?;
+            let k = guard.data();
+            if (borrow k.metadata is Some(m) && isRecent(k.metadataAt, now, KEPT)) {
+                return m.copy().mapErr(memory);
+            }
+        }
+        let issuer = e.provider.issuer.view();
+        let base = if (issuer.endsWith("/")) issuer.sliceTo(issuer.length - 1) else issuer;
+        let url = String.format($"{base}/.well-known/openid-configuration").mapErr(memory)?;
+        let answer = await this.network.get(url.view())?;
+        if (answer.status != 200) {
+            return Err(ProviderError.Unavailable);
+        }
+        let read = match (Metadata.read(answer.body.view(), issuer).mapErr(memory)?) {
+            Some(m) => m,
+            null => { return Err(ProviderError.Unavailable); }
+        };
+        let copy = read.copy().mapErr(memory)?;
+        var guard = await held(borrow e.known)?;
+        let k = guard.data();
+        k.metadata = Some(copy);
+        k.metadataAt = now;
+        return Ok(read);
+    }
+
+    /// The key that `token` is signed with; null if the provider has none.
+    async fn keyOf(
+        borrow this,
+        e: borrow Entry,
+        url: StringView,
+        token: borrow Token,
+        now: i64,
+    ) -> Result<Key?, ProviderError> {
+        {
+            var guard = await held(borrow e.known)?;
+            let k = guard.data();
+            if (k.keysAt is Some(at)) {
+                if (isRecent(at, now, KEPT) && token.keyIn(borrow k.keys) is Some(i)) {
+                    return Ok(Some(k.keys[i].copy().mapErr(memory)?));
+                }
+                // The provider may have a new key, or somebody makes names of keys up.
+                if (isRecent(at, now, REREAD)) {
+                    return Ok(null);
+                }
+            }
+            k.keysAt = Some(now);
+        }
+        let answer = await this.network.get(url);
+        let all = match (answer) {
+            Ok(a) => if (a.status == 200) Key.readAll(a.body.view()).mapErr(memory)? else null,
+            Err(ProviderError.OutOfMemory) => { return Err(ProviderError.OutOfMemory); }
+            Err(ProviderError.Unavailable) => null,
+        };
+        var guard = await held(borrow e.known)?;
+        let k = guard.data();
+        match (all) {
+            Some(keys) => {
+                k.keys = keys;
+                match (token.keyIn(borrow k.keys)) {
+                    Some(i) => { return Ok(Some(k.keys[i].copy().mapErr(memory)?)); }
+                    null => { return Ok(null); }
+                }
+            }
+            null => {
+                // Nothing is known now: the next one asks again.
+                k.keys = Vector<Key>.create();
+                k.keysAt = null;
+                return Err(ProviderError.Unavailable);
+            }
+        }
+    }
+
+    /// Gives the provider `code`; the ID token that it has for it, or null if it does not take the code.
+    async fn exchange(
+        borrow this,
+        e: borrow Entry,
+        m: borrow Metadata,
+        code: StringView,
+        verifier: StringView,
+    ) -> Result<String?, ProviderError> {
+        let p = borrow e.provider;
+        let back = this.callback(p.name.view()).mapErr(memory)?;
+        var form = String.from("grant_type=authorization_code").mapErr(memory)?;
+        put(mut form, "code", code).mapErr(memory)?;
+        put(mut form, "redirect_uri", back.view()).mapErr(memory)?;
+        put(mut form, "code_verifier", verifier).mapErr(memory)?;
+        var header: String? = null;
+        if (m.secretInForm) {
+            put(mut form, "client_id", p.clientId.view()).mapErr(memory)?;
+            put(mut form, "client_secret", p.clientSecret.view()).mapErr(memory)?;
+        } else {
+            header = Some(basic(p.clientId.view(), p.clientSecret.view()).mapErr(memory)?);
+        }
+        let shown: StringView? = match (borrow header) {
+            Some(h) => Some(h.view()),
+            null => null,
+        };
+        let answer = await this.network.post(m.token.view(), form.view(), shown)?;
+        let doc = parsed(answer.body.view()).mapErr(memory)?;
+        if (answer.status == 200) {
+            match (doc) {
+                Some(d) => {
+                    match (textIn(borrow d, "id_token")) {
+                        Some(t) => { return Ok(Some(String.from(t).mapErr(memory)?)); }
+                        null => { return Err(ProviderError.Unavailable); }
+                    }
+                }
+                null => { return Err(ProviderError.Unavailable); }
+            }
+        }
+        // RFC 6749 §5.2: the code is none, or was used, or is too old. Anything else is wrong between the two servers.
+        if (answer.status == 400 && doc is Some(d) && textIn(borrow d, "error") == Some("invalid_grant")) {
+            return Ok(null);
+        }
+        return Err(ProviderError.Unavailable);
+    }
+}
+
+impl Providers for Oidc {
+    @effects()
+    fn knows(borrow this, name: StringView) -> bool => this.entry(name).isSome();
+
+    @effects(alloc)
+    fn nameOf(borrow this, issuer: StringView) -> Result<String?, AllocError> {
+        for (i in 0..this.entries.length) {
+            if (this.entries[i].provider.issuer.view() == issuer) {
+                return Ok(Some(this.entries[i].provider.name.clone()?));
+            }
+        }
+        return Ok(null);
+    }
+
+    async fn address(
+        borrow this,
+        name: StringView,
+        secrets: borrow VisitSecrets,
+        again: bool,
+    ) -> Result<String, ProviderError> {
+        let e = this.entry(name) ?? { return Err(ProviderError.Unavailable); };
+        let m = await this.metadata(e, Clock.unixMillis())?;
+        let back = this.callback(name).mapErr(memory)?;
+        let digest = Sha256.of(secrets.verifier.view().bytes());
+        let challenge = base64url(digest[..]).mapErr(memory)?;
+        // RFC 6749 §3.1: a query that is there already stays.
+        var url = m.authorization;
+        url.append(if (url.view().contains("?")) "&response_type=code" else "?response_type=code").mapErr(memory)?;
+        put(mut url, "client_id", e.provider.clientId.view()).mapErr(memory)?;
+        put(mut url, "redirect_uri", back.view()).mapErr(memory)?;
+        put(mut url, "scope", "openid email").mapErr(memory)?;
+        put(mut url, "state", secrets.state.view()).mapErr(memory)?;
+        put(mut url, "nonce", secrets.nonce.view()).mapErr(memory)?;
+        put(mut url, "code_challenge", challenge.view()).mapErr(memory)?;
+        put(mut url, "code_challenge_method", "S256").mapErr(memory)?;
+        if (again) {
+            put(mut url, "prompt", e.provider.prompt.view()).mapErr(memory)?;
+            put(mut url, "max_age", "0").mapErr(memory)?;
+        }
+        return Ok(url);
+    }
+
+    async fn outsider(
+        borrow this,
+        name: StringView,
+        answer: borrow ProviderAnswer,
+        secrets: borrow VisitSecrets,
+        again: bool,
+        now: i64,
+    ) -> Result<Outsider?, ProviderError> {
+        let e = this.entry(name) ?? { return Err(ProviderError.Unavailable); };
+        let p = borrow e.provider;
+        let m = await this.metadata(e, now)?;
+        // Before the code goes anywhere: it may be one of another provider's (RFC 9207 §2.4).
+        match (borrow answer.issuer) {
+            Some(i) => {
+                if (i.view() != p.issuer.view()) {
+                    return Ok(null);
+                }
+            }
+            null => {
+                if (m.saysIssuer) {
+                    return Ok(null);
+                }
+            }
+        }
+        let text = match (await this.exchange(e, borrow m, answer.code.view(), secrets.verifier.view())?) {
+            Some(t) => t,
+            null => { return Ok(null); }
+        };
+        let token = match (Token.read(text.view()).mapErr(memory)?) {
+            Some(t) => t,
+            null => { return Ok(null); }
+        };
+        let key = match (await this.keyOf(e, m.keys.view(), borrow token, now)?) {
+            Some(k) => k,
+            null => { return Ok(null); }
+        };
+        let right = token.signedBy(borrow key) && token.isFor(
+            p.issuer.view(),
+            p.clientId.view(),
+            secrets.nonce.view(),
+            again,
+            now / 1000,
+        );
+        if (!right) {
+            return Ok(null);
+        }
+        let subject = textIn(borrow token.claims, "sub") ?? { return Ok(null); };
+        let email: String? = match (textIn(borrow token.claims, "email")) {
+            Some(a) => Some(String.from(a).mapErr(memory)?),
+            null => null,
+        };
+        return Ok(Some(Outsider {
+            issuer: p.issuer.clone().mapErr(memory)?,
+            subject: String.from(subject).mapErr(memory)?,
+            email: email,
+        }));
+    }
+}
+
+fn memory(e: AllocError) -> ProviderError => ProviderError.OutOfMemory;
+
+fn noRoom(e: AllocError) -> OidcError => OidcError.OutOfMemory;
+
+async fn held(known: borrow AsyncMutex<Known>) -> Result<AsyncMutexGuard<Known>, ProviderError> {
+    match (await known.lock()) {
+        Ok(guard) => { return Ok(guard); }
+        Err(_) => { return Err(ProviderError.Unavailable); }
+    }
+}
+
+/// Whether `at` is less than `most` ago. A clock that was put back makes nothing last longer.
+fn isRecent(at: i64, now: i64, most: i64) -> bool => now >= at && now - at < most;
+
+/// `code` and `link` are what `ceeauth_http` has other routes for.
+fn isName(name: StringView) -> bool {
+    if (name == "code" || name == "link") {
+        return false;
+    }
+    for (c in name.bytes()) {
+        if (!(c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '-')) {
+            return false;
+        }
+    }
+    return name.length > 0 && name.length <= 64;
+}
+
+/// Adds `&name=value` to a query or a form.
+fn put(to: borrow mut String, name: StringView, value: StringView) -> Result<void, AllocError> {
+    to.append("&")?;
+    to.append(name)?;
+    to.append("=")?;
+    return escape(to, value);
+}
+
+/// Adds `value` with everything escaped but what never has to be (RFC 3986 §2.3).
+fn escape(to: borrow mut String, value: StringView) -> Result<void, AllocError> {
+    for (c in value.bytes()) {
+        let plain = c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '-' || c == '.' ||
+            c == '_' || c == '~';
+        if (plain) {
+            let _ = to.appendChar(c as u32)?;
+        } else {
+            to.append("%")?;
+            to.appendHex(c as u64, 2, true)?;
+        }
+    }
+    return Ok();
+}
+
+/// The header that shows the client's secret (RFC 6749 §2.3.1).
+fn basic(id: StringView, secret: StringView) -> Result<String, AllocError> {
+    var pair = String.create();
+    escape(mut pair, id)?;
+    pair.append(":")?;
+    escape(mut pair, secret)?;
+    let text = base64url(pair.view().bytes())?;
+    var out = String.from("Basic ")?;
+    for (c in text.view().bytes()) {
+        let _ = out.appendChar(if (c == '-') '+' as u32 else if (c == '_') '/' as u32 else c as u32)?;
+    }
+    for (i in 0..(4 - text.length % 4) % 4) {
+        out.append("=")?;
+    }
+    return Ok(out);
+}

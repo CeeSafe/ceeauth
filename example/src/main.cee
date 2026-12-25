@@ -38,6 +38,8 @@ impl Mailer for Shown {
             MailKind.VerifyEmail => "/confirm-email",
             MailKind.SecondFactor => "/second-factor",
             MailKind.AddPasskey => "/add-passkey",
+            MailKind.ProviderLogin => "/provider",
+            MailKind.ConnectProvider => "/provider",
             _ => "/",
         };
         let what = match (mail.kind) {
@@ -60,6 +62,15 @@ impl Mailer for Shown {
             MailKind.OnlyPasskeysOn => "Your password alone logs nobody in any more: it takes a passkey now.",
             MailKind.OnlyPasskeysOff =>
                 "Your password logs you in again, without a passkey. If it was not you, change it:",
+            MailKind.ProviderLogin =>
+                "Log in with the provider below, in the browser that you began in. If you did not ask for this, do nothing.",
+            MailKind.ProviderNeedsLogin =>
+                "Somebody wants to log in with the provider below. Log in as before, and connect it there if it is you:",
+            MailKind.ConnectProvider =>
+                "Connect the provider below, in the browser that you began in. If you did not ask for this, change your password.",
+            MailKind.ProviderConnected =>
+                "This provider logs you in now. If it was not you, remove it and change your password:",
+            MailKind.ProviderRemoved => "This provider does not log you in any more:",
             MailKind.CodesRefused =>
                 "Somebody has your password and is guessing codes. If it is not you, change your password:",
             MailKind.RecoveryCodeUsed =>
@@ -79,10 +90,17 @@ impl Mailer for Shown {
         let Ok(more) = left else { return; };
         let named = match (borrow mail.passkey) {
             Some(name) => name.view(),
+            null => match (borrow mail.provider) {
+                Some(name) => name.view(),
+                null => "",
+            },
+        };
+        let outside = match (borrow mail.outside) {
+            Some(address) => address.view(),
             null => "",
         };
         if (AuthSite.link(this.origin.view(), path, token) is Ok(link)) {
-            if (String.format($"\nMail to {to}\n  {what}{more} {named}\n  {link}") is Ok(text)) {
+            if (String.format($"\nMail to {to}\n  {what}{more} {named} {outside}\n  {link}") is Ok(text)) {
                 let _ = await AsyncConsole.writeLine(text.view());
             }
         }

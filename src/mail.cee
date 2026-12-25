@@ -38,6 +38,22 @@ public enum MailKind {
     OnlyPasskeysOn,
     /// A password logs the user in again. Whoever did not do it should change their password.
     OnlyPasskeysOff,
+    /// Somebody wants to log in with `Mail.provider`, which says that this address is theirs: a link with the token, good in
+    /// the browser that they began in and in no other. The text should say both, and that whoever did not ask for it can
+    /// ignore it. If the address has an account, the link connects the provider to it, and otherwise makes one.
+    ProviderLogin,
+    /// The same, to a user with a second factor, for whom there is no link: they log in as before, and connect the provider
+    /// there if they want to.
+    ProviderNeedsLogin,
+    /// To the address that the user has: a link with the token, to connect `Mail.provider`, where their address is
+    /// `Mail.outside`. It is good in the browser that they began in and in no other. The text should say what somebody has to
+    /// do who did not ask for it: change their password, since somebody else is logged in.
+    ConnectProvider,
+    /// `Mail.provider` logs the user in from now on, where their address is `Mail.outside`. Whoever did not do it should
+    /// remove it and change their password.
+    ProviderConnected,
+    /// `Mail.provider` does not log the user in any more.
+    ProviderRemoved,
     /// Somebody logged in with a recovery code; `Mail.codesLeft` are left.
     RecoveryCodeUsed,
     /// The password was changed. Whoever did not do it should reset it.
@@ -58,6 +74,24 @@ public struct Mail {
     public codesLeft: u32?;
     /// For the mails about one passkey: what the user calls it.
     public passkey: String?;
+    /// For the mails about another provider: what the application calls it.
+    public provider: String?;
+    /// For some of them: the address that the user has there, if it says one.
+    public outside: String?;
+}
+
+impl Mail {
+    /// A mail of `kind` to `to` with nothing else in it.
+    fn plain(kind: MailKind, to: String) -> Mail => Mail {
+        kind: kind,
+        to: to,
+        token: null,
+        expiresAt: null,
+        codesLeft: null,
+        passkey: null,
+        provider: null,
+        outside: null,
+    };
 }
 
 /// Sends mail.

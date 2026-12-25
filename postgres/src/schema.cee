@@ -66,7 +66,7 @@ fn trusted(config: borrow PgConfig, trust: Trust) -> Result<void, OpenError> {
 /// The steps, each of which takes the tables from the version of its place to the next. One that has been released is
 /// never changed: databases have been through it. Text is compared by its bytes (`"C"`), whatever the database's own
 /// collation is: that one may take two addresses for one, and changes when the operating system is updated.
-const STEPS: [StringView; 3] = [
+const STEPS: [StringView; 4] = [
     """
     CREATE TABLE ceeauth_users (
         id uuid PRIMARY KEY,
@@ -182,6 +182,34 @@ const STEPS: [StringView; 3] = [
     );
     CREATE INDEX ceeauth_challenges_user ON ceeauth_challenges (user_id);
     CREATE INDEX ceeauth_challenges_expires ON ceeauth_challenges (expires_at);
+    """,
+    """
+    CREATE TABLE ceeauth_identities (
+        id uuid PRIMARY KEY,
+        user_id uuid NOT NULL REFERENCES ceeauth_users (id),
+        issuer text COLLATE "C" NOT NULL CHECK (issuer <> ''),
+        subject text COLLATE "C" NOT NULL CHECK (subject <> ''),
+        email text,
+        created_at bigint NOT NULL,
+        used_at bigint,
+        UNIQUE (issuer, subject)
+    );
+    CREATE INDEX ceeauth_identities_user ON ceeauth_identities (user_id);
+    CREATE TABLE ceeauth_visits (
+        browser bytea PRIMARY KEY CHECK (octet_length(browser) = 32),
+        provider text NOT NULL,
+        asked bigint NOT NULL,
+        user_id uuid REFERENCES ceeauth_users (id),
+        expires_at bigint NOT NULL,
+        issuer text COLLATE "C",
+        subject text COLLATE "C",
+        email text,
+        link bytea CHECK (octet_length(link) = 32),
+        link_email text,
+        CHECK ((issuer IS NULL) = (subject IS NULL) AND (link IS NULL) = (link_email IS NULL))
+    );
+    CREATE INDEX ceeauth_visits_user ON ceeauth_visits (user_id);
+    CREATE INDEX ceeauth_visits_expires ON ceeauth_visits (expires_at);
     """,
 ];
 

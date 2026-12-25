@@ -1,0 +1,348 @@
+// Logging in with other providers over HTTP, with one of the tests' own.
+import ceeauth;
+import json;
+
+/// Knows `acme`, and `gone`, which does not answer. The code that comes back says who it is: `NUMBER` or `NUMBER ADDRESS`.
+struct FakeProviders {}
+
+fn fakeProviders() -> Result<Box<dyn Providers + Send + Share>, TestFailure> {
+    let made: Box<dyn Providers + Send + Share> = Box.create(FakeProviders {}).mapErr(memory)?;
+    return Ok(made);
+}
+
+impl Providers for FakeProviders {
+    @effects()
+    fn knows(borrow this, name: StringView) -> bool => name == "acme" || name == "gone";
+
+    @effects(alloc)
+    fn nameOf(borrow this, issuer: StringView) -> Result<String?, AllocError> =>
+        Ok(if (issuer == "https://acme.test") Some(String.from("acme")?) else null);
+
+    async fn address(
+        borrow this,
+        name: StringView,
+        secrets: borrow VisitSecrets,
+        again: bool,
+    ) -> Result<String, ProviderError> {
+        if (name == "gone") {
+            return Err(ProviderError.Unavailable);
+        }
+        let asks = if (again) "again" else "once";
+        return String.format($"https://acme.test/?{asks}&state={secrets.state}").mapErr(
+            (e) => ProviderError.OutOfMemory,
+        );
+    }
+
+    async fn outsider(
+        borrow this,
+        name: StringView,
+        answer: borrow ProviderAnswer,
+        secrets: borrow VisitSecrets,
+        again: bool,
+        now: i64,
+    ) -> Result<Outsider?, ProviderError> {
+        if (answer.code == "down") {
+            return Err(ProviderError.Unavailable);
+        }
+        if (borrow answer.issuer is Some(i) && i.view() != "https://acme.test") {
+            return Ok(null);
+        }
+        return cameAs(answer.code.view()).mapErr((e) => ProviderError.OutOfMemory);
+    }
+}
+
+/// Its provider's name is that of another once the subject begins with 9.
+fn cameAs(code: StringView) -> Result<Outsider?, AllocError> {
+    let issuer = if (code.startsWith("9")) "https://old.test" else "https://acme.test";
+    match (code.splitOnce(" ")) {
+        Some(parts) => {
+            return Ok(Some(Outsider {
+                issuer: String.from(issuer)?,
+                subject: String.from(parts.left)?,
+                email: Some(String.from(parts.right)?),
+            }));
+        }
+        null => {
+            return Ok(Some(Outsider { issuer: String.from(issuer)?, subject: String.from(code)?, email: null }));
+        }
+    }
+}
+
+/// A browser that is on its way to a provider.
+struct Traveller {
+    visit: String;
+    state: String;
+}
+
+const START: StringView = "POST /auth/login/provider/acme";
+
+impl World {
+    /// Sends what a page of the site sends, from a browser with both cookies; "" is none.
+    async fn walk(
+        borrow this,
+        what: StringView,
+        session: StringView,
+        visit: StringView,
+        body: StringView,
+    ) -> Result<Answer, TestFailure> {
+        // What brings a browser back is another site's page.
+        let from = if (what.startsWith("GET ")) "cross-site" else "same-origin";
+        let fields = String.format(
+            $"sec-fetch-site: {from}\r\ncookie: __Host-session={session}; __Host-visit={visit}\r\ncontent-type: application/json\r\n",
+        ).mapErr(memory)?;
+        return await this.raw(what, fields.view(), body);
+    }
+
+    async fn sets(borrow this, what: StringView, session: StringView) -> Result<Traveller, TestFailure> {
+        let a = await this.call(what, session, "")?;
+        a.is(200)?;
+        a.has("cache-control: no-store\r\n")?;
+        // A quarter of an hour, and an hour.
+        a.has("; Path=/; Max-Age=4500; Secure; HttpOnly; SameSite=Lax\r\n")?;
+        let visit = a.after("set-cookie: __Host-visit=", 64)?;
+        let address = a.text("address")?;
+        let state = address.view().splitOnce("&state=") ?? { return Err(TestFailure.create("no state")); };
+        return Ok(Traveller { visit: visit, state: String.from(state.right).mapErr(memory)? });
+    }
+
+    /// Comes back with `code`, as it is in a query; the answer has to lead to the page with `result`.
+    async fn back(
+        borrow this,
+        t: borrow Traveller,
+        session: StringView,
+        code: StringView,
+        result: StringView,
+    ) -> Result<Answer, TestFailure> {
+        let what = String.format($"GET /auth/login/provider/acme/callback?state={t.state}&code={code}").mapErr(memory)?;
+        let a = await this.walk(what.view(), session, t.visit.view(), "")?;
+        a.led(result)?;
+        return Ok(a);
+    }
+
+    /// Makes the user `who` of `acme` one of this site, with its first login; the session's token.
+    async fn settler(borrow this, code: StringView) -> Result<String, TestFailure> {
+        let t = await this.sets(START, "")?;
+        let _ = await this.back(borrow t, "", code, "mailed")?;
+        let link = with("token", (await this.mail(MailKind.ProviderLogin)?).view())?;
+        return (await this.walk("POST /auth/login/provider/link", "", t.visit.view(), link.view())?).token();
+    }
+}
+
+const GONE: StringView = "set-cookie: __Host-visit=; Path=/; Max-Age=0; Secure; HttpOnly; SameSite=Lax\r\n";
+
+impl Answer {
+    fn after(borrow this, start: StringView, length: usize) -> Result<String, TestFailure> {
+        let at = this.all.view().indexOf(start) ?? { return Err(TestFailure.create(this.all.view())); };
+        return String.from(this.all.view().slice(at + start.length, at + start.length + length)).mapErr(memory);
+    }
+
+    fn led(borrow this, result: StringView) -> Result<void, TestFailure> {
+        this.is(302)?;
+        this.has(String.format($"\r\nlocation: /provider?result={result}\r\n").mapErr(memory)?.view())?;
+        this.has("cache-control: no-store\r\n")?;
+        return this.has("referrer-policy: no-referrer\r\n");
+    }
+}
+
+@test
+async fn aLoginWithAProvider() -> Result<void, TestFailure> {
+    let w = world()?;
+    let t = await w.sets(START, "")?;
+    let first = await w.back(borrow t, "", "1%20Kim%40acme.test", "mailed")?;
+    first.lacks("set-cookie")?;
+    let link = with("token", (await w.mail(MailKind.ProviderLogin)?).view())?;
+    let path = "POST /auth/login/provider/link";
+    (await w.walk(path, "", t.visit.view(), "{}")?).refused(400, "bad-request")?;
+    (await w.walk(path, "", "", link.view())?).refused(403, "no-visit")?;
+    let done = await w.walk(path, "", t.visit.view(), link.view())?;
+    done.has(GONE)?;
+    let token = done.cookie()?;
+    (await w.walk(path, "", t.visit.view(), link.view())?).refused(403, "no-visit")?;
+
+    let list = await w.call("GET /auth/providers", token.view(), "")?;
+    list.is(200)?;
+    list.has("\r\n\r\n{\"providers\":[{\"id\":\"")?;
+    list.has("\",\"provider\":\"acme\",\"issuer\":\"https://acme.test\",\"email\":\"kim@acme.test\",\"createdAt\":")?;
+    list.has("\"usedAt\":")?;
+
+    // From now on at once. The session that the browser had is over.
+    let u = await w.sets(START, token.view())?;
+    let again = await w.back(borrow u, token.view(), "1", "done")?;
+    again.has(GONE)?;
+    let next = again.after("set-cookie: __Host-session=", 64)?;
+    (await w.call("GET /auth/session", next.view(), "")?).has("\"email\":\"kim@acme.test\"")?;
+    return (await w.call("GET /auth/session", token.view(), "")?).refused(401, "log-in");
+}
+
+@test
+async fn theAppsCodeAfterAProvider() -> Result<void, TestFailure> {
+    let w = world()?;
+    let token = await w.settler("1%20kim%40acme.test")?;
+    (await w.call("POST /auth/second-factor/link", token.view(), "")?).is(202)?;
+    let link = with("token", (await w.mail(MailKind.SecondFactor)?).view())?;
+    let secret = (await w.call("POST /auth/second-factor", token.view(), link.view())?).text("secret")?;
+    let code = with("code", shown(borrow w, secret.view(), 0)?.view())?;
+    let on = await w.call("POST /auth/second-factor/confirm", token.view(), code.view())?;
+    on.is(200)?;
+    let spare = with("code", on.code()?.view())?;
+
+    let path = "POST /auth/login/provider/code";
+    let t = await w.sets(START, "")?;
+    (await w.walk(path, "", t.visit.view(), spare.view())?).refused(403, "no-visit")?;
+    (await w.back(borrow t, "", "1", "needs-code")?).lacks("set-cookie")?;
+    (await w.walk(path, "", t.visit.view(), "{}")?).refused(400, "bad-request")?;
+    (await w.walk(path, "", t.visit.view(), "{\"code\":\"x\"}")?).refused(403, "code-refused")?;
+    let done = await w.walk(path, "", t.visit.view(), spare.view())?;
+    done.has(GONE)?;
+    let entered = done.token()?;
+    (await w.call("GET /auth/session", entered.view(), "")?).is(200)?;
+
+    // A provider whose address is this user's gets nowhere without a session.
+    let u = await w.sets(START, "")?;
+    let _ = await w.back(borrow u, "", "2%20kim%40acme.test", "mailed")?;
+    let _ = await w.mail(MailKind.ProviderNeedsLogin)?;
+    return Ok();
+}
+
+@test
+async fn connectingAndProving() -> Result<void, TestFailure> {
+    let w = world()?;
+    let token = await w.join("kim@example.org")?;
+    let s = token.view();
+    (await w.call("GET /auth/providers", s, "")?).has("\r\n\r\n{\"providers\":[]}")?;
+    let t = await w.sets("POST /auth/providers/acme", s)?;
+    // Not somebody else's session.
+    (await w.back(borrow t, "", "9%20other%40old.test", "log-in")?).lacks("set-cookie")?;
+    let _ = await w.back(borrow t, s, "9%20other%40old.test", "mailed")?;
+    let link = with("token", (await w.mail(MailKind.ConnectProvider)?).view())?;
+    let done = await w.walk("POST /auth/login/provider/link", s, t.visit.view(), link.view())?;
+    done.is(200)?;
+    done.has(GONE)?;
+    done.lacks("__Host-session")?;
+    // One that the application does not know any more.
+    done.has("\",\"issuer\":\"https://old.test\",\"email\":\"other@old.test\",\"createdAt\":")?;
+    done.lacks("\"provider\"")?;
+    let id = done.text("id")?;
+
+    // It is somebody's already.
+    let u = await w.sets("POST /auth/providers/acme", s)?;
+    let _ = await w.back(borrow u, s, "9", "taken")?;
+
+    // A recent login, which connecting and removing take.
+    let _ = w.ahead.get().fetchAdd(truncate<u64>(AuthSettings.defaults().recentMs));
+    let gone = String.format($"DELETE /auth/providers/{id}").mapErr(memory)?;
+    (await w.call("POST /auth/providers/acme", s, "")?).refused(403, "login-again")?;
+    (await w.call(gone.view(), s, "")?).refused(403, "login-again")?;
+    let v = await w.sets("POST /auth/confirm-login/provider/acme", s)?;
+    let _ = await w.back(borrow v, s, "8", "refused")?;
+    let x = await w.sets("POST /auth/confirm-login/provider/acme", s)?;
+    let next = (await w.back(borrow x, s, "9", "done")?).after("set-cookie: __Host-session=", 64)?;
+    (await w.call("GET /recent/x", next.view(), "")?).is(200)?;
+
+    for (what in ["DELETE /auth/providers/x", "DELETE /auth/providers/0000000000000000000000000000004d"]) {
+        (await w.call(what, next.view(), "")?).refused(404, "not-found")?;
+    }
+    (await w.call(gone.view(), next.view(), "")?).is(204)?;
+    return (await w.call("GET /auth/providers", next.view(), "")?).has("\r\n\r\n{\"providers\":[]}");
+}
+
+@test
+async fn whatComesBackWrong() -> Result<void, TestFailure> {
+    let w = world()?;
+    let t = await w.sets(START, "")?;
+    let other = await w.sets(START, "")?;
+    let mixed = Traveller { visit: t.visit.clone().mapErr(memory)?, state: other.state.clone().mapErr(memory)? };
+    let _ = await w.back(borrow mixed, "", "1%20kim%40acme.test", "refused")?;
+    let stranger = Traveller { visit: String.create(), state: t.state.clone().mapErr(memory)? };
+    let _ = await w.back(borrow stranger, "", "1%20kim%40acme.test", "no-visit")?;
+    let _ = await w.back(borrow t, "", "1%20kim%40acme.test&iss=https%3A%2F%2Fevil.test", "refused")?;
+    let _ = await w.back(borrow other, "", "&error=access_denied", "refused")?;
+    let _ = await w.back(borrow other, "", "%FF", "refused")?;
+    let _ = await w.back(borrow other, "", "down", "provider-down")?;
+    let _ = await w.back(borrow other, "", "1", "no-address")?;
+    for (what in ["GET /auth/login/provider/acme/callback", "GET /auth/login/provider/x/callback?code=1&state=%"]) {
+        (await w.walk(what, "", "", "")?).led("no-visit")?;
+        (await w.walk(what, "", t.visit.view(), "")?).led("refused")?;
+    }
+    return Ok();
+}
+
+@test
+async fn whatTheProviderRoutesTake() -> Result<void, TestFailure> {
+    let w = world()?;
+    let token = await w.join("kim@example.org")?;
+    for (what in [
+        "POST /auth/confirm-login/provider/acme",
+        "POST /auth/providers/acme",
+        "GET /auth/providers",
+        "DELETE /auth/providers/0000000000000000000000000000004d",
+    ]) {
+        (await w.call(what, "", "")?).refused(401, "log-in")?;
+    }
+    for (what in ["POST /auth/login/provider/", "POST /auth/confirm-login/provider/", "POST /auth/providers/"]) {
+        let gone = String.format($"{what}gone").mapErr(memory)?;
+        (await w.call(gone.view(), token.view(), "")?).refused(503, "provider-down")?;
+        let none = String.format($"{what}none").mapErr(memory)?;
+        (await w.call(none.view(), token.view(), "")?).refused(501, "not-set-up")?;
+    }
+    // Another site's page, and a client that says nothing of where it comes from but has the cookie.
+    for (what in [
+        "POST /auth/login/provider/acme",
+        "POST /auth/login/provider/code",
+        "POST /auth/login/provider/link",
+        "POST /auth/providers/acme",
+    ]) {
+        let from = "sec-fetch-site: cross-site\r\ncontent-type: application/json\r\n";
+        (await w.raw(what, from, "{\"code\":\"1\",\"token\":\"1\"}")?).refused(403, "cross-site")?;
+    }
+    let bare = "cookie: __Host-visit=x\r\ncontent-type: application/json\r\n";
+    (await w.raw("POST /auth/login/provider/link", bare, "{\"token\":\"1\"}")?).refused(403, "cross-site")?;
+
+    let some = "0000000000000000000000000000000000000000000000000000000000000000";
+    let store: Box<dyn AuthStore + Send + Share> = Box.create(Failing { down: false }).mapErr(memory)?;
+    let v = worldOn(SITE, store)?;
+    let body = "{\"code\":\"1\",\"token\":\"0000000000000000000000000000000000000000000000000000000000000000\"}";
+    for (what in ["POST /auth/login/provider/code", "POST /auth/login/provider/link"]) {
+        (await v.walk(what, some, some, body)?).refused(503, "unavailable")?;
+    }
+    for (what in [
+        START,
+        "POST /auth/confirm-login/provider/acme",
+        "POST /auth/providers/acme",
+        "GET /auth/providers",
+        "DELETE /auth/providers/0000000000000000000000000000004d",
+    ]) {
+        (await v.call(what, some, "")?).refused(503, "unavailable")?;
+    }
+    return (await v.walk("GET /auth/login/provider/acme/callback?code=1&state=1", some, some, "")?).led("unavailable");
+}
+
+@test
+async fn manyVisitsAreTooMany() -> Result<void, TestFailure> {
+    let w = world()?;
+    for (n in 0..1000u32) {
+        let a = await w.call(START, "", "")?;
+        if (a.status == 429) {
+            a.has("\r\nretry-after: ")?;
+            a.lacks("set-cookie")?;
+            return Check.isTrue(n >= 10, "not at once");
+        }
+    }
+    return Check.fail("there is no end to it");
+}
+
+@test
+fn thePageIsOfThisSite() -> Result<void, TestFailure> {
+    for (path in ["/", "/welcome/back"]) {
+        Check.isTrue(pageAt(path)? is Ok(_), path)?;
+    }
+    for (path in ["", "x", "//evil.test", "/\\evil.test", "/a?b=c", "/a#b", "/a b", "/a\r\nb", "https://evil.test"]) {
+        Check.isTrue(pageAt(path)? is Err(SiteError.BadPage), path)?;
+    }
+    return Ok();
+}
+
+fn pageAt(path: StringView) -> Result<Result<AuthSite, SiteError>, TestFailure> {
+    let made = siteAt(SITE)?.mapErr((e) => TestFailure.create("the site"))?;
+    return Ok(made.returningTo(path));
+}

@@ -1,0 +1,635 @@
+// The flows of other providers, with providers of the tests' own.
+
+/// Knows `acme` and `other`. The code that comes back says who it is: `NUMBER` or `NUMBER ADDRESS`; `down` is a provider
+/// that does not answer, and `bad` something that is not right.
+struct FakeProviders {
+    /// How many codes were spent.
+    spent: Arc<AtomicU32>;
+}
+
+impl Providers for FakeProviders {
+    @effects()
+    fn knows(borrow this, name: StringView) -> bool => name == "acme" || name == "other" || name == "gone";
+
+    @effects(alloc)
+    fn nameOf(borrow this, issuer: StringView) -> Result<String?, AllocError> {
+        for (name in ["acme", "other"]) {
+            if (issuer.startsWith("https://") && issuer.sliceFrom(8) == name) {
+                return Ok(Some(String.from(name)?));
+            }
+        }
+        return Ok(null);
+    }
+
+    async fn address(
+        borrow this,
+        name: StringView,
+        secrets: borrow VisitSecrets,
+        again: bool,
+    ) -> Result<String, ProviderError> {
+        if (name == "gone") {
+            return Err(ProviderError.Unavailable);
+        }
+        let asks = if (again) "again" else "once";
+        return String.format($"{name} {secrets.state} {secrets.nonce} {secrets.verifier} {asks}").mapErr(
+            (e) => ProviderError.OutOfMemory,
+        );
+    }
+
+    async fn outsider(
+        borrow this,
+        name: StringView,
+        answer: borrow ProviderAnswer,
+        secrets: borrow VisitSecrets,
+        again: bool,
+        now: i64,
+    ) -> Result<Outsider?, ProviderError> {
+        let _ = this.spent.get().fetchAdd(1);
+        if (answer.code == "down") {
+            return Err(ProviderError.Unavailable);
+        }
+        if (answer.code == "bad") {
+            return Ok(null);
+        }
+        return said(name, answer.code.view()).mapErr((e) => ProviderError.OutOfMemory);
+    }
+}
+
+fn said(name: StringView, code: StringView) -> Result<Outsider?, AllocError> {
+    var out = Outsider { issuer: String.from("https://")?, subject: String.create(), email: null };
+    out.issuer.append(name)?;
+    match (code.splitOnce(" ")) {
+        Some(parts) => {
+            out.subject = String.from(parts.left)?;
+            out.email = Some(String.from(parts.right)?);
+        }
+        null => { out.subject = String.from(code)?; }
+    }
+    return Ok(Some(out));
+}
+
+/// A world with providers, and how many codes they were given.
+struct Abroad {
+    w: World;
+    spent: Arc<AtomicU32>;
+}
+
+fn abroad() -> Result<Abroad, TestFailure> {
+    let w = siteWorld()?;
+    let spent = Arc<AtomicU32>.create(AtomicU32.create(0)).mapErr(memory)?;
+    let providers: Box<dyn Providers + Send + Share> =
+        Box.create(FakeProviders { spent: spent.clone() }).mapErr(memory)?;
+    return Ok(Abroad {
+        w: World {
+            auth: w.auth.withProviders(providers),
+            mails: w.mails,
+            ms: w.ms,
+            asked: w.asked,
+            client: w.client,
+        },
+        spent: spent,
+    });
+}
+
+fn departed(r: ProviderStart) -> Result<Departure, TestFailure> => match (r) {
+    ProviderStart.Go(d) => Ok(d),
+    ProviderStart.NoSession => Err(TestFailure.create("there is no session")),
+    ProviderStart.LoginAgain => Err(TestFailure.create("the login is old")),
+    ProviderStart.Wait(_) => Err(TestFailure.create("it has to wait")),
+    ProviderStart.Down => Err(TestFailure.create("the provider is down")),
+    ProviderStart.NotSetUp => Err(TestFailure.create("there is no such provider")),
+};
+
+fn nameOfResult(r: borrow ProviderResult) -> StringView => match (r) {
+    ProviderResult.Done(_) => "Done",
+    ProviderResult.NeedsCode => "NeedsCode",
+    ProviderResult.WrongCode => "WrongCode",
+    ProviderResult.CodesStopped => "CodesStopped",
+    ProviderResult.NeedsPasskey => "NeedsPasskey",
+    ProviderResult.Mailed => "Mailed",
+    ProviderResult.NoAddress => "NoAddress",
+    ProviderResult.Connected(_) => "Connected",
+    ProviderResult.LogInFirst => "LogInFirst",
+    ProviderResult.Taken => "Taken",
+    ProviderResult.Full => "Full",
+    ProviderResult.NoVisit => "NoVisit",
+    ProviderResult.NoSession => "NoSession",
+    ProviderResult.Refused => "Refused",
+    ProviderResult.Wait(_) => "Wait",
+    ProviderResult.Down => "Down",
+    ProviderResult.NotSetUp => "NotSetUp",
+};
+
+fn is(wanted: StringView, r: ProviderResult) -> Result<void, TestFailure> =>
+    Check.equalText(wanted, nameOfResult(borrow r));
+
+/// The token of the session that a visit opened.
+fn arrived(r: ProviderResult) -> Result<String, TestFailure> {
+    Check.equalText("Done", nameOfResult(borrow r))?;
+    match (r) {
+        ProviderResult.Done(login) => { return Ok(login.token); }
+        _ => { return Err(TestFailure.create("nobody is logged in")); }
+    }
+}
+
+fn wordAt(text: borrow String, at: usize) -> Result<String, TestFailure> {
+    var i: usize = 0;
+    for (word in text.view().split(" ")) {
+        if (i == at) {
+            return String.from(word).mapErr(memory);
+        }
+        i += 1;
+    }
+    return Err(TestFailure.create("there are fewer words"));
+}
+
+impl Abroad {
+    /// Brings `code` back to `name`, in the browser and with the state of `d`.
+    async fn back(
+        borrow this,
+        d: borrow Departure,
+        session: StringView,
+        name: StringView,
+        code: StringView,
+    ) -> Result<ProviderResult, TestFailure> {
+        let answer = ProviderAnswer {
+            code: String.from(code).mapErr(memory)?,
+            state: wordAt(borrow d.address, 1)?,
+            issuer: null,
+        };
+        return ok(
+            await this.w.auth.returnFromProvider(d.token.view(), session, name, borrow answer, borrow this.w.client),
+        );
+    }
+
+    async fn leave(borrow this, name: StringView) -> Result<Departure, TestFailure> =>
+        departed(ok(await this.w.auth.startLogin(name, borrow this.w.client))?);
+
+    /// Goes to `acme` to log in, and comes back as `code`.
+    async fn visit(borrow this, code: StringView) -> Result<ProviderResult, TestFailure> {
+        let d = await this.leave("acme")?;
+        return await this.back(borrow d, "", "acme", code);
+    }
+
+    async fn follow(
+        borrow this,
+        browser: StringView,
+        session: StringView,
+        link: StringView,
+    ) -> Result<ProviderResult, TestFailure> =>
+        ok(await this.w.auth.followVisitLink(browser, session, link, borrow this.w.client));
+
+    /// Logs in for the first time as `code`, whose address is `email`; the session's token.
+    async fn first(borrow this, code: StringView, email: StringView) -> Result<String, TestFailure> {
+        let d = await this.leave("acme")?;
+        is("Mailed", await this.back(borrow d, "", "acme", code)?)?;
+        let link = await this.w.mail(MailKind.ProviderLogin, email)?;
+        return arrived(await this.follow(d.token.view(), "", link.view())?);
+    }
+
+    async fn continue_(
+        borrow this,
+        d: borrow Departure,
+        session: StringView,
+        code: StringView,
+    ) -> Result<ProviderResult, TestFailure> =>
+        ok(await this.w.auth.continueVisit(d.token.view(), session, code, borrow this.w.client));
+
+    async fn own(borrow this, token: borrow String) -> Result<Vector<Identity>, TestFailure> {
+        match (ok(await this.w.auth.identities(token.view()))?) {
+            IdentityResult.Done(all) => { return Ok(all); }
+            _ => { return Err(TestFailure.create("identities are listed")); }
+        }
+    }
+}
+
+@test
+async fn aFirstLoginMakesAnAccount() -> Result<void, TestFailure> {
+    let a = abroad()?;
+    let w = borrow a.w;
+    let d = await a.leave("acme")?;
+    Check.isTrue(d.token.length == 64, "the browser gets a token")?;
+    Check.equalText("once", wordAt(borrow d.address, 4)?.view())?;
+    // The three secrets are different, and none is the token.
+    let state = wordAt(borrow d.address, 1)?;
+    let nonce = wordAt(borrow d.address, 2)?;
+    let verifier = wordAt(borrow d.address, 3)?;
+    Check.isTrue(state.length == 43 && nonce.length == 43 && verifier.length == 43, "they are 32 bytes")?;
+    Check.isTrue(state != nonce && nonce != verifier && state != verifier, "one says nothing of another")?;
+    Check.isFalse(d.address.view().contains(d.token.view()), "and the token goes nowhere")?;
+
+    is("Mailed", await a.back(borrow d, "", "acme", "1 Kim@Acme.test")?)?;
+    var mails = await w.takeMails()?;
+    Check.equalU64(1, mails.length as u64)?;
+    let m = mails.pop() ?? { return Check.fail("a mail"); };
+    Check.isTrue(m.kind == MailKind.ProviderLogin, "it has a link")?;
+    Check.equalText("kim@acme.test", m.to.view())?;
+    Check.isTrue(m.provider == Some(String.from("acme").mapErr(memory)?), "it says which provider")?;
+    Check.isTrue(m.expiresAt == Some(1000000 + 3600000), "it is good for an hour")?;
+    let link = m.token ?? { return Check.fail("a token"); };
+    let nobody = kept(await w.auth.store().userByEmail("kim@acme.test"))?;
+    Check.isTrue(nobody.isNull(), "there is no account before the link")?;
+
+    is("NoVisit", await a.follow(d.token.view(), "", d.token.view())?)?;
+    let still = kept(await w.auth.store().userByEmail("kim@acme.test"))?;
+    Check.isTrue(still.isNull(), "nor by another link")?;
+
+    w.pass(3599999);
+    let token = arrived(await a.follow(d.token.view(), "", link.view())?)?;
+    Check.isTrue(await w.live(borrow token)?, "the user is logged in")?;
+    await w.noMail()?;
+    let user = kept(await w.auth.store().userByEmail("kim@acme.test"))? ?? { return Check.fail("there is one now"); };
+    Check.isTrue(user.emailVerifiedAt == Some(1000000 + 3599999), "the address is verified")?;
+    Check.isTrue(user.passwordHash.isNull(), "there is no password")?;
+    for (kind in [EventKind.UserCreated, EventKind.ProviderConnected, EventKind.LoggedIn]) {
+        Check.equalU64(1, await happened(w, user.id, kind)?)?;
+    }
+    is("NoVisit", await a.follow(d.token.view(), "", link.view())?)?;
+
+    // From now on there is no mail, whatever address the provider says.
+    let again = arrived(await a.visit("1 new@acme.test")?)?;
+    Check.isTrue(await userOf(w, borrow again)? == user.id, "it is the same user")?;
+    let silent = arrived(await a.visit("1")?)?;
+    Check.isTrue(await userOf(w, borrow silent)? == user.id, "also without an address")?;
+    await w.noMail()?;
+    let own = await a.own(borrow token)?;
+    Check.isTrue(own.length == 1 && own[0].subject == "1" && own[0].usedAt.isSome(), "it is listed")?;
+    Check.isTrue(own[0].email == Some(String.from("kim@acme.test").mapErr(memory)?), "with the address of then")?;
+    let name = ok(w.auth.providerOf(borrow own[0]))?;
+    return Check.isTrue(name == Some(String.from("acme").mapErr(memory)?), "and its name");
+}
+
+@test
+async fn aFirstLoginConnectsAnAccount() -> Result<void, TestFailure> {
+    let a = abroad()?;
+    let w = borrow a.w;
+    let before = await w.join("ann@x.org", LONG)?;
+    let ann = await userOf(w, borrow before)?;
+    let d = await a.leave("acme")?;
+    is("Mailed", await a.back(borrow d, "", "acme", "7 ann@x.org")?)?;
+    let link = await w.mail(MailKind.ProviderLogin, "ann@x.org")?;
+    Check.equalU64(0, await a.own(borrow before)?.length as u64)?;
+    let token = arrived(await a.follow(d.token.view(), "", link.view())?)?;
+    Check.isTrue(await userOf(w, borrow token)? == ann, "it is the account there was")?;
+    var mails = await w.takeMails()?;
+    let told = mails.pop() ?? { return Check.fail("the user is told"); };
+    Check.isTrue(told.kind == MailKind.ProviderConnected && told.token.isNull(), "that it is connected")?;
+    Check.isTrue(told.outside == Some(String.from("ann@x.org").mapErr(memory)?), "and to whom")?;
+    Check.isTrue(await w.live(borrow before)?, "other sessions go on")?;
+    let _ = entered(await w.login("ann@x.org", LONG)?)?;
+
+    // Another provider's user of the same number is somebody else.
+    let o = await a.leave("other")?;
+    is("Mailed", await a.back(borrow o, "", "other", "7 bob@x.org")?)?;
+    let _ = await w.mail(MailKind.ProviderLogin, "bob@x.org")?;
+
+    // Nobody logs in to an account that is disabled, nor gets a mail about it, and the answer is the same.
+    Check.isTrue(kept(await w.auth.store().setDisabled(ann, true))?, "ann is disabled")?;
+    is("Refused", await a.visit("7")?)?;
+    is("Mailed", await a.visit("8 ann@x.org")?)?;
+    return await w.noMail();
+}
+
+@test
+async fn aMailLetsNobodyElseIn() -> Result<void, TestFailure> {
+    let a = abroad()?;
+    let w = borrow a.w;
+    let ann = await w.join("ann@x.org", LONG)?;
+
+    // Somebody has a provider say Ann's address, and Ann clicks on the link that she gets.
+    let evil = await a.leave("acme")?;
+    is("Mailed", await a.back(borrow evil, "", "acme", "666 ann@x.org")?)?;
+    let link = await w.mail(MailKind.ProviderLogin, "ann@x.org")?;
+    is("NoVisit", await a.follow("", ann.view(), link.view())?)?;
+    // Also if her browser is on a visit of its own.
+    let hers = await a.leave("acme")?;
+    is("NoVisit", await a.follow(hers.token.view(), ann.view(), link.view())?)?;
+    is("Mailed", await a.back(borrow hers, "", "acme", "7 ann@x.org")?)?;
+    let right = await w.mail(MailKind.ProviderLogin, "ann@x.org")?;
+    is("NoVisit", await a.follow(hers.token.view(), ann.view(), link.view())?)?;
+    // His browser has no link, or another one.
+    for (guess in ["", "x", evil.token.view(), right.view()]) {
+        is("NoVisit", await a.follow(evil.token.view(), "", guess)?)?;
+    }
+    is("NoVisit", await a.continue_(borrow evil, "", "000000")?)?;
+    Check.equalU64(0, await a.own(borrow ann)?.length as u64)?;
+    is("Mailed", await a.visit("666 ann@x.org")?)?;
+    let _ = await w.takeMails()?;
+
+    // Hers works.
+    let _ = arrived(await a.follow(hers.token.view(), "", right.view())?)?;
+    let own = await a.own(borrow ann)?;
+    Check.isTrue(own.length == 1 && own[0].subject == "7", "only hers is connected")?;
+
+    // A link to an address that the user has left connects nothing.
+    let _ = await w.takeMails()?;
+    w.pass(3600000);
+    let late = await a.leave("acme")?;
+    is("Mailed", await a.back(borrow late, "", "acme", "8 new@x.org")?)?;
+    let old = await w.mail(MailKind.ProviderLogin, "new@x.org")?;
+    w.pass(3600000);
+    return is("NoVisit", await a.follow(late.token.view(), "", old.view())?);
+}
+
+@test
+async fn aSecondFactorStaysBesideAProvider() -> Result<void, TestFailure> {
+    let a = abroad()?;
+    let w = borrow a.w;
+    let token = await a.first("1 kim@x.org", "kim@x.org")?;
+    let kim = await userOf(w, borrow token)?;
+    let careful = await turnOn(w, token.view(), "kim@x.org")?;
+
+    // The provider is not enough, and what is wrong can be typed again.
+    let d = await a.leave("acme")?;
+    is("NeedsCode", await a.back(borrow d, "", "acme", "1")?)?;
+    is("WrongCode", await a.continue_(borrow d, "", "000000")?)?;
+    is("NeedsCode", await a.continue_(borrow d, "", "")?)?;
+    w.pass(60000);
+    let code = careful.app.shows(w, 0)?;
+    let session = arrived(await a.continue_(borrow d, "", code.view())?)?;
+    Check.isTrue(await userOf(w, borrow session)? == kim, "a code logs in")?;
+    is("NoVisit", await a.continue_(borrow d, "", code.view())?)?;
+    let e = await a.leave("acme")?;
+    is("NeedsCode", await a.back(borrow e, "", "acme", "1")?)?;
+    is("WrongCode", await a.continue_(borrow e, "", code.view())?)?;
+    // A recovery code is good too, once, and the user is told.
+    let recovery = borrow careful.codes[0];
+    let _ = arrived(await a.continue_(borrow e, "", recovery.view())?)?;
+    let _ = await w.mail(MailKind.RecoveryCodeUsed, "kim@x.org")?;
+    let f = await a.leave("acme")?;
+    is("NeedsCode", await a.back(borrow f, "", "acme", "1")?)?;
+    is("WrongCode", await a.continue_(borrow f, "", recovery.view())?)?;
+    // It has to be the browser that came back, before it is too late.
+    let g = await a.leave("acme")?;
+    is("NoVisit", await a.continue_(borrow g, "", careful.codes[1].view())?)?;
+    w.pass(900000);
+    is("NoVisit", await a.continue_(borrow f, "", careful.codes[1].view())?)?;
+
+    // A mailbox does not connect a provider to a user with a second factor.
+    let _ = await w.takeMails()?;
+    let other = await a.leave("acme")?;
+    is("Mailed", await a.back(borrow other, "", "acme", "2 kim@x.org")?)?;
+    var mails = await w.takeMails()?;
+    let m = mails.pop() ?? { return Check.fail("a mail"); };
+    return Check.isTrue(m.kind == MailKind.ProviderNeedsLogin && m.token.isNull(), "it has no link");
+}
+
+@test
+async fn aSecondFactorIsTurnedOnBeforeTheLink() -> Result<void, TestFailure> {
+    let a = abroad()?;
+    let w = borrow a.w;
+    let ann = await w.join("ann@x.org", LONG)?;
+    let d = await a.leave("acme")?;
+    is("Mailed", await a.back(borrow d, "", "acme", "7 ann@x.org")?)?;
+    let link = await w.mail(MailKind.ProviderLogin, "ann@x.org")?;
+    let careful = await turnOn(w, ann.view(), "ann@x.org")?;
+    is("LogInFirst", await a.follow(d.token.view(), "", link.view())?)?;
+    return Check.equalU64(0, await a.own(borrow careful.token)?.length as u64);
+}
+
+@test
+async fn onlyPasskeysKeepProvidersOut() -> Result<void, TestFailure> {
+    let a = abroad()?;
+    let w = borrow a.w;
+    let token = await a.first("1 kim@x.org", "kim@x.org")?;
+    let _ = await addOne(w, borrow token, "kim@x.org", "phone", 0)?;
+    let on = await requireThem(w, borrow token, "kim@x.org", "phone")?;
+    let d = await a.leave("acme")?;
+    is("NeedsPasskey", await a.back(borrow d, "", "acme", "1")?)?;
+    is("NeedsPasskey", await a.continue_(borrow d, "", "123456")?)?;
+    let _ = arrived(await a.continue_(borrow d, "", on.codes[0].view())?)?;
+    let _ = await w.mail(MailKind.RecoveryCodeUsed, "kim@x.org")?;
+    return Ok();
+}
+
+@test
+async fn connectingFromTheAccount() -> Result<void, TestFailure> {
+    let a = abroad()?;
+    let w = borrow a.w;
+    let c = borrow w.client;
+    let ann = await w.join("ann@x.org", LONG)?;
+    let bob = await w.join("bob@x.org", LONG)?;
+    let none = ok(await w.auth.startConnecting("", "acme", c))?;
+    Check.isTrue(none is ProviderStart.NoSession, "it takes a session")?;
+
+    // The link goes to the address of the account, and not to the one that the provider says.
+    let d = departed(ok(await w.auth.startConnecting(ann.view(), "acme", c))?)?;
+    Check.equalText("again", wordAt(borrow d.address, 4)?.view())?;
+    is("NoSession", await a.back(borrow d, bob.view(), "acme", "7 ann@acme.test")?)?;
+    is("NoSession", await a.back(borrow d, "", "acme", "7 ann@acme.test")?)?;
+    Check.isTrue(a.spent.get().load() == 0, "the code is not spent for nothing")?;
+    is("Mailed", await a.back(borrow d, ann.view(), "acme", "7 ann@acme.test")?)?;
+    var mails = await w.takeMails()?;
+    Check.equalU64(1, mails.length as u64)?;
+    let m = mails.pop() ?? { return Check.fail("a mail"); };
+    Check.isTrue(m.kind == MailKind.ConnectProvider, "the link connects")?;
+    Check.equalText("ann@x.org", m.to.view())?;
+    Check.isTrue(m.outside == Some(String.from("ann@acme.test").mapErr(memory)?), "the mail says whom")?;
+    let link = m.token ?? { return Check.fail("a token"); };
+    is("NoSession", await a.follow(d.token.view(), "", link.view())?)?;
+    is("NoSession", await a.follow(d.token.view(), bob.view(), link.view())?)?;
+    is("NoVisit", await a.follow("", ann.view(), link.view())?)?;
+    is("NoVisit", await a.follow(d.token.view(), ann.view(), d.token.view())?)?;
+    is("Connected", await a.follow(d.token.view(), ann.view(), link.view())?)?;
+    let _ = await w.mail(MailKind.ProviderConnected, "ann@x.org")?;
+    is("NoVisit", await a.follow(d.token.view(), ann.view(), link.view())?)?;
+    let session = arrived(await a.visit("7")?)?;
+    Check.isTrue(await userOf(w, borrow session)? == await userOf(w, borrow ann)?, "it logs her in")?;
+
+    // It belongs to one user.
+    let his = departed(ok(await w.auth.startConnecting(bob.view(), "acme", c))?)?;
+    is("Taken", await a.back(borrow his, bob.view(), "acme", "7 bob@x.org")?)?;
+    await w.noMail()?;
+    Check.equalU64(0, await a.own(borrow bob)?.length as u64)?;
+
+    // With a second factor there is no link.
+    let careful = await turnOn(w, bob.view(), "bob@x.org")?;
+    let more = departed(ok(await w.auth.startConnecting(careful.token.view(), "acme", c))?)?;
+    is("Connected", await a.back(borrow more, careful.token.view(), "acme", "8 bob@acme.test")?)?;
+    let _ = await w.mail(MailKind.ProviderConnected, "bob@x.org")?;
+
+    // Not from a login that is old, nor from a session that has ended since.
+    let soon = departed(ok(await w.auth.startConnecting(careful.token.view(), "acme", c))?)?;
+    ok(await w.auth.logout(careful.token.view(), c))?;
+    is("NoSession", await a.back(borrow soon, careful.token.view(), "acme", "9")?)?;
+    w.pass(900000);
+    let old = ok(await w.auth.startConnecting(ann.view(), "acme", c))?;
+    return Check.isTrue(old is ProviderStart.LoginAgain, "it takes a recent login");
+}
+
+@test
+async fn aUserHasSoManyProviders() -> Result<void, TestFailure> {
+    let a = abroad()?;
+    let w = borrow a.w;
+    let ann = await w.join("ann@x.org", LONG)?;
+    let careful = await turnOn(w, ann.view(), "ann@x.org")?;
+    for (i in 0..11u32) {
+        let d = departed(ok(await w.auth.startConnecting(careful.token.view(), "acme", borrow w.client))?)?;
+        let code = String.format($"{i} ann@x.org").mapErr(memory)?;
+        let r = await a.back(borrow d, careful.token.view(), "acme", code.view())?;
+        is(if (i < 10) "Connected" else "Full", r)?;
+    }
+    return Ok();
+}
+
+@test
+async fn confirmingWithAProvider() -> Result<void, TestFailure> {
+    let a = abroad()?;
+    let w = borrow a.w;
+    let c = borrow w.client;
+    let kim = await a.first("1 kim@x.org", "kim@x.org")?;
+    let _ = await a.first("2 bob@x.org", "bob@x.org")?;
+    w.pass(900000);
+    let stale = ok(await w.auth.session(kim.view()))? ?? { return Check.fail("the session is live"); };
+    Check.isFalse(w.auth.isRecent(borrow stale), "the login is old")?;
+    let none = ok(await w.auth.startConfirming("", "acme", c))?;
+    Check.isTrue(none is ProviderStart.NoSession, "it takes a session")?;
+
+    // Somebody else's account there proves nothing, nor does one that nobody has.
+    for (code in ["2", "3", "3 kim@x.org"]) {
+        let d = departed(ok(await w.auth.startConfirming(kim.view(), "acme", c))?)?;
+        is("Refused", await a.back(borrow d, kim.view(), "acme", code)?)?;
+    }
+    await w.noMail()?;
+    Check.isTrue(await w.live(borrow kim)?, "nothing has changed")?;
+    let d = departed(ok(await w.auth.startConfirming(kim.view(), "acme", c))?)?;
+    Check.equalText("again", wordAt(borrow d.address, 4)?.view())?;
+    let next = arrived(await a.back(borrow d, kim.view(), "acme", "1")?)?;
+    Check.isFalse(await w.live(borrow kim)?, "the session has another token")?;
+    let fresh = ok(await w.auth.session(next.view()))? ?? { return Check.fail("the session goes on"); };
+    Check.isTrue(w.auth.isRecent(borrow fresh) && fresh.id == stale.id, "and the login is recent")?;
+
+    // With an app it takes a code here too.
+    let careful = await turnOn(w, next.view(), "kim@x.org")?;
+    let e = departed(ok(await w.auth.startConfirming(careful.token.view(), "acme", c))?)?;
+    is("NeedsCode", await a.back(borrow e, careful.token.view(), "acme", "1")?)?;
+    is("NoSession", await a.continue_(borrow e, "", careful.codes[0].view())?)?;
+    let _ = arrived(await a.continue_(borrow e, careful.token.view(), careful.codes[0].view())?)?;
+    return Ok();
+}
+
+@test
+async fn whatComesBackHasToBeRight() -> Result<void, TestFailure> {
+    let a = abroad()?;
+    let w = borrow a.w;
+    let c = borrow w.client;
+    let _ = await a.first("1 kim@x.org", "kim@x.org")?;
+    let spent = a.spent.get().load();
+
+    // The state, the provider and the browser are those of the visit.
+    let d = await a.leave("acme")?;
+    let other = await a.leave("acme")?;
+    let foreign = Departure {
+        address: other.address.clone().mapErr(memory)?,
+        token: d.token.clone().mapErr(memory)?,
+        keepMs: 1,
+    };
+    is("Refused", await a.back(borrow foreign, "", "acme", "1")?)?;
+    let bare = ProviderAnswer { code: String.from("1").mapErr(memory)?, state: String.create(), issuer: null };
+    is("Refused", ok(await w.auth.returnFromProvider(d.token.view(), "", "acme", borrow bare, c))?)?;
+    is("NoVisit", ok(await w.auth.returnFromProvider("", "", "acme", borrow bare, c))?)?;
+    is("Refused", await a.back(borrow d, "", "other", "1")?)?;
+    // The user said no.
+    is("Refused", await a.back(borrow d, "", "acme", "")?)?;
+    Check.isTrue(a.spent.get().load() == spent, "no code is spent for that")?;
+    is("Refused", await a.back(borrow d, "", "acme", "bad")?)?;
+    is("Down", await a.back(borrow d, "", "acme", "down")?)?;
+    let _ = arrived(await a.back(borrow d, "", "acme", "1")?)?;
+    is("NoVisit", await a.back(borrow d, "", "acme", "1")?)?;
+
+    // Somebody comes back once.
+    is("Mailed", await a.back(borrow other, "", "acme", "5 bob@x.org")?)?;
+    is("Refused", await a.back(borrow other, "", "acme", "1")?)?;
+    let _ = await w.takeMails()?;
+
+    // Without an address there is no mail, nor with one that is none.
+    for (code in ["6", "6 nobody", "6 a@b\nBcc: c@d", "6 "]) {
+        is("NoAddress", await a.visit(code)?)?;
+    }
+    await w.noMail()?;
+
+    // Nor somebody without a name that can be told from every other.
+    var long = String.create();
+    for (i in 0..256u32) {
+        long.append("x").mapErr(memory)?;
+    }
+    for (code in [" a@x.org", "1\t a@x.org", "\u{0} a@x.org", "é a@x.org", long.view()]) {
+        is("Refused", await a.visit(code)?)?;
+    }
+    is("NoAddress", await a.visit(long.view().sliceTo(255))?)?;
+    await w.noMail()?;
+
+    let late = await a.leave("acme")?;
+    w.pass(899999);
+    let last = await a.leave("acme")?;
+    is("Refused", await a.back(borrow late, "", "acme", "bad")?)?;
+    w.pass(1);
+    is("NoVisit", await a.back(borrow late, "", "acme", "1")?)?;
+    let _ = arrived(await a.back(borrow last, "", "acme", "1")?)?;
+
+    let unknown = ok(await w.auth.startLogin("nobody", c))?;
+    Check.isTrue(unknown is ProviderStart.NotSetUp, "there is no such provider")?;
+    let gone = ok(await w.auth.startLogin("gone", c))?;
+    Check.isTrue(gone is ProviderStart.Down, "this one does not answer")?;
+    let plain = world(0, 0)?;
+    let off = ok(await plain.auth.startLogin("acme", borrow plain.client))?;
+    return Check.isTrue(off is ProviderStart.NotSetUp, "there are none");
+}
+
+@test
+async fn visitsAreThrottled() -> Result<void, TestFailure> {
+    let a = abroad()?;
+    let w = borrow a.w;
+    for (i in 0..30u32) {
+        let _ = await a.leave("acme")?;
+    }
+    match (ok(await w.auth.startLogin("acme", borrow w.client))?) {
+        ProviderStart.Wait(ms) => { Check.equalU64(5000, ms)?; }
+        _ => { return Check.fail("the 31st waits"); }
+    }
+    // Mails to one address, as by signing up: after three nothing is sent, and nobody is told.
+    w.pass(3600000);
+    for (i in 0..4u32) {
+        is("Mailed", await a.visit("9 ann@x.org")?)?;
+    }
+    return Check.equalU64(3, await w.takeMails()?.length as u64);
+}
+
+@test
+async fn removingAProvider() -> Result<void, TestFailure> {
+    let a = abroad()?;
+    let w = borrow a.w;
+    let c = borrow w.client;
+    let kim = await a.first("1 kim@x.org", "kim@x.org")?;
+    let bob = await a.first("2 bob@x.org", "bob@x.org")?;
+    let other = arrived(await a.visit("1")?)?;
+    let id = await a.own(borrow kim)?[0].id;
+    let his = ok(await w.auth.removeIdentity(bob.view(), id, c))?;
+    Check.isTrue(his is IdentityResult.Missing, "nobody removes another's")?;
+    let nobody = ok(await w.auth.removeIdentity("", id, c))?;
+    Check.isTrue(nobody is IdentityResult.NoSession, "it takes a session")?;
+    let done = ok(await w.auth.removeIdentity(kim.view(), id, c))?;
+    Check.isTrue(done is IdentityResult.Done(_), "a provider is removed")?;
+    Check.isTrue(await w.live(borrow kim)? && !await w.live(borrow other)?, "every other session ends")?;
+    var mails = await w.takeMails()?;
+    let m = mails.pop() ?? { return Check.fail("the user is told"); };
+    Check.isTrue(m.kind == MailKind.ProviderRemoved, "that it is removed")?;
+    Check.isTrue(m.provider == Some(String.from("acme").mapErr(memory)?), "and which")?;
+    is("Mailed", await a.visit("1 kim@x.org")?)?;
+    let _ = await w.takeMails()?;
+    w.pass(900000);
+    let hers = await a.own(borrow bob)?[0].id;
+    let old = ok(await w.auth.removeIdentity(bob.view(), hers, c))?;
+    Check.isTrue(old is IdentityResult.LoginAgain, "it takes a recent login")?;
+
+    // A password that is chosen by mail leaves them, unless the user says that somebody else may have added one.
+    for (drop in [false, true]) {
+        w.pass(3600000);
+        Check.isTrue(ok(await w.auth.requestPasswordReset("bob@x.org", c))? == MailResult.Sent, "a link")?;
+        let link = await w.mail(MailKind.ResetPassword, "bob@x.org")?;
+        let _ = opened(ok(await w.auth.choosePassword(link.view(), LONG, drop, c))?)?;
+        let _ = await w.takeMails()?;
+        is(if (drop) "Mailed" else "Done", await a.visit("2 bob@x.org")?)?;
+    }
+    return Ok();
+}

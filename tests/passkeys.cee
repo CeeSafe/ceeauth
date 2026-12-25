@@ -113,7 +113,12 @@ fn passed<T>(r: PasskeyResult<T>) -> Result<T, TestFailure> => match (r) {
 };
 
 /// What the passkey `name` of `user` answers to `challenge`.
-fn answerOf(name: StringView, challenge: borrow String, counter: u32, user: StringView) -> Result<String, TestFailure> =>
+fn answerOf(
+    name: StringView,
+    challenge: borrow String,
+    counter: u32,
+    user: StringView,
+) -> Result<String, TestFailure> =>
     String.format($"got {name} {challenge} {counter} synced {user} signed").mapErr(memory);
 
 async fn passkeyLink(w: borrow World, token: borrow String, email: StringView) -> Result<String, TestFailure> {
@@ -492,7 +497,10 @@ async fn onlyAPasskeyLogsIn() -> Result<void, TestFailure> {
     let id = await userOf(borrow w, borrow back)?;
     Check.equalU64(1, await happened(borrow w, id, EventKind.OnlyPasskeysOn)?)?;
     Check.equalU64(1, await happened(borrow w, id, EventKind.OnlyPasskeysOff)?)?;
-    return Check.isTrue(ok(await w.auth.removePasskey(back.view(), passkey, c))? is PasskeyResult.Done(_), "it goes now");
+    return Check.isTrue(
+        ok(await w.auth.removePasskey(back.view(), passkey, c))? is PasskeyResult.Done(_),
+        "it goes now",
+    );
 }
 
 /// With the switch on, or an app, a recent login has more than a password in it.

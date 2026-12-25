@@ -96,7 +96,8 @@ fn memory(e: AllocError) -> TestFailure => TestFailure.create("out of memory");
 
 fn routed<T>(r: Result<T, RouteError>) -> Result<T, TestFailure> => r.mapErr((e) => TestFailure.create("a route"));
 
-fn kept<T>(r: Result<T, StoreError>) -> Result<T, TestFailure> => r.mapErr((e) => TestFailure.create("the store failed"));
+fn kept<T>(r: Result<T, StoreError>) -> Result<T, TestFailure> =>
+    r.mapErr((e) => TestFailure.create("the store failed"));
 
 fn guarded(
     app: borrow mut App<St>,
@@ -136,7 +137,7 @@ fn worldWith(
     keys.push(SecretKey.parse(digits) ?? { return Err(TestFailure.create("this is a key")); }).mapErr(memory)?;
     let auth = Auth.withClock(store, hasher, mailer, settings, time)
         .withSecondFactor(String.from("Kim & Co").mapErr(memory)?, if (keyed) keys else Vector<SecretKey>.create());
-    let whole = if (keyed) keyedAuth(auth, origin)? else auth;
+    let whole = if (keyed) keyedAuth(auth, origin)?.withProviders(fakeProviders()?) else auth;
     let made = AuthSite.create(whole, origin).mapErr((e) => TestFailure.create("the site"))?;
     let site = Arc<AuthSite>.create(if (proxied) made.behindProxy() else made).mapErr(memory)?;
     var limits = Limits.defaults();
@@ -418,7 +419,23 @@ async fn otherSitesAreRefused() -> Result<void, TestFailure> {
         "referer: https://app.example.org/\r\n",
         "",
     ];
-    let withCookie = [true, true, false, false, false, false, true, true, false, false, false, false, false, false, false];
+    let withCookie = [
+        true,
+        true,
+        false,
+        false,
+        false,
+        false,
+        true,
+        true,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+    ];
     let without = [true, true, false, false, false, false, true, true, false, false, false, false, false, true, true];
     let upgrade = "connection: upgrade\r\nupgrade: websocket\r\n";
     for (i in 0..fields.length) {
@@ -549,7 +566,11 @@ async fn roles() -> Result<void, TestFailure> {
     stranger.refused(404, "not-found")?;
     let none = await w.call("GET /org/0000000000000000000000000000004e", other.view(), "")?;
     Check.equalText(stranger.all.view(), none.all.view())?;
-    for (name in ["GET /org/0000000000000000000000000000004D", "GET /org/4d", "GET /org/%30000000000000000000000000000004d"]) {
+    for (name in [
+        "GET /org/0000000000000000000000000000004D",
+        "GET /org/4d",
+        "GET /org/%30000000000000000000000000000004d",
+    ]) {
         Check.equalText(stranger.all.view(), (await w.call(name, owner.view(), "")?).all.view())?;
     }
     return (await w.call(path, "", "")?).refused(401, "log-in");
@@ -560,7 +581,14 @@ async fn aStoreThatFailsLetsNobodyThrough() -> Result<void, TestFailure> {
     let some = "0000000000000000000000000000000000000000000000000000000000000000";
     let store: Box<dyn AuthStore + Send + Share> = Box.create(Failing { down: true }).mapErr(memory)?;
     let w = worldOn(SITE, store)?;
-    for (path in ["GET /open/x", "GET /in/x", "GET /recent/x", "GET /org/x", "GET /auth/session", "GET /auth/sessions"]) {
+    for (path in [
+        "GET /open/x",
+        "GET /in/x",
+        "GET /recent/x",
+        "GET /org/x",
+        "GET /auth/session",
+        "GET /auth/sessions",
+    ]) {
         (await w.call(path, some, "")?).refused(503, "unavailable")?;
     }
     let out = await w.call("POST /auth/logout", some, "")?;
@@ -741,7 +769,11 @@ async fn whatIsWrongIsSaid() -> Result<void, TestFailure> {
     (await w.call("POST /auth/confirm-email", next.view(), verify.view())?).refused(409, "taken")?;
 
     let _ = w.ahead.get().fetchAdd(truncate<u64>(AuthSettings.defaults().recentMs));
-    (await w.call("POST /auth/change-email", next.view(), "{\"email\":\"c@example.org\"}")?).refused(403, "login-again")?;
+    (await w.call(
+        "POST /auth/change-email",
+        next.view(),
+        "{\"email\":\"c@example.org\"}",
+    )?).refused(403, "login-again")?;
     (await w.call("POST /auth/change-email/link", next.view(), "")?).refused(403, "login-again")?;
     return (await w.call("POST /auth/confirm-login", next.view(), "{\"password\":\"no\"}")?).refused(403, "refused");
 }

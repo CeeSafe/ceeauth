@@ -1,0 +1,204 @@
+// What the methods about other providers do inside their transaction.
+import ceeauth;
+import sqlite.Connection;
+
+/// Whether the account at a provider that `p` names is `user`'s and came back from a visit for `asked`, and what is beside
+/// it is enough. All of it is used up together.
+fn proveProvider(c: borrow mut Connection, user: Id, p: ProviderProof, asked: Asked) -> Result<Opened, StoreError> {
+    let r = row(
+        c,
+        "SELECT v.asked, v.user_id FROM ceeauth_visits v JOIN ceeauth_identities i ON i.issuer = v.issuer AND i.subject = v.subject WHERE v.browser = ?1 AND i.id = ?2 AND i.user_id = ?3 AND ?4 < v.expires_at",
+        Args.none().digest(p.visit)?.id(p.identity)?.id(user)?.integer(p.now)?,
+    )? ?? { return Ok(Opened.BadProvider); };
+    if (integerAt(borrow r, 0)? != askedNumber(asked) || maybeIdAt(borrow r, 1)? != askedUser(asked)) {
+        return Ok(Opened.BadProvider);
+    }
+    let enough = proveOwn(c, user, match (p.beside) {
+        Beside.Nothing => Proof.Password,
+        Beside.Code(step) => Proof.Code(step),
+        Beside.Recovery(code) => Proof.Recovery(code),
+    })?;
+    if (enough == Opened.Done) {
+        dropVisit(c, p.visit)?;
+        let _ = run(
+            c,
+            "UPDATE ceeauth_identities SET used_at = ?2 WHERE id = ?1",
+            Args.none().id(p.identity)?.integer(p.now)?,
+        )?;
+    }
+    return Ok(enough);
+}
+
+fn dropVisit(c: borrow mut Connection, browser: Digest) -> Result<void, StoreError> {
+    let _ = run(c, "DELETE FROM ceeauth_visits WHERE browser = ?1", Args.none().digest(browser)?)?;
+    return Ok();
+}
+
+/// Ends the visits that `user` set out on when they were logged in.
+fn dropVisits(c: borrow mut Connection, user: Id) -> Result<void, StoreError> {
+    let _ = run(c, "DELETE FROM ceeauth_visits WHERE user_id = ?1", Args.none().id(user)?)?;
+    return Ok();
+}
+
+fn dropIdentities(c: borrow mut Connection, user: Id) -> Result<void, StoreError> {
+    let _ = run(c, "DELETE FROM ceeauth_identities WHERE user_id = ?1", Args.none().id(user)?)?;
+    return Ok();
+}
+
+fn putVisit(c: borrow mut Connection, v: borrow Visit) -> Result<void, StoreError> {
+    let args = Args.none().digest(v.browser)?.text(v.provider.view())?.integer(askedNumber(v.asked))?;
+    let _ = run(
+        c,
+        "INSERT INTO ceeauth_visits (browser, provider, asked, user_id, expires_at) VALUES (?1, ?2, ?3, ?4, ?5)",
+        args.maybeId(askedUser(v.asked))?.integer(v.expiresAt)?,
+    )?;
+    return Ok();
+}
+
+fn visit(c: borrow mut Connection, browser: Digest, now: i64) -> Result<Visit?, StoreError> {
+    let r = row(
+        c,
+        "SELECT browser, provider, asked, user_id, expires_at, issuer, subject, email, link, link_email FROM ceeauth_visits WHERE browser = ?1 AND ?2 < expires_at",
+        Args.none().digest(browser)?.integer(now)?,
+    )? ?? { return Ok(null); };
+    return Ok(Some(visitOf(borrow r)?));
+}
+
+fn returnVisit(
+    c: borrow mut Connection,
+    browser: Digest,
+    o: borrow Outsider,
+    now: i64,
+    until: i64,
+) -> Result<bool, StoreError> {
+    let args = Args.none().digest(browser)?.text(o.issuer.view())?.text(o.subject.view())?.maybeText(borrow o.email)?;
+    let changed = run(
+        c,
+        "UPDATE ceeauth_visits SET issuer = ?2, subject = ?3, email = ?4, expires_at = ?6 WHERE browser = ?1 AND issuer IS NULL AND ?5 < expires_at",
+        args.integer(now)?.integer(until)?,
+    )?;
+    return Ok(changed > 0);
+}
+
+fn linkVisit(c: borrow mut Connection, browser: Digest, link: borrow VisitLink, now: i64) -> Result<bool, StoreError> {
+    let changed = run(
+        c,
+        "UPDATE ceeauth_visits SET link = ?2, link_email = ?3 WHERE browser = ?1 AND issuer IS NOT NULL AND link IS NULL AND ?4 < expires_at",
+        Args.none().digest(browser)?.digest(link.token)?.text(link.email.view())?.integer(now)?,
+    )?;
+    return Ok(changed > 0);
+}
+
+fn connectIdentity(
+    c: borrow mut Connection,
+    identity: borrow Identity,
+    browser: Digest,
+    link: Digest?,
+    session: Digest?,
+    most: u32,
+    now: i64,
+) -> Result<IdentityConnected, StoreError> {
+    let owner = identity.user;
+    let user = userById(c, owner)? ?? { return Ok(IdentityConnected.Refused); };
+    let v = visit(c, browser, now)? ?? { return Ok(IdentityConnected.Refused); };
+    let same = match (borrow v.outsider) {
+        Some(o) => o.issuer.view() == identity.issuer.view() && o.subject.view() == identity.subject.view(),
+        null => false,
+    };
+    if (user.disabled || !same) {
+        return Ok(IdentityConnected.Refused);
+    }
+    let login = v.asked == Asked.LogIn;
+    let second = secondFactor(c, owner)?.isSome();
+    if (login) {
+        if (second) {
+            return Ok(IdentityConnected.NeedsSession);
+        }
+    } else {
+        let own = session ?? { return Ok(IdentityConnected.Refused); };
+        let s = liveSession(c, own, now)? ?? { return Ok(IdentityConnected.Refused); };
+        if (v.asked != Asked.Add(owner) || s.user != owner) {
+            return Ok(IdentityConnected.Refused);
+        }
+    }
+    if (!second) {
+        let right = match (borrow v.link) {
+            Some(l) => Some(l.token) == link && l.email.view() == user.email.view(),
+            null => false,
+        };
+        if (!right) {
+            return Ok(IdentityConnected.NeedsLink);
+        }
+    }
+    let taken = row(
+        c,
+        "SELECT 1 FROM ceeauth_identities WHERE issuer = ?1 AND subject = ?2",
+        Args.none().text(identity.issuer.view())?.text(identity.subject.view())?,
+    )?;
+    if (taken.isSome()) {
+        return Ok(IdentityConnected.Taken);
+    }
+    let had = match (row(
+        c,
+        "SELECT count(*) FROM ceeauth_identities WHERE user_id = ?1",
+        Args.none().id(owner)?,
+    )?) {
+        Some(r) => integerAt(borrow r, 0)?,
+        null => 0,
+    };
+    if (had >= most as i64) {
+        return Ok(IdentityConnected.Full);
+    }
+    let named = Args.none().id(identity.id)?.id(owner)?.text(identity.issuer.view())?.text(identity.subject.view())?;
+    let _ = run(
+        c,
+        "INSERT INTO ceeauth_identities (id, user_id, issuer, subject, email, created_at, used_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        named.maybeText(borrow identity.email)?.integer(identity.createdAt)?.maybeInteger(identity.usedAt)?,
+    )?;
+    if (!second) {
+        let _ = run(
+            c,
+            "UPDATE ceeauth_users SET email_verified_at = coalesce(email_verified_at, ?2) WHERE id = ?1",
+            Args.none().id(owner)?.integer(now)?,
+        )?;
+    }
+    if (login) {
+        let _ = run(
+            c,
+            "UPDATE ceeauth_visits SET link = NULL, link_email = NULL WHERE browser = ?1",
+            Args.none().digest(browser)?,
+        )?;
+    } else {
+        dropVisit(c, browser)?;
+    }
+    return Ok(IdentityConnected.Done);
+}
+
+fn identity(c: borrow mut Connection, issuer: StringView, subject: StringView) -> Result<Identity?, StoreError> {
+    let r = row(
+        c,
+        "SELECT id, user_id, issuer, subject, email, created_at, used_at FROM ceeauth_identities WHERE issuer = ?1 AND subject = ?2",
+        Args.none().text(issuer)?.text(subject)?,
+    )? ?? { return Ok(null); };
+    return Ok(Some(identityOf(borrow r)?));
+}
+
+fn identitiesOf(c: borrow mut Connection, user: Id) -> Result<Vector<Identity>, StoreError> =>
+    listed<Identity>(borrow rows(
+        c,
+        "SELECT id, user_id, issuer, subject, email, created_at, used_at FROM ceeauth_identities WHERE user_id = ?1 ORDER BY created_at, id",
+        Args.none().id(user)?,
+    )?, identityOf);
+
+fn removeIdentity(c: borrow mut Connection, user: Id, identity: Id, keep: Digest?) -> Result<bool, StoreError> {
+    let gone = run(
+        c,
+        "DELETE FROM ceeauth_identities WHERE id = ?1 AND user_id = ?2",
+        Args.none().id(identity)?.id(user)?,
+    )?;
+    if (gone == 0) {
+        return Ok(false);
+    }
+    let _ = dropSessions(c, user, keep)?;
+    return Ok(true);
+}

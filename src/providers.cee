@@ -1,0 +1,158 @@
+// What the login flows need of other providers (OpenID Connect). `ceeauth_oidc` talks to them.
+
+/// The secrets of one visit to a provider. All of them come from the token in the browser's cookie, so that nothing of them
+/// is in the store, and another browser does not have them.
+public struct VisitSecrets {
+    /// Goes to the provider, and comes back beside its answer (RFC 6749 §10.12).
+    public state: String;
+    /// Goes to the provider, and comes back inside its token (OpenID Connect Core §3.1.2.1).
+    public nonce: String;
+    /// Its SHA-256 goes to the provider with the browser, and it itself with the code (PKCE, RFC 7636).
+    public verifier: String;
+}
+
+impl VisitSecrets {
+    /// The secrets of the visit of the browser whose cookie has `token`.
+    fn of(token: StringView) -> Result<VisitSecrets, AllocError> => Ok(VisitSecrets {
+        state: derived("state", token)?,
+        nonce: derived("nonce", token)?,
+        verifier: derived("verifier", token)?,
+    });
+}
+
+/// 43 characters that only somebody who has `token` knows, and that say nothing of it, or of what comes of another `use`.
+fn derived(use: StringView, token: StringView) -> Result<String, AllocError> {
+    var text = Vector<u8>.create();
+    text.extend("ceeauth visit ".bytes())?;
+    text.extend(use.bytes())?;
+    text.push(0)?;
+    text.extend(token.bytes())?;
+    let digest = Digest.of(text.view());
+    return base64url(digest.bytes[..]);
+}
+
+/// What the browser brings back from a provider, in the query of the address that it comes to.
+public struct ProviderAnswer {
+    /// `code`; empty when there is none, as when the user said no.
+    public code: String;
+    /// `state`.
+    public state: String;
+    /// `iss` (RFC 9207), if it is there.
+    public issuer: String?;
+}
+
+/// Why nothing is known of who came back.
+@derive(Equal)
+public enum ProviderError {
+    /// The provider cannot be reached, or its answer is not one.
+    Unavailable,
+    OutOfMemory,
+}
+
+/// The providers that an application knows. The flows compare `state`, and know the users; the rest is for this to check.
+public interface Providers {
+    /// Whether there is one that the application calls `name`.
+    @effects()
+    fn knows(borrow this, name: StringView) -> bool;
+
+    /// What the application calls the provider whose tokens say `issuer`; null if it knows none.
+    @effects(alloc)
+    fn nameOf(borrow this, issuer: StringView) -> Result<String?, AllocError>;
+
+    /// Where to send the browser, to the provider called `name`. With `again`, the provider is to ask the user who they are,
+    /// also if it knows them already.
+    async fn address(
+        borrow this,
+        name: StringView,
+        secrets: borrow VisitSecrets,
+        again: bool,
+    ) -> Result<String, ProviderError>;
+
+    /// Who came back from the provider called `name`, at `now`; null if anything about `answer` or about what the provider
+    /// says to it is not right.
+    async fn outsider(
+        borrow this,
+        name: StringView,
+        answer: borrow ProviderAnswer,
+        secrets: borrow VisitSecrets,
+        again: bool,
+        now: i64,
+    ) -> Result<Outsider?, ProviderError>;
+}
+
+/// Where a browser goes to log in with another provider.
+public struct Departure {
+    /// The provider's page, to send the browser to.
+    public address: String;
+    /// For a cookie of the browser. It is a secret, and is not kept here.
+    public token: String;
+    /// How long the cookie is of use at most, in milliseconds.
+    public keepMs: i64;
+}
+
+/// What a visit to a provider began with.
+public enum ProviderStart {
+    Go(Departure),
+    /// There is no such session.
+    NoSession,
+    /// The user has to prove who they are first, with `confirmLogin` or the like.
+    LoginAgain,
+    /// Too many tries from this client: one may be made after so many milliseconds.
+    Wait(u64),
+    /// The provider does not answer. A link by mail is a way in without it (`Auth.requestPasswordReset`).
+    Down,
+    /// The application knows no such provider (`Auth.withProviders`).
+    NotSetUp,
+}
+
+/// What came of a visit to a provider.
+public enum ProviderResult {
+    /// The user is logged in, or has proven again who they are.
+    Done(Login),
+    /// The provider knows the user, and they have an app: `continueVisit`, with a code of it or a recovery code.
+    NeedsCode,
+    /// The same, and the code is wrong, or was used before.
+    WrongCode,
+    /// The same, and codes of the app are not taken any more. A recovery code is.
+    CodesStopped,
+    /// Only a passkey logs this user in, or `continueVisit` with a recovery code.
+    NeedsPasskey,
+    /// The user is to look at their mailbox. There may be a link for `followVisitLink`, in the same browser, or a word about
+    /// why there is none. Whether the address has an account is not told.
+    Mailed,
+    /// The provider says no address, so that no mail can be sent. The user signs up with one, and connects the provider then.
+    NoAddress,
+    /// The user can log in with this from now on.
+    Connected(Identity),
+    /// The user's address is not enough to connect it, since they have a second factor: they log in as before, and connect
+    /// the provider from there.
+    LogInFirst,
+    /// Somebody can log in with this account of the provider already.
+    Taken,
+    /// The user has `AuthSettings.identitiesMost`.
+    Full,
+    /// This browser is on no such visit. The link was opened in another browser than the one that began, or it was used, or
+    /// is too old.
+    NoVisit,
+    /// There is no such session.
+    NoSession,
+    /// What came back is not right, or the user said no, or the account is disabled.
+    Refused,
+    /// Too many tries: one may be made after so many milliseconds.
+    Wait(u64),
+    /// The provider does not answer.
+    Down,
+    /// The application knows no such provider.
+    NotSetUp,
+}
+
+/// What a call about the identities of a user did.
+public enum IdentityResult<T> {
+    Done(T),
+    /// There is no such session.
+    NoSession,
+    /// The user has to prove who they are first.
+    LoginAgain,
+    /// The user has no such identity.
+    Missing,
+}

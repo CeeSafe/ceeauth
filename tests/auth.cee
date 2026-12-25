@@ -69,7 +69,8 @@ fn ok<T>(r: Result<T, AuthError>) -> Result<T, TestFailure> => r.mapErr((e) => T
     AuthError.OutOfMemory => "OutOfMemory",
 }));
 
-fn kept<T>(r: Result<T, StoreError>) -> Result<T, TestFailure> => r.mapErr((e) => TestFailure.create("the store failed"));
+fn kept<T>(r: Result<T, StoreError>) -> Result<T, TestFailure> =>
+    r.mapErr((e) => TestFailure.create("the store failed"));
 
 /// A key that has the digit `n` 64 times.
 fn secretKey(n: u32) -> Result<SecretKey, TestFailure> {
@@ -82,7 +83,9 @@ fn secretKey(n: u32) -> Result<SecretKey, TestFailure> {
 }
 
 fn world(delayMs: u64, answerMs: u32) -> Result<World, TestFailure> {
-    let mails = Arc<AsyncMutex<Vector<Mail>>>.create(AsyncMutex<Vector<Mail>>.create(Vector<Mail>.create()).mapErr(memory)?).mapErr(memory)?;
+    let mails = Arc<AsyncMutex<Vector<Mail>>>.create(
+        AsyncMutex<Vector<Mail>>.create(Vector<Mail>.create()).mapErr(memory)?,
+    ).mapErr(memory)?;
     let ms = Arc<AtomicU64>.create(AtomicU64.create(1000000)).mapErr(memory)?;
     let asked = Arc<AtomicU32>.create(AtomicU32.create(0)).mapErr(memory)?;
     let store: Box<dyn AuthStore + Send + Share> = Box.create(MemoryStore.create().mapErr(memory)?).mapErr(memory)?;
@@ -185,7 +188,8 @@ fn entered(r: LoginResult) -> Result<String, TestFailure> {
     }
 }
 
-fn denied(r: LoginResult, what: StringView) -> Result<void, TestFailure> => Check.isTrue(r is LoginResult.Refused, what);
+fn denied(r: LoginResult, what: StringView) -> Result<void, TestFailure> =>
+    Check.isTrue(r is LoginResult.Refused, what);
 
 fn waits(r: LoginResult, ms: u64) -> Result<void, TestFailure> {
     match (r) {
@@ -292,7 +296,10 @@ async fn guessingIsSlowed() -> Result<void, TestFailure> {
     Check.equalU64(5, tries as u64)?;
     var elsewhere = Client { address: String.create(), device: String.create() };
     elsewhere.address.append("198.51.100.7").mapErr(memory)?;
-    return denied(ok(await w.auth.login("dog@x.org", OTHER, null, borrow elsewhere))?, "another address has its own tries");
+    return denied(
+        ok(await w.auth.login("dog@x.org", OTHER, null, borrow elsewhere))?,
+        "another address has its own tries",
+    );
 }
 
 @test
@@ -342,7 +349,10 @@ async fn sessionsEnd() -> Result<void, TestFailure> {
     let hers = ok(await w.auth.session(d.view()))? ?? { return Check.fail("the session is there"); };
     Check.equalText("a browser", hers.device.view())?;
     Check.equalU64(3, ok(await w.auth.sessions(c.view()))?.length as u64)?;
-    Check.isFalse(ok(await w.auth.endSession(bob.view(), hers.id, borrow w.client))?, "another's session is not theirs")?;
+    Check.isFalse(
+        ok(await w.auth.endSession(bob.view(), hers.id, borrow w.client))?,
+        "another's session is not theirs",
+    )?;
     Check.isTrue(await w.live(borrow d)?, "it stays")?;
     Check.isTrue(ok(await w.auth.endSession(c.view(), hers.id, borrow w.client))?, "a user ends their own")?;
     Check.isFalse(await w.live(borrow d)?, "it has ended")?;
@@ -367,7 +377,10 @@ async fn sensitiveActionsAskAgain() -> Result<void, TestFailure> {
     let asked = ok(await w.auth.requestEmailChange(a.view(), borrow w.client))?;
     Check.isTrue(asked == MailResult.LoginAgain, "and so does the link for it")?;
     await w.noMail()?;
-    denied(ok(await w.auth.confirmLogin(a.view(), OTHER, null, borrow w.client))?, "a wrong password confirms nothing")?;
+    denied(
+        ok(await w.auth.confirmLogin(a.view(), OTHER, null, borrow w.client))?,
+        "a wrong password confirms nothing",
+    )?;
     Check.isTrue(await w.live(borrow a)?, "the session stays")?;
     let b = entered(ok(await w.auth.confirmLogin(a.view(), LONG, null, borrow w.client))?)?;
     Check.isFalse(await w.live(borrow a)?, "the old token opens nothing")?;
@@ -534,7 +547,10 @@ async fn anOldHashIsMadeAgain() -> Result<void, TestFailure> {
     let a = await w.join("ann@x.org", LONG)?;
     let store = w.auth.store();
     let ann = kept(await store.userByEmail("ann@x.org"))? ?? { return Check.fail("the user is there"); };
-    Check.isTrue(kept(await store.upgradePasswordHash(ann.id, "2:correct horse battery", "1:correct horse battery"))?, "an old hash")?;
+    Check.isTrue(
+        kept(await store.upgradePasswordHash(ann.id, "2:correct horse battery", "1:correct horse battery"))?,
+        "an old hash",
+    )?;
     denied(await w.login("ann@x.org", OTHER)?, "a wrong password is refused")?;
     let _ = entered(await w.login("ann@x.org", LONG)?)?;
     let after = kept(await store.userById(ann.id))? ?? { return Check.fail("the user is there"); };
@@ -557,7 +573,10 @@ async fn aLoginDoesNotOutliveItsPassword() -> Result<void, TestFailure> {
         s.spawn(async () => denied(await world.login("ann@x.org", LONG)?, "the login comes too late"));
         s.spawn(async () => {
             let _ = await Timer.sleep(30);
-            return Check.isTrue(kept(await store.setPassword(ann.id, ann.epoch, "2:x", null, null))? == Opened.Done, "it is changed");
+            return Check.isTrue(
+                kept(await store.setPassword(ann.id, ann.epoch, "2:x", null, null))? == Opened.Done,
+                "it is changed",
+            );
         });
     })?;
     return Check.equalU64(0, kept(await store.sessionsOf(ann.id, 1000000))?.length as u64);
@@ -575,7 +594,9 @@ async fn oneLinkOpensOneSession() -> Result<void, TestFailure> {
     await Async.scope(TestFailure.create("out of memory"), (s) => {
         for (n in 0..8u8) {
             s.spawn(async move () => {
-                if (ok(await world.auth.choosePassword(text, LONG, false, borrow world.client))? is PasswordResult.Done(_)) {
+                if (ok(
+                    await world.auth.choosePassword(text, LONG, false, borrow world.client),
+                )? is PasswordResult.Done(_)) {
                     let _ = count.fetchAdd(1);
                 }
                 return Ok();
@@ -590,7 +611,10 @@ async fn aStolenSessionDoesNotHelpToGuess() -> Result<void, TestFailure> {
     let w = world(0, 0)?;
     let a = await w.join("ann@x.org", LONG)?;
     for (n in 0..5u32) {
-        denied(ok(await w.auth.confirmLogin(a.view(), OTHER, null, borrow w.client))?, "a wrong password confirms nothing")?;
+        denied(
+            ok(await w.auth.confirmLogin(a.view(), OTHER, null, borrow w.client))?,
+            "a wrong password confirms nothing",
+        )?;
         let changed = ok(await w.auth.changePassword(a.view(), OTHER, OTHER, null, borrow w.client))?;
         Check.isTrue(changed is PasswordResult.Refused, "a wrong password changes nothing")?;
     }

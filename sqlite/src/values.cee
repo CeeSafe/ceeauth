@@ -211,7 +211,7 @@ fn askedNumber(asked: Asked) -> i64 => match (asked) {
     Asked.Add(_) => 3,
 };
 
-/// Whom a challenge is for, where that is known.
+/// Whom a challenge or a visit is for, where that is known.
 fn askedUser(asked: Asked) -> Id? => match (asked) {
     Asked.LogIn => null,
     Asked.Confirm(user) => Some(user),
@@ -251,6 +251,9 @@ fn kindNumber(kind: EventKind) -> i64 => match (kind) {
     EventKind.PasskeyCopied => 30,
     EventKind.OnlyPasskeysOn => 31,
     EventKind.OnlyPasskeysOff => 32,
+    EventKind.ProviderConnected => 33,
+    EventKind.ProviderRemoved => 34,
+    EventKind.ProviderRefused => 35,
 };
 
 fn kindOf(n: i64) -> Result<EventKind, StoreError> => match (n) {
@@ -286,6 +289,9 @@ fn kindOf(n: i64) -> Result<EventKind, StoreError> => match (n) {
     30 => Ok(EventKind.PasskeyCopied),
     31 => Ok(EventKind.OnlyPasskeysOn),
     32 => Ok(EventKind.OnlyPasskeysOff),
+    33 => Ok(EventKind.ProviderConnected),
+    34 => Ok(EventKind.ProviderRemoved),
+    35 => Ok(EventKind.ProviderRefused),
     _ => Err(StoreError.Corrupt),
 };
 
@@ -325,6 +331,42 @@ fn passkeyOf(r: borrow Vector<SqliteValue>) -> Result<Passkey, StoreError> => Ok
     createdAt: integerAt(r, 8)?,
     usedAt: maybeIntegerAt(r, 9)?,
 });
+
+fn identityOf(r: borrow Vector<SqliteValue>) -> Result<Identity, StoreError> => Ok(Identity {
+    id: idAt(r, 0)?,
+    user: idAt(r, 1)?,
+    issuer: textAt(r, 2)?,
+    subject: textAt(r, 3)?,
+    email: maybeTextAt(r, 4)?,
+    createdAt: integerAt(r, 5)?,
+    usedAt: maybeIntegerAt(r, 6)?,
+});
+
+fn visitOf(r: borrow Vector<SqliteValue>) -> Result<Visit, StoreError> {
+    var outsider: Outsider? = null;
+    if (!nullAt(r, 5)) {
+        outsider = Some(
+            Outsider { issuer: textAt(r, 5)?, subject: textAt(r, 6)?, email: maybeTextAt(r, 7)? },
+        );
+    }
+    var link: VisitLink? = null;
+    if (!nullAt(r, 8)) {
+        link = Some(VisitLink { token: digestAt(r, 8)?, email: textAt(r, 9)? });
+    }
+    return Ok(Visit {
+        browser: digestAt(r, 0)?,
+        provider: textAt(r, 1)?,
+        asked: askedOf(integerAt(r, 2)?, maybeIdAt(r, 3)?)?,
+        expiresAt: integerAt(r, 4)?,
+        outsider: outsider,
+        link: link,
+    });
+}
+
+fn askedOf(n: i64, user: Id?) -> Result<Asked, StoreError> => match (user) {
+    Some(u) => if (n == 2) Ok(Asked.Confirm(u)) else if (n == 3) Ok(Asked.Add(u)) else Err(StoreError.Corrupt),
+    null => if (n == 1) Ok(Asked.LogIn) else Err(StoreError.Corrupt),
+};
 
 fn memberOf(r: borrow Vector<SqliteValue>) -> Result<Member, StoreError> => Ok(Member {
     organization: idAt(r, 0)?,

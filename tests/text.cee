@@ -16,13 +16,31 @@ fn addressesAreNormalised() -> Result<void, TestFailure> {
     becomes("a@b", "a@b")?;
     // Only ASCII letters change: mapping others can turn one person's address into another's.
     becomes("ZOË@X.org", "zoË@x.org")?;
-    becomes("0123456789012345678901234567890123456789012345678901234567890123@x", "0123456789012345678901234567890123456789012345678901234567890123@x")?;
+    becomes(
+        "0123456789012345678901234567890123456789012345678901234567890123@x",
+        "0123456789012345678901234567890123456789012345678901234567890123@x",
+    )?;
     return Ok();
 }
 
 @test
 fn whatIsNoAddressIsRefused() -> Result<void, TestFailure> {
-    for (t in ["", " ", "a", "@", "a@", "@b", "a@b@c", "a b@c", "a@b\r\nBcc: x@y", "a@.b", "a@b.", "<a@b>", "a@b,c", "\"a\"@b"]) {
+    for (t in [
+        "",
+        " ",
+        "a",
+        "@",
+        "a@",
+        "@b",
+        "a@b@c",
+        "a b@c",
+        "a@b\r\nBcc: x@y",
+        "a@.b",
+        "a@b.",
+        "<a@b>",
+        "a@b,c",
+        "\"a\"@b",
+    ]) {
         isNone(t)?;
     }
     return isNone("01234567890123456789012345678901234567890123456789012345678901234@x");
@@ -69,7 +87,10 @@ fn base64urlIsThatOfTheStandard() -> Result<void, TestFailure> {
     let plain = ["", "f", "fo", "foo", "foob", "fooba", "foobar"];
     let coded = ["", "Zg", "Zm8", "Zm9v", "Zm9vYg", "Zm9vYmE", "Zm9vYmFy"];
     for (i in 0..plain.length) {
-        Check.equalText(coded[i], base64url(plain[i].bytes()).mapErr((e) => TestFailure.create("out of memory"))?.view())?;
+        Check.equalText(
+            coded[i],
+            base64url(plain[i].bytes()).mapErr((e) => TestFailure.create("out of memory"))?.view(),
+        )?;
     }
     let edge = [0xfbu8, 0xff, 0xbf];
     Check.equalText("-_-_", base64url(edge[..]).mapErr((e) => TestFailure.create("out of memory"))?.view())?;

@@ -209,6 +209,8 @@ async fn aFileOfVersionOneIsBroughtUpToDateIn(place: borrow Place) -> Result<voi
         "DROP TABLE ceeauth_passkeys",
         "DROP TABLE ceeauth_only_passkeys",
         "DROP TABLE ceeauth_challenges",
+        "DROP TABLE ceeauth_identities",
+        "DROP TABLE ceeauth_visits",
         "UPDATE ceeauth_schema SET version = 1",
     ]) {
         Check.isTrue(await meddle(path.view(), sql)?, sql)?;
@@ -248,6 +250,8 @@ async fn aFileOfVersionTwoIsBroughtUpToDateIn(place: borrow Place) -> Result<voi
         "DROP TABLE ceeauth_passkeys",
         "DROP TABLE ceeauth_only_passkeys",
         "DROP TABLE ceeauth_challenges",
+        "DROP TABLE ceeauth_identities",
+        "DROP TABLE ceeauth_visits",
         "INSERT INTO ceeauth_second_factors SELECT id, zeroblob(53), 5, 0, 7 FROM ceeauth_users",
         "UPDATE ceeauth_schema SET version = 2",
     ]) {
@@ -260,6 +264,36 @@ async fn aFileOfVersionTwoIsBroughtUpToDateIn(place: borrow Place) -> Result<voi
     let f = ok(await store.secondFactor(a))? ?? { return Check.fail("the second factor is there"); };
     Check.isTrue(f.app == Some(7) && f.onlyPasskeys.isNull(), "as it was")?;
     return Check.equalU64(0, ok(await store.passkeysOf(a))?.length as u64);
+}
+
+/// One of version 3 has those as well, and none of the tables of other providers.
+@test
+fn aFileOfVersionThreeIsBroughtUpToDate() -> Result<void, TestFailure> {
+    let place = Place.create()?;
+    return Async.run(aFileOfVersionThreeIsBroughtUpToDateIn(borrow place));
+}
+
+async fn aFileOfVersionThreeIsBroughtUpToDateIn(place: borrow Place) -> Result<void, TestFailure> {
+    let path = await place.migrated()?;
+    {
+        let store = done(await SqliteStore.open(path.view(), 1))?;
+        Check.isTrue(ok(await store.createUser(person(1, "a@x")?))? == Created.Done, "a user")?;
+    }
+    for (sql in [
+        "DROP TABLE ceeauth_identities",
+        "DROP TABLE ceeauth_visits",
+        "INSERT INTO ceeauth_second_factors SELECT id, zeroblob(53), 5, 0, 7 FROM ceeauth_users",
+        "UPDATE ceeauth_schema SET version = 3",
+    ]) {
+        Check.isTrue(await meddle(path.view(), sql)?, sql)?;
+    }
+    Check.isTrue((await SqliteStore.open(path.view(), 1)) is Err(OpenError.OldSchema(3)), "it is older")?;
+    done(await SqliteStore.migrate(path.view()))?;
+    let store = done(await SqliteStore.open(path.view(), 1))?;
+    let a = Id.fromU64(1);
+    let f = ok(await store.secondFactor(a))? ?? { return Check.fail("the second factor is there"); };
+    Check.isTrue(f.app == Some(7) && f.onlyPasskeys.isNull(), "as it was")?;
+    return Check.equalU64(0, ok(await store.identitiesOf(a))?.length as u64);
 }
 
 /// The tables refuse by themselves what the store never writes.
@@ -304,10 +338,23 @@ async fn theTablesRefuseNonsenseIn(place: borrow Place) -> Result<void, TestFail
         "PRAGMA foreign_keys = ON; INSERT INTO ceeauth_only_passkeys VALUES (randomblob(16), 0)",
         "INSERT INTO ceeauth_challenges VALUES (randomblob(31), 1, NULL, 0)",
         "PRAGMA foreign_keys = ON; INSERT INTO ceeauth_challenges VALUES (randomblob(32), 2, randomblob(16), 0)",
+        "INSERT INTO ceeauth_identities VALUES (randomblob(16), zeroblob(16), '', '1', NULL, 0, NULL)",
+        "INSERT INTO ceeauth_identities VALUES (randomblob(16), zeroblob(16), 'i', '', NULL, 0, NULL)",
+        "INSERT INTO ceeauth_identities VALUES (randomblob(16), zeroblob(16), 'i', '1', NULL, 0, NULL), (randomblob(16), zeroblob(16), 'i', '1', NULL, 0, NULL)",
+        "PRAGMA foreign_keys = ON; INSERT INTO ceeauth_identities VALUES (randomblob(16), randomblob(16), 'i', '1', NULL, 0, NULL)",
+        "INSERT INTO ceeauth_visits VALUES (randomblob(31), 'acme', 1, NULL, 0, NULL, NULL, NULL, NULL, NULL)",
+        "INSERT INTO ceeauth_visits VALUES (randomblob(32), 'acme', 1, NULL, 0, 'i', NULL, NULL, NULL, NULL)",
+        "INSERT INTO ceeauth_visits VALUES (randomblob(32), 'acme', 1, NULL, 0, NULL, NULL, NULL, randomblob(32), NULL)",
+        "INSERT INTO ceeauth_visits VALUES (randomblob(32), 'acme', 1, NULL, 0, NULL, NULL, NULL, randomblob(31), 'a@x')",
+        "PRAGMA foreign_keys = ON; INSERT INTO ceeauth_visits VALUES (randomblob(32), 'acme', 1, randomblob(16), 0, NULL, NULL, NULL, NULL, NULL)",
         "INSERT INTO ceeauth_schema VALUES (2, 1)",
     ];
     for (i in 0..refused.length) {
         Check.isFalse(await meddle(path.view(), refused[i])?, refused[i])?;
+    }
+    // And the same without the nonsense is taken.
+    for (sql in ["INSERT INTO ceeauth_identities VALUES (randomblob(16), zeroblob(16), 'good', '1', NULL, 0, NULL)", "INSERT INTO ceeauth_visits VALUES (randomblob(32), 'acme', 1, zeroblob(16), 0, 'i', '1', NULL, randomblob(32), 'a@x')"]) {
+        Check.isTrue(await meddle(path.view(), sql)?, sql)?;
     }
     return Ok();
 }

@@ -1,0 +1,119 @@
+// The requests to the providers.
+import ceeauth.ProviderError;
+import web_client.BytesBody;
+import web_client.Client;
+import web_client.ClientError;
+import web_client.ClientOptions;
+import web_client.ClientRequest;
+import web_client.NoBody;
+import web_client.RetryPolicy;
+import web_core.NetError;
+import web_http.Method;
+import web_transport.Connector;
+
+/// What a server answered.
+public struct Answer {
+    public status: u16;
+    public body: Vector<u8>;
+}
+
+/// Makes the requests: `Web` does, and tests have their own.
+public interface Network {
+    /// Gets what is at `url`.
+    async fn get(borrow this, url: StringView) -> Result<Answer, ProviderError>;
+
+    /// Posts `form`, which is `application/x-www-form-urlencoded`, to `url`, with the header `Authorization` if there is
+    /// one. It is sent once at most.
+    async fn post(
+        borrow this,
+        url: StringView,
+        form: StringView,
+        authorization: StringView?,
+    ) -> Result<Answer, ProviderError>;
+}
+
+/// The longest that a request may take, with its answer, in milliseconds.
+const PATIENCE: u64 = 10000;
+
+/// The longest answer that is read.
+const ANSWER_MOST: usize = 262144;
+
+/// The network. It follows no redirects, and sends nothing twice.
+public struct Web {
+    private client: Client;
+}
+
+impl Web {
+    /// `tls` makes the connections, and is what checks that the provider is the one that it says: `TlsConnector` of
+    /// `ceetls_web` or of `web_tls`.
+    public fn create(tls: Box<dyn Connector + Send + Share>) -> Result<Web, ProviderError> => Web.with(Some(tls));
+
+    /// One that reaches providers on this machine only, without TLS, to try things out.
+    public fn local() -> Result<Web, ProviderError> => Web.with(null);
+
+    fn with(tls: Box<dyn Connector + Send + Share>?) -> Result<Web, ProviderError> {
+        var options = ClientOptions.defaults();
+        options.totalMs = PATIENCE;
+        options.maxRedirects = 0;
+        options.retry = RetryPolicy.never();
+        // A connection that the provider has just closed would lose a code, which cannot be sent again.
+        options.maxIdlePerOrigin = 0;
+        return Ok(Web { client: Client.create(options, tls).mapErr(unreached)? });
+    }
+
+    async fn read(borrow this, request: borrow ClientRequest, body: borrow String?) -> Result<Answer, ClientError> {
+        var response = match (body) {
+            Some(b) => {
+                var bytes = BytesBody.of(b.view().bytes())?;
+                await this.client.send(request, mut bytes)?
+            }
+            null => {
+                var none = NoBody {};
+                await this.client.send(request, mut none)?
+            }
+        };
+        var text = Vector<u8>.create();
+        await response.readToEnd(mut text, ANSWER_MOST)?;
+        return Ok(Answer { status: response.status(), body: text });
+    }
+}
+
+fn unreached(e: ClientError) -> ProviderError => match (e) {
+    ClientError.Net(NetError.OutOfMemory) => ProviderError.OutOfMemory,
+    _ => ProviderError.Unavailable,
+};
+
+impl Network for Web {
+    async fn get(borrow this, url: StringView) -> Result<Answer, ProviderError> {
+        var request = ClientRequest.create(Method.Get, url).mapErr(unreached)?;
+        request.header("accept", "application/json".bytes()).mapErr(unreached)?;
+        let none: String? = null;
+        let r = await Async.timeout(
+            PATIENCE,
+            ClientError.Net(NetError.TimedOut),
+            async () => await this.read(borrow request, borrow none),
+        );
+        return r.mapErr(unreached);
+    }
+
+    async fn post(
+        borrow this,
+        url: StringView,
+        form: StringView,
+        authorization: StringView?,
+    ) -> Result<Answer, ProviderError> {
+        var request = ClientRequest.create(Method.Post, url).mapErr(unreached)?;
+        request.header("accept", "application/json".bytes()).mapErr(unreached)?;
+        request.header("content-type", "application/x-www-form-urlencoded".bytes()).mapErr(unreached)?;
+        if (authorization is Some(a)) {
+            request.header("authorization", a.bytes()).mapErr(unreached)?;
+        }
+        let body: String? = Some(String.from(form).mapErr((e) => ProviderError.OutOfMemory)?);
+        let r = await Async.timeout(
+            PATIENCE,
+            ClientError.Net(NetError.TimedOut),
+            async () => await this.read(borrow request, borrow body),
+        );
+        return r.mapErr(unreached);
+    }
+}

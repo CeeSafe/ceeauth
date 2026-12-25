@@ -43,7 +43,8 @@ fn shown(w: borrow World, secret: StringView, steps: i64) -> Result<String, Test
     }
     let sum = mac(key[..], message[..]);
     let at = (sum[19] & 15u8) as usize;
-    let n = ((sum[at] & 127u8) as u32) << 24 | (sum[at + 1] as u32) << 16 | (sum[at + 2] as u32) << 8 | sum[at + 3] as u32;
+    let n =
+        ((sum[at] & 127u8) as u32) << 24 | (sum[at + 1] as u32) << 16 | (sum[at + 2] as u32) << 8 | sum[at + 3] as u32;
     let code = n % 1000000;
     return String.format($"{code:06}").mapErr(memory);
 }

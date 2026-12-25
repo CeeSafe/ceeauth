@@ -38,6 +38,24 @@ public enum Opened {
     BadPasskey,
     /// The passkey's counter is not higher than it was: there may be a copy of it.
     CopiedPasskey,
+    /// The identity is not theirs any more, or the visit to its provider was used, or is too old or for something else.
+    BadProvider,
+}
+
+/// What `connectIdentity` did. When it is not `Done`, nothing has changed, and nothing is used up.
+@derive(Equal)
+public enum IdentityConnected {
+    Done,
+    /// The visit is not good for this, or its session is over, or the user is disabled or is not there.
+    Refused,
+    /// It takes the link that was mailed, and this is none, or went to an address that the user has left.
+    NeedsLink,
+    /// The user has a second factor, so that a link is not enough: they connect it when they are logged in.
+    NeedsSession,
+    /// The user has as many as they may.
+    Full,
+    /// This account at the provider is connected already, to this user or to another one.
+    Taken,
 }
 
 /// What `addPasskey` did. When it is not `Done`, nothing has changed, and nothing is used up.
@@ -163,11 +181,11 @@ public interface AuthStore {
     async fn upgradePasswordHash(borrow this, user: Id, old: StringView, new: StringView) -> Result<bool, StoreError>;
 
     /// Disables or enables `user`; false without such a user. Disabling raises the epoch and ends the user's sessions,
-    /// tokens and challenges, and the invitations they sent. They stay a member of their organisations, also as the last owner:
+    /// tokens, challenges and visits, and the invitations they sent. They stay a member of their organisations, also as the last owner:
     /// an account that was broken into can always be stopped.
     async fn setDisabled(borrow this, user: Id, disabled: bool) -> Result<bool, StoreError>;
 
-    /// Removes `user` with their sessions, tokens, second factor, passkeys and memberships, and the invitations they sent. Their events stay.
+    /// Removes `user` with their sessions, tokens, second factor, passkeys, identities and memberships, and the invitations they sent. Their events stay.
     /// `LastOwner`, with nothing changed, if any organisation would be left without an owner.
     async fn deleteUser(borrow this, user: Id) -> Result<Change, StoreError>;
 
@@ -219,14 +237,15 @@ public interface AuthStore {
 
     /// Uses up a `ResetPassword` token and changes its user's password, ending all their sessions and their
     /// `ChangeEmail`, `SecondFactor` and `AddPasskey` tokens, and raising the epoch. It opens no session, and a second factor
-    /// stays. It verifies the address too, since the token came by it. With `dropPasskeys`, a user without a second factor
-    /// loses their passkeys; one who has it keeps them, since the mailbox must not take away what protects them from it.
+    /// stays. It verifies the address too, since the token came by it. With `dropOthers`, a user without a second factor
+    /// loses their passkeys and identities; one who has it keeps them, since the mailbox must not take away what protects
+    /// them from it.
     /// Whose password it was; null, with nothing changed, if the token is not good at `now`.
     async fn resetPassword(
         borrow this,
         token: Digest,
         passwordHash: StringView,
-        dropPasskeys: bool,
+        dropOthers: bool,
         now: i64,
     ) -> Result<Id?, StoreError>;
 
@@ -317,6 +336,52 @@ public interface AuthStore {
         proof: PasskeyProof,
     ) -> Result<Opened, StoreError>;
 
+    /// Keeps `visit`, which has nobody in it yet.
+    async fn putVisit(borrow this, visit: Visit) -> Result<void, StoreError>;
+
+    /// The visit of the browser whose token has the digest `browser`, if it is good at `now`.
+    async fn visit(borrow this, browser: Digest, now: i64) -> Result<Visit?, StoreError>;
+
+    /// Notes who came back from the provider, and that the visit is good until `until`. Once: false, with nothing changed,
+    /// if somebody has, or if the visit is not good at `now`.
+    async fn returnVisit(
+        borrow this,
+        browser: Digest,
+        outsider: Outsider,
+        now: i64,
+        until: i64,
+    ) -> Result<bool, StoreError>;
+
+    /// Notes the link that is mailed for a visit that somebody came back from. Once: false, with nothing changed, if there
+    /// is one, or if the visit is not good at `now`.
+    async fn linkVisit(borrow this, browser: Digest, link: VisitLink, now: i64) -> Result<bool, StoreError>;
+
+    /// Connects `identity` to its user, who came back from the visit of `browser`, at `now`. They have `most` at most.
+    ///
+    /// - A visit for `Asked.LogIn`: `link` is what was mailed for it, to the address that the user has, which is verified by
+    ///   it. The user has no second factor. The link is used up, and the visit is good to log in with.
+    /// - One for `Asked.Add` of this user: `session` is theirs and live, and `link` is as above, unless they have a second
+    ///   factor. The visit is used up.
+    async fn connectIdentity(
+        borrow this,
+        identity: Identity,
+        browser: Digest,
+        link: Digest?,
+        session: Digest?,
+        most: u32,
+        now: i64,
+    ) -> Result<IdentityConnected, StoreError>;
+
+    /// The identity that `issuer` calls `subject`.
+    async fn identity(borrow this, issuer: StringView, subject: StringView) -> Result<Identity?, StoreError>;
+
+    /// The identities of `user`, the oldest first.
+    async fn identitiesOf(borrow this, user: Id) -> Result<Vector<Identity>, StoreError>;
+
+    /// Removes an identity of `user`, and ends their sessions, all but the one with the token `keep`; false, with nothing
+    /// changed, if they have no such identity.
+    async fn removeIdentity(borrow this, user: Id, identity: Id, keep: Digest?) -> Result<bool, StoreError>;
+
     /// Adds `organization` with `owner` as its only member, from its `createdAt`; false if the id is taken, or if the
     /// owner does not exist or is disabled.
     async fn createOrganization(borrow this, organization: Organization, owner: Id) -> Result<bool, StoreError>;
@@ -387,7 +452,7 @@ public interface AuthStore {
     /// The last `limit` events of `organization`, the latest recorded first.
     async fn eventsOfOrganization(borrow this, organization: Id, limit: u32) -> Result<Vector<Event>, StoreError>;
 
-    /// Removes the sessions, tokens, challenges, unconfirmed second factors, invitations and throttles that are over at
+    /// Removes the sessions, tokens, challenges, visits, unconfirmed second factors, invitations and throttles that are over at
     /// `now`; how many.
     async fn purge(borrow this, now: i64) -> Result<u64, StoreError>;
 

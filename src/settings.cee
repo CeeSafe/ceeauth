@@ -35,6 +35,12 @@ public struct AuthSettings {
     public challengeMs: i64;
     /// How many passkeys a user may have.
     public passkeysMost: u32;
+    /// Visits to other providers, from one network address.
+    public visitsByAddress: Pace;
+    /// How long a user may take at another provider, and then to type a code.
+    public visitMs: i64;
+    /// How many accounts at other providers a user may connect.
+    public identitiesMost: u32;
     /// How long a user may take to scan the picture and type the first code.
     public setupMs: i64;
     /// Requests that send mail are answered no sooner than after this, whether there was one to send or not.
@@ -61,6 +67,9 @@ impl AuthSettings {
         passkeysByAddress: Pace { intervalMs: 2000, burst: 60 },
         challengeMs: 600000,
         passkeysMost: 20,
+        visitsByAddress: Pace { intervalMs: 5000, burst: 30 },
+        visitMs: 900000,
+        identitiesMost: 10,
         setupMs: 600000,
         answerMs: 500,
     };

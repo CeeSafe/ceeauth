@@ -168,10 +168,10 @@ impl Passkey {
     }
 }
 
-/// What a passkey was asked to sign something for.
+/// What a passkey was asked to sign something for, or the browser was sent to another provider for.
 @derive(Equal)
 public enum Asked {
-    /// To log in. Whose passkey will answer is not known.
+    /// To log in. Who will answer is not known.
     LogIn,
     /// To prove that this user, who is logged in, is still there.
     Confirm(Id),
@@ -199,6 +199,127 @@ public struct PasskeyProof {
     public now: i64;
 }
 
+/// An account at another provider that logs a user in here.
+public struct Identity {
+    /// Its name here, which may be shown.
+    public id: Id;
+    public user: Id;
+    /// The provider, by the `iss` of its tokens.
+    public issuer: String;
+    /// Whose account it is there, by the `sub` of its tokens. Only this and `issuer` say who somebody is.
+    public subject: String;
+    /// The address there when it was connected, to show it to the user. **It proves nothing.**
+    public email: String?;
+    public createdAt: i64;
+    /// When it last logged the user in, or proved who they are.
+    public usedAt: i64?;
+}
+
+impl Identity {
+    /// A copy.
+    public fn copy(borrow this) -> Result<Identity, AllocError> {
+        let email: String? = match (borrow this.email) {
+            Some(e) => Some(e.clone()?),
+            null => null,
+        };
+        return Ok(Identity {
+            id: this.id,
+            user: this.user,
+            issuer: this.issuer.clone()?,
+            subject: this.subject.clone()?,
+            email: email,
+            createdAt: this.createdAt,
+            usedAt: this.usedAt,
+        });
+    }
+}
+
+/// Who a provider says that somebody is.
+public struct Outsider {
+    /// As `Identity.issuer`.
+    public issuer: String;
+    /// As `Identity.subject`.
+    public subject: String;
+    /// The address that the provider has of them, if it said one.
+    public email: String?;
+}
+
+impl Outsider {
+    /// A copy.
+    public fn copy(borrow this) -> Result<Outsider, AllocError> {
+        let email: String? = match (borrow this.email) {
+            Some(e) => Some(e.clone()?),
+            null => null,
+        };
+        return Ok(Outsider { issuer: this.issuer.clone()?, subject: this.subject.clone()?, email: email });
+    }
+}
+
+/// A link that was mailed in the course of a visit.
+public struct VisitLink {
+    /// The digest of the link's token.
+    public token: Digest;
+    /// The address it was sent to.
+    public email: String;
+}
+
+/// A browser's way to another provider and back. It can only go on in the browser that has the token of `browser`.
+public struct Visit {
+    /// The digest of the token in a cookie of the browser.
+    public browser: Digest;
+    /// What the application calls the provider.
+    public provider: String;
+    public asked: Asked;
+    public expiresAt: i64;
+    /// Who came back; null until the provider has answered.
+    public outsider: Outsider?;
+    /// The link that was mailed, if one was.
+    public link: VisitLink?;
+}
+
+impl Visit {
+    /// A copy.
+    public fn copy(borrow this) -> Result<Visit, AllocError> {
+        let outsider: Outsider? = match (borrow this.outsider) {
+            Some(o) => Some(o.copy()?),
+            null => null,
+        };
+        let link: VisitLink? = match (borrow this.link) {
+            Some(l) => Some(VisitLink { token: l.token, email: l.email.clone()? }),
+            null => null,
+        };
+        return Ok(Visit {
+            browser: this.browser,
+            provider: this.provider.clone()?,
+            asked: this.asked,
+            expiresAt: this.expiresAt,
+            outsider: outsider,
+            link: link,
+        });
+    }
+}
+
+/// What was proven beside an account at another provider.
+@derive(Equal)
+public enum Beside {
+    Nothing,
+    /// A code from their app, as `Proof.Code`.
+    Code(i64),
+    /// A recovery code, as `Proof.Recovery`.
+    Recovery(Digest),
+}
+
+/// A visit whose provider has said who came back.
+@derive(Equal)
+public struct ProviderProof {
+    /// The `Visit.browser` of the visit, which is used up.
+    public visit: Digest;
+    /// The user's identity, which has to be the one that came back.
+    public identity: Id;
+    public beside: Beside;
+    public now: i64;
+}
+
 /// What a user has proven, for a store to compare with what they have to prove.
 @derive(Equal)
 public enum Proof {
@@ -210,6 +331,8 @@ public enum Proof {
     Recovery(Digest),
     /// That their passkey signed a challenge, which is used up. It is enough by itself, for every user.
     Passkey(PasskeyProof),
+    /// That another provider knows them. It is enough where a password is, and with a code where that is.
+    Provider(ProviderProof),
 }
 
 /// A new token for a session, whose user has just proven who they are again.
@@ -400,6 +523,10 @@ public enum EventKind {
     PasskeyCopied,
     OnlyPasskeysOn,
     OnlyPasskeysOff,
+    ProviderConnected,
+    ProviderRemoved,
+    /// What came back from another provider was not right, or not good any more.
+    ProviderRefused,
 }
 
 /// A line of the audit log. It must hold no secret: no password, no token, not even one that was refused.

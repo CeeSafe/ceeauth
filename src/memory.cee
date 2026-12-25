@@ -45,6 +45,8 @@ struct Tables {
     only: Vector<Only>;
     passkeys: Vector<Passkey>;
     challenges: Vector<Challenge>;
+    visits: Vector<Visit>;
+    identities: Vector<Identity>;
     organizations: Vector<Organization>;
     members: Vector<Member>;
     invitations: Vector<Invitation>;
@@ -71,6 +73,8 @@ impl MemoryStore {
             only: Vector<Only>.create(),
             passkeys: Vector<Passkey>.create(),
             challenges: Vector<Challenge>.create(),
+            visits: Vector<Visit>.create(),
+            identities: Vector<Identity>.create(),
             organizations: Vector<Organization>.create(),
             members: Vector<Member>.create(),
             invitations: Vector<Invitation>.create(),
@@ -312,6 +316,60 @@ impl Tables {
         return Opened.Done;
     }
 
+    /// The visit of `browser`, if it is good at `now`.
+    fn visitAt(borrow this, browser: Digest, now: i64) -> usize? {
+        for (i in 0..this.visits.length) {
+            if (this.visits[i].browser == browser && now < this.visits[i].expiresAt) {
+                return Some(i);
+            }
+        }
+        return null;
+    }
+
+    fn identityAt(borrow this, issuer: StringView, subject: StringView) -> usize? {
+        for (i in 0..this.identities.length) {
+            if (this.identities[i].issuer.view() == issuer && this.identities[i].subject.view() == subject) {
+                return Some(i);
+            }
+        }
+        return null;
+    }
+
+    /// Whether whoever came back from the visit at `at` is `issuer`'s `subject`.
+    fn cameBack(borrow this, at: usize, issuer: StringView, subject: StringView) -> bool =>
+        match (borrow this.visits[at].outsider) {
+            Some(o) => o.issuer.view() == issuer && o.subject.view() == subject,
+            null => false,
+        };
+
+    /// Whether `p` is enough for `user`, on a visit for `asked`, which is used up with it.
+    fn proveProvider(borrow mut this, user: Id, p: ProviderProof, asked: Asked) -> Opened {
+        var at: usize? = null;
+        for (i in 0..this.identities.length) {
+            if (this.identities[i].id == p.identity && this.identities[i].user == user) {
+                at = Some(i);
+            }
+        }
+        let i = at ?? { return Opened.BadProvider; };
+        let v = this.visitAt(p.visit, p.now) ?? { return Opened.BadProvider; };
+        if (this.visits[v].asked != asked) {
+            return Opened.BadProvider;
+        }
+        if (!this.cameBack(v, this.identities[i].issuer.view(), this.identities[i].subject.view())) {
+            return Opened.BadProvider;
+        }
+        let enough = this.prove(user, match (p.beside) {
+            Beside.Nothing => Proof.Password,
+            Beside.Code(step) => Proof.Code(step),
+            Beside.Recovery(code) => Proof.Recovery(code),
+        }, asked);
+        if (enough == Opened.Done) {
+            let _ = this.visits.swapRemove(v);
+            this.identities[i].usedAt = Some(p.now);
+        }
+        return enough;
+    }
+
     /// Whether `proof` is enough for `user`; what is good once is used up with it. `asked` is what a passkey's challenge
     /// must have been made for.
     fn prove(borrow mut this, user: Id, proof: Proof, asked: Asked) -> Opened {
@@ -319,6 +377,7 @@ impl Tables {
         let only = this.onlyAt(user).isSome();
         match (proof) {
             Proof.Passkey(p) => { return this.provePasskey(user, p, asked); }
+            Proof.Provider(p) => { return this.proveProvider(user, p, asked); }
             Proof.Password => {
                 return if (only) Opened.NeedsPasskey else if (at.isNull()) Opened.Done else Opened.NeedsCode;
             }
@@ -398,6 +457,30 @@ impl Tables {
         while (i < this.passkeys.length) {
             if (this.passkeys[i].user == user) {
                 let _ = this.passkeys.swapRemove(i);
+            } else {
+                i += 1;
+            }
+        }
+    }
+
+    fn dropIdentities(borrow mut this, user: Id) {
+        var i: usize = 0;
+        while (i < this.identities.length) {
+            if (this.identities[i].user == user) {
+                let _ = this.identities.swapRemove(i);
+            } else {
+                i += 1;
+            }
+        }
+    }
+
+    /// Ends the visits that `user` set out on when they were logged in.
+    fn dropVisits(borrow mut this, user: Id) {
+        var i: usize = 0;
+        while (i < this.visits.length) {
+            let asked = this.visits[i].asked;
+            if (asked == Asked.Confirm(user) || asked == Asked.Add(user)) {
+                let _ = this.visits.swapRemove(i);
             } else {
                 i += 1;
             }
@@ -531,6 +614,7 @@ impl AuthStore for MemoryStore {
             t.dropTokens(user, null);
             t.dropDraft(user);
             t.dropChallenges(user);
+            t.dropVisits(user);
             t.dropInvitationsBy(user, null, Role.Member);
         }
         return Ok(true);
@@ -552,6 +636,8 @@ impl AuthStore for MemoryStore {
         let _ = t.dropFactor(user, null);
         t.dropPasskeys(user);
         t.dropChallenges(user);
+        t.dropIdentities(user);
+        t.dropVisits(user);
         t.dropInvitationsBy(user, null, Role.Member);
         var k: usize = 0;
         while (k < t.members.length) {
@@ -711,7 +797,7 @@ impl AuthStore for MemoryStore {
         borrow this,
         token: Digest,
         passwordHash: StringView,
-        dropPasskeys: bool,
+        dropOthers: bool,
         now: i64,
     ) -> Result<Id?, StoreError> {
         let hash = String.from(passwordHash).mapErr(storeMemory)?;
@@ -727,8 +813,9 @@ impl AuthStore for MemoryStore {
         }
         let _ = t.dropSessions(user, null);
         t.dropLinks(user);
-        if (dropPasskeys && !t.protected(user)) {
+        if (dropOthers && !t.protected(user)) {
             t.dropPasskeys(user);
+            t.dropIdentities(user);
         }
         return Ok(Some(user));
     }
@@ -982,6 +1069,153 @@ impl AuthStore for MemoryStore {
         t.renew(at, keep);
         let _ = t.dropSessions(user, Some(keep.next));
         return Ok(Opened.Done);
+    }
+
+    async fn putVisit(borrow this, visit: Visit) -> Result<void, StoreError> {
+        var guard = await this.lock()?;
+        guard.data().visits.push(visit).mapErr(storeMemory)?;
+        return Ok();
+    }
+
+    async fn visit(borrow this, browser: Digest, now: i64) -> Result<Visit?, StoreError> {
+        var guard = await this.lock()?;
+        let t = guard.data();
+        let i = t.visitAt(browser, now) ?? { return Ok(null); };
+        return Ok(Some(t.visits[i].copy().mapErr(storeMemory)?));
+    }
+
+    async fn returnVisit(
+        borrow this,
+        browser: Digest,
+        outsider: Outsider,
+        now: i64,
+        until: i64,
+    ) -> Result<bool, StoreError> {
+        var guard = await this.lock()?;
+        let t = guard.data();
+        let i = t.visitAt(browser, now) ?? { return Ok(false); };
+        if (t.visits[i].outsider.isSome()) {
+            return Ok(false);
+        }
+        t.visits[i].outsider = Some(outsider);
+        t.visits[i].expiresAt = until;
+        return Ok(true);
+    }
+
+    async fn linkVisit(borrow this, browser: Digest, link: VisitLink, now: i64) -> Result<bool, StoreError> {
+        var guard = await this.lock()?;
+        let t = guard.data();
+        let i = t.visitAt(browser, now) ?? { return Ok(false); };
+        if (t.visits[i].outsider.isNull() || t.visits[i].link.isSome()) {
+            return Ok(false);
+        }
+        t.visits[i].link = Some(link);
+        return Ok(true);
+    }
+
+    async fn connectIdentity(
+        borrow this,
+        identity: Identity,
+        browser: Digest,
+        link: Digest?,
+        session: Digest?,
+        most: u32,
+        now: i64,
+    ) -> Result<IdentityConnected, StoreError> {
+        var guard = await this.lock()?;
+        let t = guard.data();
+        let user = identity.user;
+        let at = t.userAt(user) ?? { return Ok(IdentityConnected.Refused); };
+        let v = t.visitAt(browser, now) ?? { return Ok(IdentityConnected.Refused); };
+        if (t.users[at].disabled || !t.cameBack(v, identity.issuer.view(), identity.subject.view())) {
+            return Ok(IdentityConnected.Refused);
+        }
+        let login = t.visits[v].asked == Asked.LogIn;
+        let second = t.protected(user);
+        if (login) {
+            if (second) {
+                return Ok(IdentityConnected.NeedsSession);
+            }
+        } else {
+            let own = session ?? { return Ok(IdentityConnected.Refused); };
+            let s = t.liveAt(own, now) ?? { return Ok(IdentityConnected.Refused); };
+            if (t.visits[v].asked != Asked.Add(user) || t.sessions[s].user != user) {
+                return Ok(IdentityConnected.Refused);
+            }
+        }
+        if (!second) {
+            let right = match (borrow t.visits[v].link) {
+                Some(l) => Some(l.token) == link && l.email.view() == t.users[at].email.view(),
+                null => false,
+            };
+            if (!right) {
+                return Ok(IdentityConnected.NeedsLink);
+            }
+        }
+        if (t.identityAt(identity.issuer.view(), identity.subject.view()).isSome()) {
+            return Ok(IdentityConnected.Taken);
+        }
+        var had: usize = 0;
+        for (i in 0..t.identities.length) {
+            if (t.identities[i].user == user) {
+                had += 1;
+            }
+        }
+        if (had >= most as usize) {
+            return Ok(IdentityConnected.Full);
+        }
+        t.identities.push(identity).mapErr(storeMemory)?;
+        if (!second && t.users[at].emailVerifiedAt.isNull()) {
+            t.users[at].emailVerifiedAt = Some(now);
+        }
+        if (login) {
+            t.visits[v].link = null;
+        } else {
+            let _ = t.visits.swapRemove(v);
+        }
+        return Ok(IdentityConnected.Done);
+    }
+
+    async fn identity(borrow this, issuer: StringView, subject: StringView) -> Result<Identity?, StoreError> {
+        var guard = await this.lock()?;
+        let t = guard.data();
+        let i = t.identityAt(issuer, subject) ?? { return Ok(null); };
+        return Ok(Some(t.identities[i].copy().mapErr(storeMemory)?));
+    }
+
+    async fn identitiesOf(borrow this, user: Id) -> Result<Vector<Identity>, StoreError> {
+        var guard = await this.lock()?;
+        let t = guard.data();
+        var found = Vector<Identity>.create();
+        for (i in 0..t.identities.length) {
+            let one = borrow t.identities[i];
+            if (one.user == user) {
+                var at = found.length;
+                while (at > 0) {
+                    let other = borrow found[at - 1];
+                    let sooner = one.createdAt < other.createdAt;
+                    if (!sooner && !(one.createdAt == other.createdAt && before(one.id, other.id))) {
+                        break;
+                    }
+                    at -= 1;
+                }
+                found.insert(at, one.copy().mapErr(storeMemory)?).mapErr(storeMemory)?;
+            }
+        }
+        return Ok(found);
+    }
+
+    async fn removeIdentity(borrow this, user: Id, identity: Id, keep: Digest?) -> Result<bool, StoreError> {
+        var guard = await this.lock()?;
+        let t = guard.data();
+        for (i in 0..t.identities.length) {
+            if (t.identities[i].id == identity && t.identities[i].user == user) {
+                let _ = t.identities.swapRemove(i);
+                let _ = t.dropSessions(user, keep);
+                return Ok(true);
+            }
+        }
+        return Ok(false);
     }
 
     async fn createOrganization(borrow this, organization: Organization, owner: Id) -> Result<bool, StoreError> {
@@ -1316,6 +1550,15 @@ impl AuthStore for MemoryStore {
                 i += 1;
             } else {
                 let _ = t.challenges.swapRemove(i);
+                gone += 1;
+            }
+        }
+        i = 0;
+        while (i < t.visits.length) {
+            if (now < t.visits[i].expiresAt) {
+                i += 1;
+            } else {
+                let _ = t.visits.swapRemove(i);
                 gone += 1;
             }
         }

@@ -1,0 +1,252 @@
+// The routes of logging in with other providers.
+import web_http;
+import httpserver;
+import json;
+import ceeauth;
+
+impl<region r> Call<r> {
+    async fn startLogin(borrow this, name: StringView, exchange: borrow mut Exchange) -> Result<void, HandlerError> =>
+        await this.depart(exchange, await this.site.auth().startLogin(name, this.client));
+
+    async fn startConfirming(
+        borrow this,
+        name: StringView,
+        exchange: borrow mut Exchange,
+    ) -> Result<void, HandlerError> =>
+        await this.depart(exchange, await this.site.auth().startConfirming(this.token, name, this.client));
+
+    async fn startConnecting(
+        borrow this,
+        name: StringView,
+        exchange: borrow mut Exchange,
+    ) -> Result<void, HandlerError> =>
+        await this.depart(exchange, await this.site.auth().startConnecting(this.token, name, this.client));
+
+    /// Answers where the page sends the browser. A redirect would be followed by the page's script, and not by the browser.
+    async fn depart(
+        borrow this,
+        exchange: borrow mut Exchange,
+        start: Result<ProviderStart, AuthError>,
+    ) -> Result<void, HandlerError> {
+        match (start) {
+            Ok(ProviderStart.Go(d)) => {
+                var w = JsonWriter.compact();
+                leadTo(mut w, d.address.view()).mapErr(unwritten)?;
+                let seconds = saturatingTruncate<u32>(d.keepMs / 1000);
+                this.site.setCookie(exchange, this.site.visitName(), d.token.view(), seconds)?;
+                return await Reply.json(exchange, Status.ok(), w.written());
+            }
+            Ok(ProviderStart.NoSession) => { return await refuseStranger(exchange); }
+            Ok(ProviderStart.LoginAgain) => {
+                return await refuse(exchange, 403, "login-again", "confirm the login first");
+            }
+            Ok(ProviderStart.Wait(ms)) => { return await tooMany(exchange, ms); }
+            Ok(ProviderStart.Down) => { return await providerDown(exchange); }
+            Ok(ProviderStart.NotSetUp) => { return await notSetUp(exchange); }
+            Err(e) => { return await refuseFailure(exchange, e); }
+        }
+    }
+
+    /// The way back. It is a page that the browser goes to, so whatever comes of it is told by a page of the application, and
+    /// the address with the code stays in no history and goes into no `Referer`.
+    async fn callback(
+        borrow this,
+        name: StringView,
+        query: StringView?,
+        exchange: borrow mut Exchange,
+    ) -> Result<void, HandlerError> {
+        let answer = ProviderAnswer {
+            code: (decoded(query, "code")?) ?? String.create(),
+            state: (decoded(query, "state")?) ?? String.create(),
+            issuer: decoded(query, "iss")?,
+        };
+        let came = await this.site.auth().returnFromProvider(this.visit, this.token, name, borrow answer, this.client);
+        let result = match (came) {
+            Ok(ProviderResult.Done(login)) => {
+                await this.leave();
+                this.site.admit(exchange, borrow login)?;
+                this.site.setCookie(exchange, this.site.visitName(), "", 0)?;
+                "done"
+            }
+            Ok(ProviderResult.Connected(_)) => {
+                this.site.setCookie(exchange, this.site.visitName(), "", 0)?;
+                "connected"
+            }
+            Ok(ProviderResult.Mailed) => "mailed",
+            Ok(r) => codeOf(borrow r),
+            Err(AuthError.Unavailable) => "unavailable",
+            Err(AuthError.Busy) => "busy",
+            Err(_) => "failed",
+        };
+        let page = this.site.resultPage(result).mapErr(noMemory)?;
+        exchange.header("referrer-policy", "no-referrer".bytes())?;
+        return await Reply.redirect(exchange, page.view().bytes(), false, false);
+    }
+
+    async fn continueVisit(borrow this, exchange: borrow mut Exchange) -> Result<void, HandlerError> {
+        let code = this.text("code") ?? { return await lacks(exchange, "code"); };
+        let result = await this.site.auth().continueVisit(this.visit, this.token, code, this.client);
+        return await this.arrive(exchange, result);
+    }
+
+    async fn followVisit(borrow this, exchange: borrow mut Exchange) -> Result<void, HandlerError> {
+        let link = this.text("token") ?? { return await lacks(exchange, "token"); };
+        let result = await this.site.auth().followVisitLink(this.visit, this.token, link, this.client);
+        return await this.arrive(exchange, result);
+    }
+
+    /// Answers what came of a visit. Never 401, but where there is no session: the browser may have one that is still good.
+    async fn arrive(
+        borrow this,
+        exchange: borrow mut Exchange,
+        result: Result<ProviderResult, AuthError>,
+    ) -> Result<void, HandlerError> {
+        match (result) {
+            Ok(ProviderResult.Done(login)) => {
+                await this.leave();
+                this.site.setCookie(exchange, this.site.visitName(), "", 0)?;
+                return await admitted(this.site, exchange, borrow login);
+            }
+            Ok(ProviderResult.Connected(identity)) => {
+                var w = JsonWriter.compact();
+                let name = this.site.auth().providerOf(borrow identity).mapErr((e) => HandlerError.Internal)?;
+                writeIdentity(mut w, borrow identity, borrow name).mapErr(unwritten)?;
+                this.site.setCookie(exchange, this.site.visitName(), "", 0)?;
+                return await Reply.json(exchange, Status.ok(), w.written());
+            }
+            Ok(r) => { return await noArrival(exchange, borrow r); }
+            Err(e) => { return await refuseFailure(exchange, e); }
+        }
+    }
+
+    async fn identities(borrow this, exchange: borrow mut Exchange) -> Result<void, HandlerError> {
+        match (await this.site.auth().identities(this.token)) {
+            Ok(IdentityResult.Done(all)) => {
+                var w = JsonWriter.compact();
+                w.beginObject().mapErr(unwritten)?;
+                w.key("providers").mapErr(unwritten)?;
+                w.beginArray().mapErr(unwritten)?;
+                for (i in 0..all.length) {
+                    let name = this.site.auth().providerOf(borrow all[i]).mapErr((e) => HandlerError.Internal)?;
+                    writeIdentity(mut w, borrow all[i], borrow name).mapErr(unwritten)?;
+                }
+                w.endArray().mapErr(unwritten)?;
+                w.endObject().mapErr(unwritten)?;
+                return await Reply.json(exchange, Status.ok(), w.written());
+            }
+            Ok(_) => { return await refuseStranger(exchange); }
+            Err(e) => { return await refuseFailure(exchange, e); }
+        }
+    }
+
+    async fn removeIdentity(borrow this, id: Id?, exchange: borrow mut Exchange) -> Result<void, HandlerError> {
+        let named = id ?? { return await noIdentity(exchange); };
+        match (await this.site.auth().removeIdentity(this.token, named, this.client)) {
+            Ok(IdentityResult.Done(_)) => { return await Reply.empty(exchange, Status.noContent()); }
+            Ok(IdentityResult.Missing) => { return await noIdentity(exchange); }
+            Ok(IdentityResult.NoSession) => { return await refuseStranger(exchange); }
+            Ok(IdentityResult.LoginAgain) => {
+                return await refuse(exchange, 403, "login-again", "confirm the login first");
+            }
+            Err(e) => { return await refuseFailure(exchange, e); }
+        }
+    }
+}
+
+/// The value of `name` in `query`; null if there is none, or it is no text.
+fn decoded(query: StringView?, name: StringView) -> Result<String?, HandlerError> {
+    var out = Vector<u8>.create();
+    if (!Query.value(query, name, mut out)) {
+        return Ok(null);
+    }
+    let text = StringView.fromUtf8(out.view()) ?? { return Ok(null); };
+    return Ok(Some(String.from(text).mapErr(noMemory)?));
+}
+
+/// What did not work, as a program and the application's page can compare it.
+fn codeOf(why: borrow ProviderResult) -> StringView<static> => match (why) {
+    ProviderResult.NeedsCode => "needs-code",
+    ProviderResult.WrongCode => "code-refused",
+    ProviderResult.CodesStopped => "codes-stopped",
+    ProviderResult.NeedsPasskey => "needs-passkey",
+    ProviderResult.NoAddress => "no-address",
+    ProviderResult.LogInFirst => "log-in-first",
+    ProviderResult.Taken => "taken",
+    ProviderResult.Full => "too-many-providers",
+    ProviderResult.NoVisit => "no-visit",
+    ProviderResult.NoSession => "log-in",
+    ProviderResult.Refused => "refused",
+    ProviderResult.Wait(_) => "too-many",
+    ProviderResult.Down => "provider-down",
+    ProviderResult.NotSetUp => "not-set-up",
+    ProviderResult.Mailed => "mailed",
+    ProviderResult.Connected(_) => "connected",
+    ProviderResult.Done(_) => "done",
+};
+
+async fn noArrival(exchange: borrow mut Exchange, why: borrow ProviderResult) -> Result<void, HandlerError> =>
+    match (why) {
+        ProviderResult.NeedsCode => await needsCode(exchange, 403),
+        ProviderResult.WrongCode => await codeRefused(exchange, 403),
+        ProviderResult.CodesStopped => await codesStopped(exchange, 403),
+        ProviderResult.NeedsPasskey => await needsPasskey(exchange, 403),
+        ProviderResult.NoSession => await refuseStranger(exchange),
+        ProviderResult.Wait(ms) => await tooMany(exchange, ms),
+        ProviderResult.Down => await providerDown(exchange),
+        ProviderResult.NotSetUp => await notSetUp(exchange),
+        ProviderResult.LogInFirst => await refuse(
+            exchange,
+            403,
+            codeOf(why),
+            "log in as before, and connect the provider then",
+        ),
+        ProviderResult.Taken => await refuse(exchange, 409, codeOf(why), "somebody logs in with this account already"),
+        ProviderResult.Full => await refuse(exchange, 409, codeOf(why), "the user has as many as may be"),
+        ProviderResult.NoVisit => await refuse(
+            exchange,
+            403,
+            codeOf(why),
+            "it began in another browser, or it is used or old",
+        ),
+        ProviderResult.Refused => await refuse(exchange, 403, codeOf(why), "the provider's answer is not good here"),
+        ProviderResult.NoAddress => Err(HandlerError.Internal),
+        ProviderResult.Mailed => Err(HandlerError.Internal),
+        ProviderResult.Connected(_) => Err(HandlerError.Internal),
+        ProviderResult.Done(_) => Err(HandlerError.Internal),
+    };
+
+async fn providerDown(exchange: borrow mut Exchange) -> Result<void, HandlerError> =>
+    await refuse(exchange, 503, "provider-down", "the provider does not answer");
+
+async fn noIdentity(exchange: borrow mut Exchange) -> Result<void, HandlerError> =>
+    await refuse(exchange, 404, "not-found", "the user has no such account at a provider");
+
+fn leadTo(w: borrow mut JsonWriter, address: StringView) -> Result<void, JsonWriteError> {
+    w.beginObject()?;
+    w.key("address")?;
+    w.string(address)?;
+    return w.endObject();
+}
+
+/// `provider` is missing when the application does not know it any more; `issuer` says who it is all the same.
+fn writeIdentity(w: borrow mut JsonWriter, i: borrow Identity, name: borrow String?) -> Result<void, JsonWriteError> {
+    w.beginObject()?;
+    writeId(w, "id", i.id)?;
+    if (name is Some(n)) {
+        w.key("provider")?;
+        w.string(n.view())?;
+    }
+    w.key("issuer")?;
+    w.string(i.issuer.view())?;
+    if (borrow i.email is Some(e)) {
+        w.key("email")?;
+        w.string(e.view())?;
+    }
+    w.key("createdAt")?;
+    w.i64(i.createdAt)?;
+    if (i.usedAt is Some(at)) {
+        w.key("usedAt")?;
+        w.i64(at)?;
+    }
+    return w.endObject();
+}

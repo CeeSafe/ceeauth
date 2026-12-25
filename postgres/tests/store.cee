@@ -115,7 +115,7 @@ fn ok<T>(r: Result<T, StoreError>) -> Result<T, TestFailure> => r.mapErr((e) => 
 }));
 
 const EMPTY: StringView =
-    "TRUNCATE ceeauth_users, ceeauth_sessions, ceeauth_tokens, ceeauth_organizations, ceeauth_members, ceeauth_invitations, ceeauth_throttles, ceeauth_events, ceeauth_second_factors, ceeauth_second_factor_drafts, ceeauth_recovery_codes, ceeauth_passkeys, ceeauth_only_passkeys, ceeauth_challenges";
+    "TRUNCATE ceeauth_users, ceeauth_sessions, ceeauth_tokens, ceeauth_organizations, ceeauth_members, ceeauth_invitations, ceeauth_throttles, ceeauth_events, ceeauth_second_factors, ceeauth_second_factor_drafts, ceeauth_recovery_codes, ceeauth_passkeys, ceeauth_only_passkeys, ceeauth_challenges, ceeauth_identities, ceeauth_visits";
 
 struct Emptied<region r> {
     place: borrow(r) Place;
@@ -287,6 +287,8 @@ async fn aDatabaseOfVersionOneIsBroughtUpToDate() -> Result<void, TestFailure> =
         "DROP TABLE ceeauth_passkeys",
         "DROP TABLE ceeauth_only_passkeys",
         "DROP TABLE ceeauth_challenges",
+        "DROP TABLE ceeauth_identities",
+        "DROP TABLE ceeauth_visits",
         "UPDATE ceeauth_schema SET version = 1",
     ]) {
         await place.must(sql)?;
@@ -321,6 +323,8 @@ async fn aDatabaseOfVersionTwoIsBroughtUpToDate() -> Result<void, TestFailure> =
         "DROP TABLE ceeauth_passkeys",
         "DROP TABLE ceeauth_only_passkeys",
         "DROP TABLE ceeauth_challenges",
+        "DROP TABLE ceeauth_identities",
+        "DROP TABLE ceeauth_visits",
         "INSERT INTO ceeauth_second_factors SELECT id, decode(repeat('00', 53), 'hex'), 5, 0, 7 FROM ceeauth_users",
         "UPDATE ceeauth_schema SET version = 2",
     ]) {
@@ -334,6 +338,31 @@ async fn aDatabaseOfVersionTwoIsBroughtUpToDate() -> Result<void, TestFailure> =
     let f = ok(await store.secondFactor(a))? ?? { return Check.fail("the second factor is there"); };
     Check.isTrue(f.app == Some(7) && f.onlyPasskeys.isNull(), "as it was")?;
     return Check.equalU64(0, ok(await store.passkeysOf(a))?.length as u64);
+});
+
+/// One of version 3 has those as well, and none of the tables of other providers.
+@test
+async fn aDatabaseOfVersionThreeIsBroughtUpToDate() -> Result<void, TestFailure> => await within("", async (place) => {
+    {
+        let store = await place.store()?;
+        Check.isTrue(ok(await store.createUser(person(1, "a@x")?))? == Created.Done, "a user")?;
+    }
+    for (sql in [
+        "DROP TABLE ceeauth_identities",
+        "DROP TABLE ceeauth_visits",
+        "INSERT INTO ceeauth_second_factors SELECT id, decode(repeat('00', 53), 'hex'), 5, 0, 7 FROM ceeauth_users",
+        "UPDATE ceeauth_schema SET version = 3",
+    ]) {
+        await place.must(sql)?;
+    }
+    let old = await PostgresStore.open(place.config()?, 1, Trust.Certificate);
+    Check.isTrue(old is Err(OpenError.OldSchema(3)), "it is older")?;
+    await place.migrate()?;
+    let store = await place.open(1)?;
+    let a = Id.fromU64(1);
+    let f = ok(await store.secondFactor(a))? ?? { return Check.fail("the second factor is there"); };
+    Check.isTrue(f.app == Some(7) && f.onlyPasskeys.isNull(), "as it was")?;
+    return Check.equalU64(0, ok(await store.identitiesOf(a))?.length as u64);
 });
 
 /// The tables refuse by themselves what the store never writes.
@@ -367,11 +396,24 @@ async fn theTablesRefuseNonsense() -> Result<void, TestFailure> => await within(
         "INSERT INTO ceeauth_only_passkeys VALUES (gen_random_uuid(), 0)",
         "INSERT INTO ceeauth_challenges VALUES (sha224('a'), 1, NULL, 0)",
         "INSERT INTO ceeauth_challenges VALUES (sha256('a'), 2, gen_random_uuid(), 0)",
+        "INSERT INTO ceeauth_identities VALUES (gen_random_uuid(), '00000000-0000-0000-0000-000000000000', '', '1', NULL, 0, NULL)",
+        "INSERT INTO ceeauth_identities VALUES (gen_random_uuid(), '00000000-0000-0000-0000-000000000000', 'i', '', NULL, 0, NULL)",
+        "INSERT INTO ceeauth_identities VALUES (gen_random_uuid(), '00000000-0000-0000-0000-000000000000', 'i', '1', NULL, 0, NULL), (gen_random_uuid(), '00000000-0000-0000-0000-000000000000', 'i', '1', NULL, 0, NULL)",
+        "INSERT INTO ceeauth_identities VALUES (gen_random_uuid(), gen_random_uuid(), 'i', '1', NULL, 0, NULL)",
+        "INSERT INTO ceeauth_visits VALUES (sha224('v'), 'acme', 1, NULL, 0, NULL, NULL, NULL, NULL, NULL)",
+        "INSERT INTO ceeauth_visits VALUES (sha256('v'), 'acme', 1, NULL, 0, 'i', NULL, NULL, NULL, NULL)",
+        "INSERT INTO ceeauth_visits VALUES (sha256('v'), 'acme', 1, NULL, 0, NULL, NULL, NULL, sha256('v'), NULL)",
+        "INSERT INTO ceeauth_visits VALUES (sha256('v'), 'acme', 1, NULL, 0, NULL, NULL, NULL, sha224('v'), 'a@x')",
+        "INSERT INTO ceeauth_visits VALUES (sha256('v'), 'acme', 1, gen_random_uuid(), 0, NULL, NULL, NULL, NULL, NULL)",
         "INSERT INTO ceeauth_schema VALUES (false, 1)",
         "INSERT INTO ceeauth_schema VALUES (true, 1)",
     ];
     for (i in 0..sql.length) {
         Check.isFalse(await place.does(sql[i])?, sql[i])?;
+    }
+    // And the same without the nonsense is taken.
+    for (right in ["INSERT INTO ceeauth_identities VALUES (gen_random_uuid(), '00000000-0000-0000-0000-000000000000', 'good', '1', NULL, 0, NULL)", "INSERT INTO ceeauth_visits VALUES (sha256('g'), 'acme', 1, '00000000-0000-0000-0000-000000000000', 0, 'i', '1', NULL, sha256('v'), 'a@x')"]) {
+        await place.must(right)?;
     }
     return Ok();
 });

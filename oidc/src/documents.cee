@@ -1,0 +1,217 @@
+// What providers publish: their metadata (OpenID Connect Discovery 1.0 §3) and their keys (RFC 7517).
+import ceeauth.fromBase64url;
+import ceetls.P256PublicKey;
+import ceetls.RsaHash;
+import ceetls.RsaPublicKey;
+import json;
+
+/// The document in `text`; null if it is none, or has a name twice, which two readers may understand in two ways.
+fn parsed(text: Slice<u8>) -> Result<JsonValue?, AllocError> {
+    var options = ParseOptions.defaults();
+    options.maxDepth = 16;
+    options.rejectDuplicateKeys = true;
+    match (Json.parseWith(text, options)) {
+        Ok(doc) => { return Ok(if (doc.isObject()) Some(doc) else null); }
+        Err(e) => { return if (e.kind == JsonErrorKind.OutOfMemory) Err(AllocError.OutOfMemory) else Ok(null); }
+    }
+}
+
+fn textIn(doc: borrow JsonValue, name: StringView) -> borrow(doc) StringView? {
+    let given = doc.get(name) ?? { return null; };
+    return given.asStr();
+}
+
+/// Whether the list `name` has `wanted` in it; null if there is no such list.
+fn lists(doc: borrow JsonValue, name: StringView, wanted: StringView) -> bool? {
+    let given = doc.get(name) ?? { return null; };
+    let all = given.asArray() ?? { return null; };
+    for (i in 0..all.length) {
+        if (all[i].asStr() == Some(wanted)) {
+            return Some(true);
+        }
+    }
+    return Some(false);
+}
+
+/// Whether requests may go to `url`: over TLS, or to this machine.
+fn isAddress(url: StringView) -> bool {
+    for (c in url.bytes()) {
+        if (c <= ' ' || c > '~' || c == '#' || c == '"' || c == '\\') {
+            return false;
+        }
+    }
+    if (url.length > 2048) {
+        return false;
+    }
+    if (url.startsWith("https://")) {
+        return url.length > 8 && url.byteAt(8) != '/' as u8 && url.byteAt(8) != '?' as u8;
+    }
+    for (host in ["http://localhost", "http://127.0.0.1"]) {
+        if (url.startsWith(host)) {
+            let next = if (url.length > host.length) url.byteAt(host.length) else '/' as u8;
+            return next == '/' || next == ':' || next == '?';
+        }
+    }
+    return false;
+}
+
+/// What is needed of a provider's metadata.
+struct Metadata {
+    authorization: String;
+    token: String;
+    keys: String;
+    /// It says `iss` beside every code (RFC 9207 §3).
+    saysIssuer: bool;
+    /// It takes the client's secret in the form; otherwise in a header.
+    secretInForm: bool;
+}
+
+impl Metadata {
+    /// The metadata in `text`; null if it is not that of `issuer`, or cannot be used.
+    fn read(text: Slice<u8>, issuer: StringView) -> Result<Metadata?, AllocError> {
+        let doc = parsed(text)? ?? { return Ok(null); };
+        if (textIn(borrow doc, "issuer") != Some(issuer)) {
+            return Ok(null);
+        }
+        let authorization = textIn(borrow doc, "authorization_endpoint") ?? { return Ok(null); };
+        let token = textIn(borrow doc, "token_endpoint") ?? { return Ok(null); };
+        let keys = textIn(borrow doc, "jwks_uri") ?? { return Ok(null); };
+        if (!isAddress(authorization) || !isAddress(token) || !isAddress(keys)) {
+            return Ok(null);
+        }
+        let says = match (doc.get("authorization_response_iss_parameter_supported")) {
+            Some(v) => v.asBool() == Some(true),
+            null => false,
+        };
+        return Ok(Some(Metadata {
+            authorization: String.from(authorization)?,
+            token: String.from(token)?,
+            keys: String.from(keys)?,
+            saysIssuer: says,
+            secretInForm: lists(
+                borrow doc,
+                "token_endpoint_auth_methods_supported",
+                "client_secret_post",
+            ) == Some(true),
+        }));
+    }
+
+    fn copy(borrow this) -> Result<Metadata, AllocError> => Ok(Metadata {
+        authorization: this.authorization.clone()?,
+        token: this.token.clone()?,
+        keys: this.keys.clone()?,
+        saysIssuer: this.saysIssuer,
+        secretInForm: this.secretInForm,
+    });
+}
+
+/// The algorithms that tokens may be signed with (RFC 7518 §3).
+@derive(Equal)
+enum Algorithm {
+    /// RSASSA-PKCS1-v1_5 with SHA-256.
+    Rs256,
+    /// ECDSA on P-256 with SHA-256.
+    Es256,
+}
+
+impl Algorithm {
+    fn named(name: StringView) -> Algorithm? =>
+        if (name == "RS256") Some(Algorithm.Rs256) else if (name == "ES256") Some(Algorithm.Es256) else null;
+}
+
+/// A key that a provider signs with. It is good for its own algorithm only.
+struct Key {
+    name: String?;
+    algorithm: Algorithm;
+    /// RSA's modulus, or the point of P-256.
+    first: Vector<u8>;
+    /// RSA's exponent.
+    second: Vector<u8>;
+}
+
+/// The most keys that are read. Providers have a handful.
+const KEYS_MOST: usize = 64;
+
+impl Key {
+    /// The keys in `text`; null if it is no list of keys. Those that are not for this are passed over.
+    fn readAll(text: Slice<u8>) -> Result<Vector<Key>?, AllocError> {
+        let doc = parsed(text)? ?? { return Ok(null); };
+        let list = doc.get("keys") ?? { return Ok(null); };
+        let all = list.asArray() ?? { return Ok(null); };
+        var out = Vector<Key>.create();
+        for (i in 0..all.length) {
+            if (out.length < KEYS_MOST && Key.read(borrow all[i])? is Some(key)) {
+                out.push(key)?;
+            }
+        }
+        return Ok(Some(out));
+    }
+
+    /// The key in `doc`; null if it is one of another kind, for something else, or one that cannot be a key.
+    fn read(doc: borrow JsonValue) -> Result<Key?, AllocError> {
+        if (textIn(doc, "use") is Some(use) && use != "sig") {
+            return Ok(null);
+        }
+        let kind = textIn(doc, "kty") ?? { return Ok(null); };
+        let algorithm = if (kind == "RSA") Algorithm.Rs256 else if (kind == "EC") Algorithm.Es256 else {
+            return Ok(null);
+        };
+        if (textIn(doc, "alg") is Some(given) && Algorithm.named(given) != Some(algorithm)) {
+            return Ok(null);
+        }
+        let name: String? = match (textIn(doc, "kid")) {
+            Some(n) => Some(String.from(n)?),
+            null => null,
+        };
+        if (algorithm == Algorithm.Rs256) {
+            let modulus = numberIn(doc, "n")? ?? { return Ok(null); };
+            let exponent = numberIn(doc, "e")? ?? { return Ok(null); };
+            if (RsaPublicKey.fromComponents(modulus.view(), exponent.view()).isNull()) {
+                return Ok(null);
+            }
+            return Ok(Some(Key { name: name, algorithm: algorithm, first: modulus, second: exponent }));
+        }
+        if (textIn(doc, "crv") != Some("P-256")) {
+            return Ok(null);
+        }
+        let x = numberIn(doc, "x")? ?? { return Ok(null); };
+        let y = numberIn(doc, "y")? ?? { return Ok(null); };
+        if (x.length != 32 || y.length != 32) {
+            return Ok(null);
+        }
+        var point = Vector<u8>.withCapacity(65)?;
+        point.push(4)?;
+        point.extend(x.view())?;
+        point.extend(y.view())?;
+        if (P256PublicKey.fromBytes(point.view()).isNull()) {
+            return Ok(null);
+        }
+        return Ok(Some(Key { name: name, algorithm: algorithm, first: point, second: Vector<u8>.create() }));
+    }
+
+    /// Whether `signature` is this key's on `message`.
+    fn verify(borrow this, message: Slice<u8>, signature: Slice<u8>) -> bool {
+        let digest = Sha256.of(message);
+        if (this.algorithm == Algorithm.Rs256) {
+            let key = RsaPublicKey.fromComponents(this.first.view(), this.second.view()) ?? { return false; };
+            return key.verifyPkcs1(RsaHash.Sha256, digest[..], signature);
+        }
+        let key = P256PublicKey.fromBytes(this.first.view()) ?? { return false; };
+        return key.verify(digest[..], signature);
+    }
+
+    fn copy(borrow this) -> Result<Key, AllocError> {
+        let name: String? = match (borrow this.name) {
+            Some(n) => Some(n.clone()?),
+            null => null,
+        };
+        return Ok(
+            Key { name: name, algorithm: this.algorithm, first: this.first.clone()?, second: this.second.clone()? },
+        );
+    }
+}
+
+fn numberIn(doc: borrow JsonValue, name: StringView) -> Result<Vector<u8>?, AllocError> {
+    let given = textIn(doc, name) ?? { return Ok(null); };
+    return fromBase64url(given);
+}

@@ -11,7 +11,7 @@ import ceeauth;
 /// |---|---|---|
 /// | `POST /sign-up`, `/password-reset` | `email` | 202, whether there is an account or not |
 /// | `POST /password/check` | `token` | 200 `{"good": …}` |
-/// | `POST /password` | `token`, `password`, and `removePasskeys` (`true`) for a user who does not know them all | 200 and the cookie of a new session; 204 if the user has a second factor, and has to log in |
+/// | `POST /password` | `token`, `password`, and `removeOthers` (`true`) to remove the passkeys and the accounts at other providers of a user who does not know them all | 200 and the cookie of a new session; 204 if the user has a second factor, and has to log in |
 /// | `POST /login` | `email`, `password`, and `code` after `needs-code` | 200 and the cookie of a new session |
 /// | `POST /logout` | | 204, and the cookie is gone |
 /// | `GET /session` | | 200: who is logged in |
@@ -41,9 +41,17 @@ import ceeauth;
 /// | `PUT /passkeys/only` | `answer` to `/confirm-login/passkey/options` | 200, the recovery `codes`, and a new cookie: a password is not enough any more |
 /// | `DELETE /passkeys/only` | | 204: it is again |
 /// | `GET /passkeys.js` | | the script that does the browser's part, a module |
+/// | `POST /login/provider/{name}` | | 200: `address`, where the page sends the browser, and a cookie for the way back |
+/// | `POST /confirm-login/provider/{name}` | | the same, for a user who is to prove again who they are |
+/// | `POST /providers/{name}` | | the same, for a user who connects an account there to theirs |
+/// | `GET /login/provider/{name}/callback` | what the provider adds | 302 to the page of `AuthSite.returningTo` with `?result=`: `done`, with the cookie of a new session; `connected`; `mailed`, whether there is an account or not; or a code from below |
+/// | `POST /login/provider/code` | `code`, after `needs-code` or `needs-passkey` | 200 and the cookie of a new session |
+/// | `POST /login/provider/link` | `token` from the mail | the same; 200 and what `GET /providers` has of it if it connected an account |
+/// | `GET /providers` | | 200: `providers`, the accounts there that log the user in |
+/// | `DELETE /providers/{id}` | | 204, and every other session has ended |
 ///
 /// What did not work is an `application/problem+json` whose `code` a program can compare: `log-in`, `login-again`,
-/// `refused`, `needs-code`, `code-refused`, `codes-stopped`, `needs-passkey`, `passkey-refused`, `too-many-passkeys`, `last-passkey`, `bad-name`, `not-set-up`, `bad-link`, `needs-link`, `bad-address`, `too-short`, `too-long`, `taken`, `too-many` (with `Retry-After`), `not-found`,
+/// `refused`, `needs-code`, `code-refused`, `codes-stopped`, `needs-passkey`, `passkey-refused`, `too-many-passkeys`, `last-passkey`, `no-visit`, `no-address`, `log-in-first`, `too-many-providers`, `provider-down`, `bad-name`, `not-set-up`, `bad-link`, `needs-link`, `bad-address`, `too-short`, `too-long`, `taken`, `too-many` (with `Retry-After`), `not-found`,
 /// `cross-site`, `bad-request`, `busy`, `unavailable`, `failed`.
 public struct AuthRoutes {
     /// Adds the routes under `prefix` (`/auth`). A hash may have to wait for its turn, so `app.timeout` should leave them
@@ -79,6 +87,11 @@ public struct AuthRoutes {
             Which.BeginPasskey,
             Which.AddPasskey,
             Which.RenamePasskey,
+            Which.StartLogin,
+            Which.StartConfirming,
+            Which.StartConnecting,
+            Which.ContinueVisit,
+            Which.FollowVisit,
         ];
         for (which in posts) {
             app.routeIn(group, Method.Post, pathOf(which), handler<S>(site.clone(), which)?)?;
@@ -93,6 +106,14 @@ public struct AuthRoutes {
         app.routeIn(group, Method.Put, "/passkeys/only", handler<S>(site.clone(), Which.OnlyPasskeys)?)?;
         app.routeIn(group, Method.Delete, "/passkeys/only", handler<S>(site.clone(), Which.AllowPassword)?)?;
         app.routeIn(group, Method.Get, "/passkeys.js", handler<S>(site.clone(), Which.PasskeyScript)?)?;
+        app.routeIn(group, Method.Get, pathOf(Which.Callback), handler<S>(site.clone(), Which.Callback)?)?;
+        app.routeIn(group, Method.Get, "/providers", handler<S>(site.clone(), Which.Identities)?)?;
+        app.routeIn(
+            group,
+            Method.Delete,
+            pathOf(Which.RemoveIdentity),
+            handler<S>(site.clone(), Which.RemoveIdentity)?,
+        )?;
         return app.routeIn(group, Method.Delete, "/sessions/{id}", handler<S>(site.clone(), Which.EndSession)?);
     }
 }
@@ -140,6 +161,14 @@ enum Which {
     OnlyPasskeys,
     AllowPassword,
     PasskeyScript,
+    StartLogin,
+    StartConfirming,
+    StartConnecting,
+    Callback,
+    ContinueVisit,
+    FollowVisit,
+    Identities,
+    RemoveIdentity,
 }
 
 fn pathOf(which: Which) -> StringView => match (which) {
@@ -178,6 +207,14 @@ fn pathOf(which: Which) -> StringView => match (which) {
     Which.OnlyPasskeys => "/passkeys/only",
     Which.AllowPassword => "/passkeys/only",
     Which.PasskeyScript => "/passkeys.js",
+    Which.StartLogin => "/login/provider/{name}",
+    Which.StartConfirming => "/confirm-login/provider/{name}",
+    Which.StartConnecting => "/providers/{entry}",
+    Which.Callback => "/login/provider/{name}/callback",
+    Which.ContinueVisit => "/login/provider/code",
+    Which.FollowVisit => "/login/provider/link",
+    Which.Identities => "/providers",
+    Which.RemoveIdentity => "/providers/{entry}",
 };
 
 /// Whether a route needs a session, which is looked at before the body is.
@@ -191,6 +228,10 @@ fn needsUser(which: Which) -> bool => match (which) {
     Which.AskPasskey => false,
     Which.PasskeyLogin => false,
     Which.PasskeyScript => false,
+    Which.StartLogin => false,
+    Which.Callback => false,
+    Which.ContinueVisit => false,
+    Which.FollowVisit => false,
     _ => true,
 };
 
@@ -212,6 +253,12 @@ fn needsBody(which: Which) -> bool => match (which) {
     Which.RemovePasskey => false,
     Which.AllowPassword => false,
     Which.PasskeyScript => false,
+    Which.StartLogin => false,
+    Which.StartConfirming => false,
+    Which.StartConnecting => false,
+    Which.Callback => false,
+    Which.Identities => false,
+    Which.RemoveIdentity => false,
     _ => true,
 };
 
@@ -276,7 +323,13 @@ impl<S: Send + Share> Handler<S> for FlowRoute {
             }
         }
         let client = site.client(ctx.connection(), request).mapErr(noMemory)?;
-        let call = Call { site: site, token: site.token(request), body: borrow body, client: borrow client };
+        let call = Call {
+            site: site,
+            token: site.token(request),
+            visit: site.visit(request),
+            body: borrow body,
+            client: borrow client,
+        };
         return match (this.which) {
             Which.SignUp => await call.signUp(exchange),
             Which.PasswordReset => await call.passwordReset(exchange),
@@ -313,6 +366,14 @@ impl<S: Send + Share> Handler<S> for FlowRoute {
             Which.OnlyPasskeys => await call.onlyPasskeys(exchange),
             Which.AllowPassword => await call.allowPassword(exchange),
             Which.PasskeyScript => await call.passkeyScript(exchange),
+            Which.StartLogin => await call.startLogin(ctx.param("name") ?? "", exchange),
+            Which.StartConfirming => await call.startConfirming(ctx.param("name") ?? "", exchange),
+            Which.StartConnecting => await call.startConnecting(ctx.param("entry") ?? "", exchange),
+            Which.Callback => await call.callback(ctx.param("name") ?? "", request.query(), exchange),
+            Which.ContinueVisit => await call.continueVisit(exchange),
+            Which.FollowVisit => await call.followVisit(exchange),
+            Which.Identities => await call.identities(exchange),
+            Which.RemoveIdentity => await call.removeIdentity(Id.parse(ctx.param("entry") ?? ""), exchange),
         };
     }
 }
@@ -331,6 +392,7 @@ fn isJson(request: borrow Request) -> bool {
 struct Call<region r> {
     site: borrow(r) AuthSite;
     token: StringView<r>;
+    visit: StringView<r>;
     body: borrow(r) JsonValue;
     client: borrow(r) Client;
 }
@@ -380,10 +442,10 @@ impl<region r> Call<r> {
     async fn choosePassword(borrow this, exchange: borrow mut Exchange) -> Result<void, HandlerError> {
         let link = this.text("token") ?? { return await lacks(exchange, "token"); };
         let password = this.text("password") ?? { return await lacks(exchange, "password"); };
-        // Not ignored when it is no `true` or `false`: whoever sent it believes that their passkeys are gone.
-        let drops = match (this.body.get("removePasskeys")) {
+        // Not ignored when it is no `true` or `false`: whoever sent it believes that the others are out.
+        let drops = match (this.body.get("removeOthers")) {
             Some(v) => v.asBool() ?? {
-                return await refuse(exchange, 400, "bad-request", "'removePasskeys' is true or false");
+                return await refuse(exchange, 400, "bad-request", "'removeOthers' is true or false");
             },
             null => false,
         };
@@ -425,7 +487,7 @@ impl<region r> Call<r> {
     async fn logout(borrow this, exchange: borrow mut Exchange) -> Result<void, HandlerError> {
         match (await this.site.auth().logout(this.token, this.client)) {
             Ok() => {
-                this.site.setCookie(exchange, "", 0)?;
+                this.site.setCookie(exchange, this.site.cookieName(), "", 0)?;
                 return await Reply.empty(exchange, Status.noContent());
             }
             // The cookie stays: without it the user could not try again, and the session would live on.
