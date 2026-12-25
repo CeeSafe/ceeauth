@@ -20,6 +20,7 @@ SQLite and PostgreSQL, and the HTTP part are there. Nobody outside has reviewed 
 
 - [Threat model](docs/threat-model.md): what is defended, and what is not yet
 - [Decisions](docs/decisions/README.md): the plan, and why it is so
+- [Reviewing ceeauth](docs/review-guide.md): for somebody who wants to look for mistakes in it, and how to report them
 
 ## Logging in
 
