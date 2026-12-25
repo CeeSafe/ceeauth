@@ -541,7 +541,8 @@ async function main() {
     await mallory.fill("provider-link", {});
     await mallory.says("Open the link in the browser that you began in");
     check("the mailed link does nothing in another browser", true);
-    await ann.go(first);
+    // In the page that waits for it, where only what is after the '#' changes.
+    await ann.js(`location.href = ${JSON.stringify(first)}`);
     await ann.fill("provider-link", {});
     await ann.at("/account");
     await ann.until(`document.getElementById("who").textContent === "ann@id.test"`);

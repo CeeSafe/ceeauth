@@ -247,6 +247,8 @@ const SCRIPT: StringView = """
     // The token of a link from a mail is after the '#', which no server sees. It leaves the address bar at once.
     const token = location.hash.slice(1);
     if (token) history.replaceState(null, "", location.pathname);
+    // A link that is opened where its page is open already does not load it again.
+    addEventListener("hashchange", () => { if (location.hash.length > 1) location.reload(); });
 
     function say(text) { $("message").textContent = text; }
 
