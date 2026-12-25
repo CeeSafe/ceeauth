@@ -298,6 +298,8 @@ async fn aUserHasTwentyPasskeys() -> Result<void, TestFailure> {
     // The switch, with which adding one takes no link, so no mail either but the one that tells of it.
     let yes = await w.says(AGAIN, h.token.view(), "-", "")?;
     let next = (await w.call("PUT /auth/passkeys/only", h.token.view(), yes.view())?).cookie()?;
+    // The oldest is listed first. Of two made in one millisecond, either can be.
+    let _ = w.ahead.get().fetchAdd(1);
     for (i in 1..21u32) {
         let asked = await w.call("POST /auth/passkeys/options", next.view(), "{}")?;
         if (i == 20) {
