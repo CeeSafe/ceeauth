@@ -187,7 +187,7 @@ async fn myIdea() -> Result<void, TestFailure> {
   `tools/store_race.py` does it with six processes, and kills some of them. **What needs an exact moment can still be
   missed:** a mistake in setting up a new SQLite file was there from the start, and showed itself when we tried this
   guide's steps on another machine.
-- **Every rule was broken on purpose:** `tools/mutate.py` makes 981 changes to the code, one at a time, and the tests
+- **Every rule was broken on purpose:** `tools/mutate.py` makes 984 changes to the code, one at a time, and the tests
   have to fail for each. That shows that a rule which we wrote is tested. **It says nothing of a rule that we forgot.**
 - **Failures:** tests run again with each allocation failing in turn, and with waits cancelled.
 - **Input:** tokens, passkeys and metadata are cut short at every byte and changed at random, a few thousand times.

@@ -77,6 +77,10 @@ that, and has run on Windows only, with its own sweep of failing allocations.
 `tools/mutate.py` has 142 mutations, 46 of them new here, and the tests catch every one. One was missed at first: no
 test had a stored hash cut to between 4 and 15 bytes, which `readPhc` refuses.
 
+**Refused logins are noted once a minute for each network address** (2026-12-25). Before, each refusal by a throttle was
+a row in the audit log, so whoever went on trying could fill the database. The line says that an address is kept
+waiting, not how often it tried.
+
 Two mistakes of others' and ours came up. `cl` compiles some async functions wrongly
 ([msvc-optimizer.md](../msvc-optimizer.md)), so `src/auth.cee` avoids the form that it does not get right. And the
 count that `endSessions` returns has expired rows in it, so `endOtherSessions` does not pass it on.

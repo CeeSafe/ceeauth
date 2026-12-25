@@ -541,6 +541,20 @@ async fn aResetKeepsPasskeysUnlessAsked() -> Result<void, TestFailure> {
     return Ok();
 }
 
+/// A wrong answer is noted, so there is no end of them for one who is logged in either.
+@test
+async fn newPasskeysHaveALimit() -> Result<void, TestFailure> {
+    let w = siteWorld()?;
+    let ann = await w.join("ann@x.org", LONG)?;
+    let c = borrow w.client;
+    for (n in 0..60u32) {
+        let r = ok(await w.auth.addPasskey(ann.view(), null, "Phone", "junk".bytes(), c))?;
+        Check.isTrue(r is PasskeyResult.Refused, "junk is no passkey")?;
+    }
+    let last = ok(await w.auth.addPasskey(ann.view(), null, "Phone", "junk".bytes(), c))?;
+    return Check.isTrue(last is PasskeyResult.Wait(2000), "and then it waits");
+}
+
 @test
 async fn questionsHaveALimit() -> Result<void, TestFailure> {
     let w = siteWorld()?;

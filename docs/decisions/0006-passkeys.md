@@ -228,6 +228,8 @@ the script, and the example.
   of it off.
 - The store checks more than the table of §2.3 says when a passkey is added: the session is still there and is the
   user's, and the link is theirs. What is refused uses up neither the link nor the challenge.
+- Adding a passkey counts with the other questions and answers of an address. A wrong one is noted, and had no limit at
+  first.
 - **A challenge for a login is not bound to a browser.** Whoever has the whole answer can use it once, from anywhere. To
   get one, somebody has to be in the page or in the connection already.
 - The origin that is given to `PasskeySite.create` has to be written as browsers write it: `https://x:443` is refused,

@@ -606,6 +606,45 @@ async fn oneLinkOpensOneSession() -> Result<void, TestFailure> {
     return Check.equalU64(1, done.load());
 }
 
+/// How many events there are. They are gone then.
+async fn takeEvents(w: borrow World) -> Result<u64, TestFailure> =>
+    kept(await w.auth.store().purgeEvents(9000000000000000));
+
+/// Whoever goes on trying could else fill the audit log.
+@test
+async fn refusedLoginsAreNotedOnceAMinute() -> Result<void, TestFailure> {
+    let w = world(0, 0)?;
+    for (n in 0..10u32) {
+        denied(await w.login("ann@x.org", "guess")?, "a wrong password is refused")?;
+    }
+    let _ = await takeEvents(borrow w)?;
+    for (n in 0..50u32) {
+        Check.isTrue(await w.login("ann@x.org", "guess")? is LoginResult.Wait(_), "it has to wait")?;
+    }
+    Check.equalU64(1, await takeEvents(borrow w)?)?;
+    // Another address has a line of its own.
+    let elsewhere = Client {
+        address: String.from("198.51.100.7").mapErr(memory)?,
+        device: String.create(),
+    };
+    for (n in 0..5u32) {
+        Check.isTrue(
+            ok(await w.auth.login("ann@x.org", "guess", null, borrow elsewhere))? is LoginResult.Wait(_),
+            "it has to wait",
+        )?;
+    }
+    Check.equalU64(1, await takeEvents(borrow w)?)?;
+    // A minute later there is another line. Two tries have come back by then.
+    w.pass(60000);
+    for (n in 0..2u32) {
+        denied(await w.login("ann@x.org", "guess")?, "and is looked at again")?;
+    }
+    for (n in 0..5u32) {
+        Check.isTrue(await w.login("ann@x.org", "guess")? is LoginResult.Wait(_), "it has to wait")?;
+    }
+    return Check.equalU64(3, await takeEvents(borrow w)?);
+}
+
 @test
 async fn aStolenSessionDoesNotHelpToGuess() -> Result<void, TestFailure> {
     let w = world(0, 0)?;

@@ -217,6 +217,10 @@ const RECOVERY_CODES: u32 = 10;
 /// At the so manyth wrong code in a row, the user is told that somebody has their password.
 const WRONG_CODES_TOLD: u32 = 5;
 
+/// How often it is noted that an address is refused at logging in. Each refusal would else be a row for whoever goes on
+/// trying.
+const REFUSALS_NOTED: Pace = Pace { intervalMs: 60000, burst: 1 };
+
 /// What `confirmEmail` did.
 @derive(Equal)
 public enum EmailResult {
@@ -1169,6 +1173,10 @@ impl Auth {
             return Ok(PasskeyResult.LoginAgain);
         }
         let called = passkeyName(name).mapErr(noMemory)? ?? { return Ok(PasskeyResult.BadName); };
+        let wait = await this.tryAddress("passkey", client, this.settings.passkeysByAddress, now)?;
+        if (wait > 0) {
+            return Ok(PasskeyResult.Wait(wait));
+        }
         let read: NewPasskey? = match (borrow this.passkeySetup) {
             Some(p) => p.reader.made(borrow p.site, answer).mapErr(noMemory)?,
             null => { return Ok(PasskeyResult.NotSetUp); }
@@ -2187,7 +2195,7 @@ impl Auth {
         if (wait == 0) {
             wait = await this.tryKey("login to", email, this.settings.loginsByAccount, now)?;
         }
-        if (wait > 0) {
+        if (wait > 0 && await this.tryKey("refusals of", client.address.view(), REFUSALS_NOTED, now)? == 0) {
             await this.note(EventKind.LoginThrottled, null, client, now);
         }
         return Ok(wait);

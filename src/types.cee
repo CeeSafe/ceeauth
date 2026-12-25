@@ -491,6 +491,7 @@ public enum EventKind {
     UserCreated,
     LoggedIn,
     LoginFailed,
+    /// Noted once a minute for each network address, however often it is refused.
     LoginThrottled,
     LoggedOut,
     SessionsRevoked,

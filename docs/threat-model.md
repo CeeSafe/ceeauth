@@ -80,7 +80,7 @@ device, and, for a user without a second factor, a mailbox that the attacker rea
 | A provider connected by a password thief, as a way in that lasts | it takes a recent login, and a link that was mailed to the user or a second factor; the user is told | built |
 | A provider connected by somebody who was in the account before a reset | the box that removes the passkeys removes these too | built |
 | Stolen database: other providers | there is who somebody is there, and no token. The secrets of a visit are not in it, only a digest | built |
-| Filling the audit log through a visit to a provider | starting one, and each answer or code that goes on with it, is throttled by address | built |
+| Filling the audit log without an account | what is refused is throttled by address before it is noted: logins, passkeys, and each answer or code after a provider. That an address is kept waiting is noted once a minute | built |
 | The site sending users elsewhere after a login | the page is the application's own, and no request names it | built |
 
 ## Known limits
@@ -104,6 +104,8 @@ device, and, for a user without a second factor, a mailbox that the attacker rea
   everybody's codes.
 - Somebody who has the password can stop the codes of the app within two hours. The user has been told by then, and
   their recovery codes work.
+- What a logged-in user does is noted each time, also when it is the same again and again, such as ending all other
+  sessions. `purgeEvents` removes what is old; an application that lets anybody sign up may want a limit of its own.
 - An audit event can be lost: it is written after what it tells of, and its failure stops nothing.
 - **ceetls, CeeSafe's TLS library, says it has had no outside review.** `ceeauth_passkey` checks signatures with it: a
   mistake there could let somebody in as anybody. An application without passkeys does not use it, unless it serves HTTPS
