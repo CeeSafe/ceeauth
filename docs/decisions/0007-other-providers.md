@@ -1,7 +1,7 @@
 # ceeauth ADR 0007 — Logging in with Google, Microsoft and others
 
-- Status: accepted by the owner 2026-12-25, with the first answer to each question in §6. Built (§7), but for the trial with
-  the real Google.
+- Status: accepted by the owner 2026-12-25, with the first answer to each question in §6. Built (§7), and tried with the
+  real Google.
 - Scope: the part of phase 5 of decision 0001 that lets users log in through another provider (OpenID Connect). Tokens
   for APIs (`ceeauth_jwt`) are in §2.10.
 
@@ -264,4 +264,9 @@ example with its buttons.
 | Real providers | on 2026-12-25, with a made-up client: the metadata of Google and Microsoft read over `ceetls_web`, and Google's refusal; a server with a certificate that is over was refused |
 | The tests | `tools/mutate.py` breaks each of these rules, for each store, in the package and in the routes |
 
-**Not tested:** a whole login with the real Google or Microsoft, which takes a client that the owner registers.
+**With the real Google,** by hand on 2026-12-25, in Chrome, with a client in testing mode that the owner registered, and the
+example with SQLite on `localhost`: a first login with the link by mail made the account and connected Google; after logging
+out, the next one took no mail.
+
+**Not tested:** a whole login with the real Microsoft, a company's Google accounts, and proving again who one is at the real
+Google.
