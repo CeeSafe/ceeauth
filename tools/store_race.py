@@ -35,6 +35,9 @@ def expect(what, wanted, got):
 
 class Files:
     """Databases that are files in a folder."""
+    # Turning on a new file's log went wrong once in 40 to 300 times, which twenty did not show.
+    new_ones = 300
+
     def __init__(self, folder):
         self.folder = folder
 
@@ -52,6 +55,8 @@ class Files:
 
 class Served:
     """Databases of a PostgreSQL server."""
+    new_ones = 20
+
     def __init__(self, server):
         self.server = server
 
@@ -78,11 +83,11 @@ NAMES = ("address", "session", "token", "try", "code", "recovery code", "guess",
 
 
 def races(databases, rounds):
-    for n in range(20):
+    for n in range(databases.new_ones):
         file = databases.new(f"m{n}")
         finish([start("migrate", file) for _ in range(PROCESSES)])
         expect("versions", [("4",)], databases.rows(file, "SELECT version FROM ceeauth_schema"))
-    print(f"{PROCESSES} processes migrate one new database, 20 times: ok")
+    print(f"{PROCESSES} processes migrate one new database, {databases.new_ones} times: ok")
 
     file = databases.new("race")
     finish([start("migrate", file)])

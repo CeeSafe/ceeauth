@@ -206,6 +206,9 @@ All of it is there: `ceeauth_sqlite`, `ceeauth_postgres`, `ceeauth_http`, the ex
 - **SQLite's writers of one process wait in line** for one connection (an `AsyncMutex`), and only those of other
   processes meet SQLite's own lock, where they sleep and try again. That answers the first consequence of §4 for a
   single process. A store gives up after 5 seconds of another process's writing, with `Unavailable`.
+- **`migrate` waits by itself for others who turn on a new file's log.** The engine waits for a lock everywhere but there:
+  when six programs started together on a new file, one of them was at times told "database is locked" at once, in one
+  round of 40 to 300 on Linux. Twenty rounds on Windows had not shown it. `store_race.py` now does 300.
 - **The engine reads `STRICT` and does not keep to it**: it puts text in an `INTEGER` column. So every column also has a
   `CHECK` of its type. The original SQLite would refuse such a value by itself.
 - **PostgreSQL's transactions are tried ten times and not five, and read by the indexes** (`enable_seqscan = off` for

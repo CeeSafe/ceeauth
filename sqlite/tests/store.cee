@@ -171,6 +171,27 @@ async fn aMigrationIsWholeOrNothingIn(place: borrow Place) -> Result<void, TestF
     return Ok();
 }
 
+/// Programs that start together on a new file: each waits for the others, also while one of them turns on the log.
+@test
+fn manyMigrateANewFile() -> Result<void, TestFailure> {
+    let place = Place.create()?;
+    return Async.run(manyMigrateANewFileIn(borrow place));
+}
+
+async fn manyMigrateANewFileIn(place: borrow Place) -> Result<void, TestFailure> {
+    for (round in 0..60u32) {
+        let path = await place.next()?;
+        let view = path.view();
+        await Async.scope(TestFailure.create("no memory for a task"), (s) => {
+            for (n in 0..6u32) {
+                s.spawnSend(async move () => done(await SqliteStore.migrate(view)));
+            }
+        })?;
+        let _ = done(await SqliteStore.open(view, 1))?;
+    }
+    return Ok();
+}
+
 @test
 fn migratingAgainChangesNothing() -> Result<void, TestFailure> {
     let place = Place.create()?;
@@ -353,7 +374,10 @@ async fn theTablesRefuseNonsenseIn(place: borrow Place) -> Result<void, TestFail
         Check.isFalse(await meddle(path.view(), refused[i])?, refused[i])?;
     }
     // And the same without the nonsense is taken.
-    for (sql in ["INSERT INTO ceeauth_identities VALUES (randomblob(16), zeroblob(16), 'good', '1', NULL, 0, NULL)", "INSERT INTO ceeauth_visits VALUES (randomblob(32), 'acme', 1, zeroblob(16), 0, 'i', '1', NULL, randomblob(32), 'a@x')"]) {
+    for (sql in [
+        "INSERT INTO ceeauth_identities VALUES (randomblob(16), zeroblob(16), 'good', '1', NULL, 0, NULL)",
+        "INSERT INTO ceeauth_visits VALUES (randomblob(32), 'acme', 1, zeroblob(16), 0, 'i', '1', NULL, randomblob(32), 'a@x')",
+    ]) {
         Check.isTrue(await meddle(path.view(), sql)?, sql)?;
     }
     return Ok();
@@ -380,10 +404,14 @@ async fn unknownValuesAreCorruptIn(place: borrow Place) -> Result<void, TestFail
     Check.isTrue((await store.organizationsOf(a)) is Err(StoreError.Corrupt), "organizationsOf")?;
     Check.isTrue((await store.setRole(org, a, Role.Admin, null)) is Err(StoreError.Corrupt), "setRole")?;
 
-    let event = "INSERT INTO ceeauth_events (at, kind, user_id, address) VALUES (1, 99, (SELECT id FROM ceeauth_users), '')";
+    let event =
+        "INSERT INTO ceeauth_events (at, kind, user_id, address) VALUES (1, 99, (SELECT id FROM ceeauth_users), '')";
     Check.isTrue(await meddle(path.view(), event)?, "an event of the future")?;
     Check.isTrue((await store.eventsOf(a, 9)) is Err(StoreError.Corrupt), "eventsOf")?;
-    Check.isTrue(await meddle(path.view(), "UPDATE ceeauth_events SET kind = 1, by_id = x'0102'")?, "an id that is short")?;
+    Check.isTrue(
+        await meddle(path.view(), "UPDATE ceeauth_events SET kind = 1, by_id = x'0102'")?,
+        "an id that is short",
+    )?;
     return Check.isTrue((await store.eventsOf(a, 9)) is Err(StoreError.Corrupt), "an id of two bytes");
 }
 
@@ -561,7 +589,10 @@ async fn aPasskeyIsWholeOrReportedIn(place: borrow Place) -> Result<void, TestFa
     let isNow = ok(await store.session(next, 2))?.isSome();
     let counter = (ok(await store.passkeysOf(a))?)[0].counter;
     if (on.isOk()) {
-        Check.isTrue(factor is Some(f) && f.codesLeft == 2 && !was && isNow && counter == 4, "what is reported is whole")?;
+        Check.isTrue(
+            factor is Some(f) && f.codesLeft == 2 && !was && isNow && counter == 4,
+            "what is reported is whole",
+        )?;
     } else {
         Check.isTrue(factor.isNull() && was && !isNow && counter == 0, "what failed is not there")?;
     }

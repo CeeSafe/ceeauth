@@ -25,13 +25,16 @@ public struct SqliteStore {
 /// How long to wait for another process that writes, in milliseconds.
 const PATIENCE: i64 = 5000;
 
+/// How long to sleep between two tries where SQLite does not wait itself, in milliseconds.
+const PAUSE: u32 = 10;
+
 impl SqliteStore {
     /// Makes the tables in the file at `path`, or brings them up to date: all of it, or nothing. The file is made if
     /// there is none. It is safe to call in several programs at once and when there is nothing to do, and it changes the
     /// file's journal to a write-ahead log. `open` never does any of this.
     public async fn migrate(path: StringView) -> Result<void, OpenError> => await Async.blocking(() => {
         let name = OsString.fromString(String.from(path).mapErr((e) => OpenError.OutOfMemory)?);
-        var c = Connection.openWaiting(name.view(), PATIENCE).mapErr(unopened)?;
+        var c = logged(name.view())?;
         return migrated(mut c);
     });
 

@@ -195,10 +195,29 @@ fn known(c: borrow mut Connection) -> Result<void, OpenError> {
     return if (version > ours) Err(OpenError.NewSchema(version)) else Ok();
 }
 
+/// A connection to the file at `name`, which has a write-ahead log from now on: that stays with the file. It cannot be
+/// turned on inside a transaction, and a program that finds another one doing it is told "locked" at once, without the
+/// wait that a transaction has. So the wait is here, and each try is a new connection.
+fn logged(name: OsStringView) -> Result<Connection, OpenError> {
+    var waited: i64 = 0;
+    loop {
+        var c = Connection.openWaiting(name, PATIENCE).mapErr(unopened)?;
+        match (c.executeScript("PRAGMA journal_mode = WAL")) {
+            Ok(_) => { return Ok(c); }
+            Err(SqliteError.Busy(text)) => {
+                if (waited >= PATIENCE) {
+                    return Err(unopened(SqliteError.Busy(text)));
+                }
+            }
+            Err(e) => { return Err(unopened(e)); }
+        }
+        Thread.sleep(PAUSE as u64);
+        waited += PAUSE as i64;
+    }
+}
+
 /// Takes the steps that the database has not been through, all of them or none.
 fn migrated(c: borrow mut Connection) -> Result<void, OpenError> {
-    // It stays with the file. It cannot be changed inside a transaction.
-    c.executeScript("PRAGMA journal_mode = WAL").mapErr(unopened)?;
     // Two programs that start together: the second waits here, and finds nothing left to do.
     c.executeScript("BEGIN IMMEDIATE").mapErr(unopened)?;
     match (stepped(c)) {
