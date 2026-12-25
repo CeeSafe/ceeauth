@@ -2,12 +2,12 @@
 
 Accounts, logins and sessions for [CeeSafe](https://ceesafe.github.io/CeeSafe/) applications.
 
-**Not ready to protect anything.** The login flows, a second factor, passkeys, stores on SQLite and PostgreSQL, and
-the HTTP part are there. Nobody outside has reviewed it.
+**Not ready to protect anything.** The login flows, a second factor, passkeys, logging in with other providers, stores on
+SQLite and PostgreSQL, and the HTTP part are there. Nobody outside has reviewed it.
 
 | Package | What it has now |
 |---|---|
-| `ceeauth` (this directory) | `Auth`: signing up, logging in, sessions, resetting a password, changing an address, codes from an authenticator app, passkeys; `User`, `Session`, `OneTimeToken`, `Event`; `Organization`, `Member`, `Invitation`; the storage interface `AuthStore`; `MemoryStore`, for tests and development |
+| `ceeauth` (this directory) | `Auth`: signing up, logging in, sessions, resetting a password, changing an address, codes from an authenticator app, passkeys, accounts at other providers; `User`, `Session`, `OneTimeToken`, `Event`; `Organization`, `Member`, `Invitation`; the storage interface `AuthStore`; `MemoryStore`, for tests and development |
 | [`conformance`](conformance) | the rules of `AuthStore` as checks for any store |
 | [`sqlite`](sqlite) | `SqliteStore`, which keeps it all in an SQLite file |
 | [`postgres`](postgres) | `PostgresStore`, which keeps it in a PostgreSQL database |
@@ -15,6 +15,7 @@ the HTTP part are there. Nobody outside has reviewed it.
 | [`example`](example) | an application with a page for every flow |
 | [`password`](password) | `Argon2Passwords`, the password hash for `Auth`; Argon2id (RFC 9106) |
 | [`passkey`](passkey) | `WebAuthn`, which reads what browsers send about passkeys and checks the signatures, with [ceetls](https://github.com/CeeSafe/ceetls) |
+| [`oidc`](oidc) | `Oidc`, which logs users in with Google, Microsoft and any other provider that has OpenID Connect |
 | [`tools`](tools) | `argon2_bench` times password hashing; `mutate.py` checks the tests; `store_race.py` runs a store in several processes, and kills them; `postgres.py` starts a PostgreSQL in Docker for the tests; `browser.mjs` checks the example in Chrome |
 
 - [Threat model](docs/threat-model.md): what is defended, and what is not yet
@@ -90,11 +91,41 @@ const r = await passkeys.logIn();                 // and offer(), add(name, toke
 if (r.ok) location.assign("/account"); else show(r.code);
 ```
 
+## Google, Microsoft and others
+
+A user can log in with an account at another provider, once the application knows it there. Register the application at the
+provider: it gives a client ID and a secret, and wants the address that browsers come back to, which is
+`https://app.example.com/auth/login/provider/google/callback`.
+
+```ceesafe
+var tls = TlsConfig.client()!;                                    // from ceetls_web
+tls.trustSystem()!;
+let network = Web.create(Box.create(TlsConnector.create(tls)!)!)!;  // from ceeauth_oidc
+
+var providers = Vector<OidcProvider>.create();
+providers.push(OidcProvider.google(clientId, clientSecret)!)!;    // or microsoft(tenant, …), or of(name, issuer, …)
+let place = "https://app.example.com/auth/login/provider";
+let auth = Auth.create(store, passwords, mailer, AuthSettings.defaults())!
+    .withProviders(Box.create(Oidc.create(providers, place, Box.create(network)!)!)!);
+```
+
+- **The first login takes a link by mail,** which is good only in the browser that began. What a provider says about an
+  address is not believed: that is how accounts are stolen ([decision 0007](docs/decisions/0007-other-providers.md)). From
+  then on it is one click.
+- A second factor is asked for after the provider too, and who only logs in with a passkey does not get in this way.
+- `startLogin` gives the address to send the browser to, and `returnFromProvider` takes what it brings back. With
+  `ceeauth_http`, a page sends `POST /auth/login/provider/google`, goes to the `address` in the answer, and the browser
+  comes back to `/provider?result=…` (`AuthSite.returningTo` for another page).
+- For Microsoft, take one company's tenant, or `OidcProvider.PERSONAL` for people's own accounts.
+- `ceetls_web` needs a newer `ceetls` than the libraries here ask for, and a program has one only: put it under `[patch]`,
+  as `example/ceesafe.toml` does. With `ceeauth_postgres`, `ceetls_tls` (`dir = "tls"`) goes there too.
+
 ## In an httpserver application
 
 On Linux or macOS, `cd example && ceesafec build && out/example accounts.db`, and open http://localhost:8080. It writes
 its mails on the terminal. With `CEEAUTH_KEY=$(openssl rand -hex 32)` before it, users can turn a second factor on.
-Passkeys work there too. `example/src/main.cee` has everything that an application does:
+Passkeys work there too, and other providers whose settings are in the environment: the first lines of
+`example/src/main.cee` name them. That file has everything that an application does:
 
 ```ceesafe
 await SqliteStore.migrate(path)?;                                 // when the program is installed or updated
@@ -132,7 +163,7 @@ ceesafec check && ceesafec fmt --check && ceesafec test
 (cd conformance && ceesafec test --sweep alloc && ceesafec test --sweep cancel)
 python3 tools/store_race.py sqlite                        # or postgres, which needs Docker
 (cd postgres && python3 ../tools/postgres.py ceesafec test)
-node tools/browser.mjs google-chrome example/out/example    # Node 22 or later, and openssl
+node tools/browser.mjs google-chrome example/out/example    # Node 22 or later, and openssl; its first lines say more
 python3 tools/mutate.py       # slow: builds the tests once for each mutation
 ```
 

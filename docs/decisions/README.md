@@ -11,4 +11,4 @@ the alternatives, the consequences, how it is tested, and the questions the owne
 | [0004](0004-http-and-stores.md) | Cookies, middleware and routes for httpserver; stores on SQLite and PostgreSQL | Accepted 2026-12-24; built (§7) |
 | [0005](0005-second-factor.md) | Codes from an authenticator app, and recovery codes | Accepted 2026-12-24; built (§7) |
 | [0006](0006-passkeys.md) | Passkeys, and a switch that makes the password no longer enough | Accepted 2026-12-24; built (§7) |
-| [0007](0007-other-providers.md) | Logging in with Google, Microsoft and others (OpenID Connect) | Accepted 2026-12-25; being built |
+| [0007](0007-other-providers.md) | Logging in with Google, Microsoft and others (OpenID Connect) | Accepted 2026-12-25; built (§7) |

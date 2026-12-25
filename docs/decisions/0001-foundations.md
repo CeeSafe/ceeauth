@@ -25,7 +25,7 @@ several small packages. The core depends on the standard library only.
 | `ceeauth_http` | cookies, CSRF and middleware for httpserver | 2 |
 | `ceeauth_sqlite`, `ceeauth_postgres` | stores | 2 |
 | `ceeauth_mfa`, `ceeauth_passkey` | TOTP and recovery codes; WebAuthn | 3, 4 |
-| `ceeauth_jwt`, `ceeauth_oidc` | tokens for APIs; login with other providers | 5 |
+| `ceeauth_oidc` | login with other providers. `ceeauth_jwt`, for tokens for APIs, was dropped (0007 §2.10) | 5 |
 
 SAML, LDAP, SCIM and being an identity provider are out of scope until somebody needs them.
 

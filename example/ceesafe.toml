@@ -9,10 +9,16 @@ polls = true                   # so that httpserver sees a request that computes
 [dependencies]
 ceeauth = { path = ".." }
 ceeauth_http = { path = "../http" }
+ceeauth_oidc = { path = "../oidc" }
 ceeauth_passkey = { path = "../passkey" }
 ceeauth_password = { path = "../password" }
 ceeauth_sqlite = { path = "../sqlite" }
 httpserver = { git = "https://github.com/CeeSafe/httpserver.git", rev = "8d2d09cdfae2a6f2cf67ae68c51148c100ca6f57" }
+ceetls_web = { git = "https://github.com/CeeSafe/ceetls.git", rev = "a4d75a3655c705cdff4c5b067faa6db60d26e04f", dir = "web" }
 web_core = { git = "https://github.com/CeeSafe/CeeSafe.Web.git", rev = "7cf72e0113f37737226ab3b99d5980c6bd178fa0", dir = "packages/web_core" }
 web_transport = { git = "https://github.com/CeeSafe/CeeSafe.Web.git", rev = "7cf72e0113f37737226ab3b99d5980c6bd178fa0", dir = "packages/web_transport" }
 web_http = { git = "https://github.com/CeeSafe/CeeSafe.Web.git", rev = "7cf72e0113f37737226ab3b99d5980c6bd178fa0", dir = "packages/web_http" }
+
+# One program has one ceetls. The libraries ask for the one that the PostgreSQL client has, and ceetls_web for its own.
+[patch]
+ceetls = { git = "https://github.com/CeeSafe/ceetls.git", rev = "a4d75a3655c705cdff4c5b067faa6db60d26e04f" }

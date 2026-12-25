@@ -7,6 +7,13 @@
 // It encrypts what is in the file about that, so it is kept somewhere else than the file, and kept: without it the codes
 // of everybody's app stop working.
 //
+// Users can log in with other providers whose settings are in the environment. At each of them, the address to come back to
+// is the origin and /auth/login/provider/NAME/callback:
+//
+//   GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET                            NAME is google
+//   MICROSOFT_CLIENT_ID, MICROSOFT_CLIENT_SECRET, MICROSOFT_TENANT    microsoft; without a tenant, for people's own accounts
+//   OIDC_ISSUER, OIDC_CLIENT_ID, OIDC_CLIENT_SECRET, OIDC_NAME        any other with OpenID Connect; without a name, oidc
+//
 // It sends no mail: it writes each one on the terminal, link and all. That is for trying it out. A link logs its holder
 // in, so a real `Mailer` hands it to a mail server and writes it nowhere else.
 import web_core;
@@ -15,9 +22,11 @@ import web_http;
 import httpserver;
 import ceeauth;
 import ceeauth_http;
+import ceeauth_oidc;
 import ceeauth_passkey;
 import ceeauth_password;
 import ceeauth_sqlite;
+import ceetls_web;
 
 const LOCAL: StringView = "http://localhost:8080";
 const PORT: u16 = 8080;
@@ -107,7 +116,10 @@ impl Mailer for Shown {
     }
 }
 
-struct St {}
+struct St {
+    /// The names of the other providers, as JSON.
+    providers: String;
+}
 
 /// Answers with a file that is in the program.
 enum Fixed {
@@ -127,6 +139,18 @@ impl Handler<St> for Fixed {
         Fixed.Script => await Reply.bytes(exchange, Status.ok(), "text/javascript; charset=utf-8", SCRIPT.bytes()),
         Fixed.Style => await Reply.bytes(exchange, Status.ok(), "text/css; charset=utf-8", STYLE.bytes()),
     };
+}
+
+/// The names of the other providers, for the page to make buttons of.
+struct Names {}
+
+impl Handler<St> for Names {
+    async fn handle(
+        borrow this,
+        ctx: borrow mut Context<St>,
+        request: borrow Request,
+        exchange: borrow mut Exchange,
+    ) -> Result<void, HandlerError> => await Reply.json(exchange, Status.ok(), ctx.state().providers.view().bytes());
 }
 
 /// Something of the application's own that only a user may see. The middleware has let nobody else come here.
@@ -165,6 +189,49 @@ fn die(m: StringView) -> never {
     Process.exit(1);
 }
 
+/// The providers whose settings are in the environment.
+fn providers() -> Vector<OidcProvider> {
+    var all = Vector<OidcProvider>.create();
+    if (setting("GOOGLE_CLIENT_ID") is Some(id)) {
+        all.push(OidcProvider.google(id, needed("GOOGLE_CLIENT_SECRET"))!)!;
+    }
+    if (setting("MICROSOFT_CLIENT_ID") is Some(id)) {
+        let tenant = setting("MICROSOFT_TENANT") ?? OidcProvider.PERSONAL;
+        all.push(OidcProvider.microsoft(tenant, id, needed("MICROSOFT_CLIENT_SECRET"))!)!;
+    }
+    if (setting("OIDC_ISSUER") is Some(issuer)) {
+        let name = setting("OIDC_NAME") ?? "oidc";
+        all.push(OidcProvider.of(name, issuer, needed("OIDC_CLIENT_ID"), needed("OIDC_CLIENT_SECRET"))!)!;
+    }
+    return all;
+}
+
+fn setting(name: StringView) -> StringView<static>? {
+    let value = Environment.variable(name) ?? { return null; };
+    return if (value.length > 0) Some(value) else null;
+}
+
+fn needed(name: StringView) -> StringView<static> => setting(name) ?? {
+    Console.writeErrorLine(name);
+    die("example: this is missing in the environment");
+};
+
+/// What `Auth` asks other providers with. The certificates that prove who they are come from the system.
+fn abroad(all: Vector<OidcProvider>, origin: StringView) -> Box<dyn Providers + Send + Share> {
+    var config = TlsConfig.client()!;
+    if (config.trustSystem().isErr()) {
+        die("example: this system has no certificates to trust");
+    }
+    let tls: Box<dyn Connector + Send + Share> = Box.create(TlsConnector.create(config)!)!;
+    let network: Box<dyn Network + Send + Share> = Box.create(Web.create(tls)!)!;
+    let place = String.format($"{origin}/auth/login/provider")!;
+    let made = match (Oidc.create(all, place.view(), network)) {
+        Ok(o) => o,
+        Err(_) => { die("example: a provider's name or issuer is not good"); },
+    };
+    return Box.create(made)!;
+}
+
 async fn opened(path: StringView) -> Result<SqliteStore, OpenError> {
     // A program with several processes does this once, before it starts them.
     await SqliteStore.migrate(path)?;
@@ -195,6 +262,10 @@ fn site(path: StringView, origin: StringView) -> Arc<AuthSite> {
         keys.push(SecretKey.parse(hex) ?? { die("example: CEEAUTH_KEY is not 64 hexadecimal digits"); })!;
         auth = auth.withSecondFactor(String.from("ceeauth example")!, keys);
     }
+    let others = providers();
+    if (others.length > 0) {
+        auth = auth.withProviders(abroad(others, origin));
+    }
     let made = match (AuthSite.create(auth, origin)) {
         Ok(s) => s,
         Err(SiteError.NotSecure) => { die("example: a site that is not on this machine has to be https"); },
@@ -209,7 +280,18 @@ fn boxed<H: Handler<St> + Send + Share>(handler: H) -> Result<Box<dyn Handler<St
 }
 
 fn application(site: borrow Arc<AuthSite>) -> Result<App<St>, RouteError> {
-    var app = App<St>.create(St {}, Limits.defaults())?;
+    var names = String.from("[").mapErr((e) => RouteError.OutOfMemory)?;
+    let known = providers();
+    for (i in 0..known.length) {
+        // `Oidc` takes no name that would have to be escaped.
+        let comma = if (i > 0) "," else "";
+        let name = known[i].name.view();
+        names.append(String.format($"{comma}\"{name}\"").mapErr((e) => RouteError.OutOfMemory)?.view()).mapErr(
+            (e) => RouteError.OutOfMemory,
+        )?;
+    }
+    names.append("]").mapErr((e) => RouteError.OutOfMemory)?;
+    var app = App<St>.create(St { providers: names }, Limits.defaults())?;
     // A script from elsewhere could do with a user's session whatever the user can.
     var headers = SecurityHeaders.defaults().mapErr((e) => RouteError.OutOfMemory)?;
     headers.set(
@@ -231,12 +313,14 @@ fn application(site: borrow Arc<AuthSite>) -> Result<App<St>, RouteError> {
         "/confirm-email",
         "/second-factor",
         "/add-passkey",
+        "/provider",
         "/account",
     ]) {
         app.get(path, boxed(Fixed.Page)?)?;
     }
     app.get("/app.js", boxed(Fixed.Script)?)?;
     app.get("/app.css", boxed(Fixed.Style)?)?;
+    app.get("/providers.json", boxed(Names {})?)?;
 
     AuthRoutes.mount<St>(mut app, "/auth", site.clone())?;
 

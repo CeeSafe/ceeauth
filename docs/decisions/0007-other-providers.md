@@ -1,6 +1,7 @@
 # ceeauth ADR 0007 — Logging in with Google, Microsoft and others
 
-- Status: accepted by the owner 2026-12-25, with the first answer to each question in §6. Being built.
+- Status: accepted by the owner 2026-12-25, with the first answer to each question in §6. Built (§7), but for the trial with
+  the real Google.
 - Scope: the part of phase 5 of decision 0001 that lets users log in through another provider (OpenID Connect). Tokens
   for APIs (`ceeauth_jwt`) are in §2.10.
 
@@ -213,3 +214,54 @@ The first answer to each is what §2 describes. The owner accepted all five on 2
 5. No `ceeauth_jwt` (§2.10), or do you want it all the same?
 
 For the trial with the real Google, the owner makes an OAuth client in Google's console. It can wait until the rest works.
+
+## 7 As built
+
+All of it is there: the flows in `ceeauth`, `ceeauth_oidc`, both databases (version 4 of their tables), the routes, and the
+example with its buttons.
+
+**What §2 does not say, or has otherwise:**
+
+- **A visit is good for 15 minutes until the browser is back, and then for an hour,** as long as the link in the mail. Its
+  cookie lasts for both together.
+- The store keeps the digest of the visit's token, and the user it is for. It never sees `state`, `nonce` or the secret of
+  PKCE.
+- **A user who turns a second factor on before they press the link** is not let in by it: the store looks again.
+- The user says who they are again at the provider with an account that is connected already. Another one is refused, and
+  not offered.
+- A user has ten connections at most (`AuthSettings.identitiesMost`).
+- A provider that says no address, or something that cannot be one, makes no account (`no-address`). The user signs up with
+  their address, and connects it from the account page. An address is not needed to log in with what is connected.
+- **For a fresh login** ceeauth sends `max_age=0`, and `prompt=login`, or `prompt=select_account` to Google, which has no
+  other. If the token has `auth_time`, it has to be from the last quarter of an hour.
+- The provider's name in addresses is lower-case letters, digits and hyphens, and neither `code` nor `link`, which are
+  routes.
+- A document that has a name twice is refused, since two readers may understand it in two ways. So is a token with `crit`.
+- A key without `alg` is good for the one algorithm of its kind. A token that names no key is taken if only one fits, and
+  two keys with one name are none.
+- No connection to a provider is kept open. One that the provider has just closed would lose a code, which is good once.
+- `http` is taken for `localhost` and `127.0.0.1` only, to try things out.
+- **Starting a visit is a `POST` that answers with the address,** and the page sends the browser there. The way back
+  answers 302 to one page of the application with `?result=`: `done`, `connected`, `mailed`, or the code of what went
+  wrong. The page is `/provider`, or what `AuthSite.returningTo` says.
+- New codes: `no-visit`, `no-address`, `log-in-first`, `too-many-providers`, `provider-down`.
+- The box after a reset says that it removes the other providers too, and its field is `removeOthers` now, which was
+  `removePasskeys`.
+- The change in the `ceetls` repository was more than one line: its other packages and its checks had to move along.
+- **An application with `ceetls_web` names its `ceetls` under `[patch]`.** The libraries here stay with the one that the
+  PostgreSQL client asks for. With a newer one, no program could have both.
+
+**Tested:**
+
+| What | How |
+|---|---|
+| Tokens | keys and tokens made by OpenSSL (Node); every claim wrong in turn, also at the edges of the times; cut short at every byte; 1000 random changes; other algorithms, forms of a signature and lengths of keys |
+| Metadata and keys | wrong in turn, cut short at every byte, changed at random; keys that come, go and have one name |
+| Each row of §2.4 and each step of §2.5, for all three stores | five rules more in `ceeauth_conformance`, 41 in all; eight callers at once |
+| The flows | a provider that says the victim's address, also when the victim presses the link; a mailbox thief before a second factor; a password thief who connects; every allocation failing |
+| Several processes | `tools/store_race.py`: six processes, one winner of each way back, connection and login |
+| A real browser | `tools/browser.mjs`, in Chrome, against `oidc-provider` 9, which somebody else wrote and which is certified: 14 checks |
+| Real providers | on 2026-12-25, with a made-up client: the metadata of Google and Microsoft read over `ceetls_web`, and Google's refusal; a server with a certificate that is over was refused |
+| The tests | `tools/mutate.py` breaks each of these rules, for each store, in the package and in the routes |
+
+**Not tested:** a whole login with the real Google or Microsoft, which takes a client that the owner registers.

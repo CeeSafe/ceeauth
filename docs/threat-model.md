@@ -73,7 +73,14 @@ device, and, for a user without a second factor, a mailbox that the attacker rea
 | A copy of a passkey | a counter that does not go up is refused and the user told. Most passkeys count nothing | built |
 | Stolen database: passkeys | there are public keys in it only | built |
 | The mailbox used to get past the switch | a reset does not log in, and does not remove passkeys then | built |
-| Taking an account through another provider | never joined by an unverified address | phase 5 |
+| Taking an account by having a provider say its address | what a provider says of an address is not believed: a link is mailed to it, and is good only in the browser that began ([decision 0007](decisions/0007-other-providers.md)) | built |
+| An answer of a provider that is another browser's, another provider's, or used before | `state`, `nonce` and PKCE come from a cookie of the browser; the issuer is compared; each step of a visit happens once, in a transaction | built |
+| A forged token of a provider, or one for another application | the signature is always checked, with keys that the provider publishes over TLS; the issuer, the audience, the times | built |
+| A provider used to get past a second factor, or the switch | the store asks for the code after a provider too, and lets nobody with the switch in | built |
+| A provider connected by a password thief, as a way in that lasts | it takes a recent login, and a link that was mailed to the user or a second factor; the user is told | built |
+| A provider connected by somebody who was in the account before a reset | the box that removes the passkeys removes these too | built |
+| Stolen database: other providers | there is who somebody is there, and no token. The secrets of a visit are not in it, only a digest | built |
+| The site sending users elsewhere after a login | the page is the application's own, and no request names it | built |
 
 ## Known limits
 
@@ -100,6 +107,13 @@ device, and, for a user without a second factor, a mailbox that the attacker rea
 - **ceetls, CeeSafe's TLS library, says it has had no outside review.** `ceeauth_passkey` checks signatures with it: a
   mistake there could let somebody in as anybody. An application without passkeys does not use it, unless it serves HTTPS
   with it.
+- **Whoever gets into a user's account at a connected provider is in here too,** unless the user has a second factor. Being
+  logged out or removed there does not end a session here.
+- With providers, `ceetls` also decides who is Google, if the application gives `Web` its connector: a mistake there could
+  let a false server answer for a provider.
+- A provider knows when each of its users logs in here.
+- For Google, proving again who one is shows only that the browser is still logged in there: its tokens do not say when
+  the user last gave a password.
 - Somebody who keeps trying an account from many addresses keeps password logins to it waiting (decision 0003 §4).
 - How long the answer to a login takes shows a little of the store's work, and of hashes that were made at another cost.
 - A script that runs in one of the site's own pages can do what the user can. ceeauth cannot see that; the application

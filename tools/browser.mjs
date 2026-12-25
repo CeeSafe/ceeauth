@@ -7,6 +7,9 @@
 //   https://evil.test:8443         another site
 //   https://app.site.test:8444     the example's host with another server, whose pages passkeys are given to
 //
+// Logging in with another provider is checked against one that somebody else wrote, if OIDC_PROVIDER says where its
+// `lib/index.js` is, after `npm install oidc-provider@9` in a folder of its own. It listens on http://localhost:9000.
+//
 // usage: node tools/browser.mjs <chrome> <example> [its arguments before the file]
 //        node tools/browser.mjs google-chrome example/out/example
 import { spawn, execFileSync } from "node:child_process";
@@ -14,6 +17,7 @@ import { createHmac, randomBytes } from "node:crypto";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { pathToFileURL } from "node:url";
 import http from "node:http";
 import https from "node:https";
 
@@ -45,6 +49,22 @@ let said = "";
 const file = `/tmp/ceeauth-browser-${process.pid}.db`;
 // WSLENV: for an example that runs in WSL, which hands on what this names.
 const env = { ...process.env, CEEAUTH_KEY: randomBytes(32).toString("hex"), WSLENV: "CEEAUTH_KEY" };
+const ACME = "http://localhost:9000";
+let provider = null;
+if (process.env.OIDC_PROVIDER) {
+  const { default: Provider } = await import(pathToFileURL(process.env.OIDC_PROVIDER));
+  const secret = randomBytes(32).toString("hex");
+  Object.assign(env, { OIDC_NAME: "acme", OIDC_ISSUER: ACME, OIDC_CLIENT_ID: "example", OIDC_CLIENT_SECRET: secret,
+    WSLENV: "CEEAUTH_KEY:OIDC_NAME:OIDC_ISSUER:OIDC_CLIENT_ID:OIDC_CLIENT_SECRET" });
+  provider = new Provider(ACME, {
+    clients: [{ client_id: "example", client_secret: secret, redirect_uris: [`${SITE}/auth/login/provider/acme/callback`] }],
+    // Whoever logs in as `NAME=ADDRESS` has that address there: a provider can say any.
+    findAccount: (_, id) => ({ accountId: id, claims: () => ({ sub: id, email: id.split("=").at(-1), email_verified: true }) }),
+    claims: { openid: ["sub"], email: ["email", "email_verified"] },
+    conformIdTokenClaims: false,
+    pkce: { required: () => true },
+  }).listen(Number(process.env.OIDC_LISTEN ?? 9000), "127.0.0.1"); // another one where something else hands port 9000 on
+}
 const example = spawn(command[0], [...command.slice(1), file, SITE], { env });
 example.stdout.on("data", (d) => (said += d));
 example.stderr.on("data", (d) => (said += d));
@@ -220,6 +240,22 @@ async function relayed(page, change = {}) {
   const answer = await page.js(`navigator.credentials.get({ publicKey:
     PublicKeyCredential.parseRequestOptionsFromJSON(${JSON.stringify(question)}) }).then((c) => c.toJSON(), (e) => e.name)`);
   return typeof answer === "string" ? answer : relay("/auth/login/passkey", { answer });
+}
+
+/** Logs in at the provider as `name`, which is open in `page`, and agrees to what it asks. */
+async function atProvider(page, name) {
+  await page.until(`location.origin === "${ACME}" && document.querySelector("input[name=login]")`, "the provider's login");
+  await page.js(`(() => { document.querySelector("input[name=login]").value = ${JSON.stringify(name)};
+    document.querySelector("input[name=password]").value = "x"; document.querySelector("button").click(); })()`);
+  await page.until(`location.origin === "${SITE}" || document.querySelector("input[value=consent]")`, "the provider's question");
+  await page.js(`document.querySelector("input[value=consent]")?.form.querySelector("button").click()`);
+}
+
+/** Presses the button with `text` in the element `place`. */
+async function press(page, place, text) {
+  const button = `[...document.querySelectorAll("#${place} button")].find((b) => b.textContent.includes(${JSON.stringify(text)}))`;
+  await page.until(`!!${button}`, text);
+  await page.js(`${button}.click()`);
 }
 
 async function main() {
@@ -483,6 +519,104 @@ async function main() {
   await sleep(300);
   check("a reset removes the passkeys if the user says so", (await sue.js(`fetch("/auth/passkeys").then((r) => r.json()).then((r) => r.passkeys.length)`)) === 0);
 
+  // ---- Other providers
+  if (provider) {
+    network = "192.0.2.40";
+    const mailbox = "Look at your mailbox";
+    const ann = await browser(), mallory = await browser(), bob = await browser();
+    await ann.go(`${SITE}/log-in`);
+    await press(ann, "provider-log-in", "acme");
+    await atProvider(ann, "ann@id.test");
+    await ann.says(mailbox);
+    check("a first login with a provider makes nobody a user yet",
+      (await ann.js(`fetch("/auth/session").then((r) => r.status)`)) === 401);
+    check("the provider's code leaves the address bar", (await ann.js("location.href")) === `${SITE}/provider`);
+    const came = requests.findLast((r) => r.url.startsWith("/auth/login/provider/acme/callback?"));
+    check("the browser says that the way back is from another site, and has its cookie",
+      came.headers["sec-fetch-site"] === "cross-site" && /__Host-visit=/.test(came.headers.cookie), came);
+    const visit = (await ann.cookies()).find((c) => c.name === "__Host-visit");
+    check("the visit's cookie is __Host-, Secure, HttpOnly and Lax", visit.secure && visit.httpOnly && visit.sameSite === "Lax", visit);
+    const first = await link("ann@id.test", "/provider");
+    await mallory.go(first);
+    await mallory.fill("provider-link", {});
+    await mallory.says("Open the link in the browser that you began in");
+    check("the mailed link does nothing in another browser", true);
+    await ann.go(first);
+    await ann.fill("provider-link", {});
+    await ann.at("/account");
+    await ann.until(`document.getElementById("who").textContent === "ann@id.test"`);
+    await ann.until(`document.querySelector("#providers li")?.textContent.startsWith("acme, ann@id.test")`, "the provider");
+    check("and in the same it makes an account", true);
+
+    await ann.js(`document.getElementById("log-out").click()`);
+    await ann.at("/");
+    await ann.go(`${SITE}/log-in`);
+    await press(ann, "provider-log-in", "acme");
+    await ann.at("/account");
+    check("the next login takes one click", (await ann.cookies()).filter((c) => c.domain === "app.site.test").map((c) => c.name).join() === "__Host-session");
+    await press(ann, "provider-again", "acme");
+    await atProvider(ann, "ann@id.test");
+    await ann.at("/account");
+    check("a user proves again who they are, and the provider asks them", true);
+
+    await ann.fill("factor-link", {});
+    await ann.says("a mail with a link is on its way");
+    await ann.go(await link("ann@id.test", "/second-factor"));
+    await ann.fill("begin-factor", {});
+    await ann.until(`document.getElementById("secret").textContent.length === 32`, "the secret");
+    await ann.fill("confirm-factor", { code: code(await ann.js(`document.getElementById("secret").textContent`)) });
+    await ann.until(`document.querySelectorAll("#codes li").length === 10`, "ten codes");
+    const own = await ann.js(`document.querySelector("#codes li").textContent`);
+    await ann.js(`fetch("/auth/logout", { method: "POST" })`);
+    await ann.go(`${SITE}/log-in`);
+    await press(ann, "provider-log-in", "acme");
+    await ann.at("/provider");
+    await ann.says("Now the code from your app");
+    await ann.fill("provider-code", { code: "123" });
+    await ann.says("That code is not right");
+    await ann.fill("provider-code", { code: own });
+    await ann.at("/account");
+    check("a second factor is asked for after the provider too", true);
+
+    await signUp(bob, "bob@site.test");
+    await mallory.go(`${SITE}/log-in`);
+    await press(mallory, "provider-log-in", "acme");
+    await atProvider(mallory, "mallory=bob@site.test");
+    await mallory.says(mailbox);
+    await bob.go(await link("bob@site.test", "/provider"));
+    await bob.fill("provider-link", {});
+    await bob.says("Open the link in the browser that you began in");
+    await mallory.go(`${SITE}/account`);
+    await mallory.at("/log-in");
+    await bob.go(`${SITE}/account`);
+    check("who has a provider say another's address gets nowhere, also when the other presses the link",
+      (await bob.js(`fetch("/auth/providers").then((r) => r.json()).then((r) => r.providers.length)`)) === 0);
+
+    await press(bob, "provider-connect", "acme");
+    await atProvider(bob, "bob@id.test");
+    await bob.says(mailbox);
+    await bob.go(await link("bob@site.test", "/provider"));
+    await bob.fill("provider-link", {});
+    await bob.at("/account");
+    await bob.until(`document.querySelector("#providers li")?.textContent.startsWith("acme, bob@id.test")`, "the provider");
+    check("a user connects a provider that has another address, with a link to the one here", true);
+    await press(bob, "providers", "Remove");
+    await bob.until(`document.querySelectorAll("#providers li").length === 0`, "no provider");
+    check("and removes it", true);
+
+    const eve = await browser();
+    await eve.go(`${SITE}/log-in`);
+    await press(eve, "provider-log-in", "acme");
+    await eve.until(`document.querySelector('a[href*="abort"]')`, "the way out");
+    await eve.js(`document.querySelector('a[href*="abort"]').click()`);
+    await eve.at("/provider");
+    await eve.says("The provider did not let you in");
+    check("who says no at the provider is told so", true);
+    check("no code of the provider was in a Referer", !requests.some((r) => /[?&](code|state)=/.test(r.headers.referer ?? "")));
+  } else {
+    console.log("--  NOT CHECKED: other providers, since OIDC_PROVIDER is not set");
+  }
+
   // ---- Other sites. `phone` is logged in.
   const alive = async () => phone.js(`location.origin === "${SITE}" ? fetch("/auth/session").then((r) => r.status) : 0`);
   for (const [name, from, sent] of [["a sibling subdomain", SIBLING, "same-site"], ["another site", STRANGER, "cross-site"]]) {
@@ -542,6 +676,8 @@ proxy.closeAllConnections();
 proxy.close();
 twin.closeAllConnections();
 twin.close();
+provider?.closeAllConnections();
+provider?.close();
 await sleep(500);
 try { rmSync(folder, { recursive: true, force: true, maxRetries: 10 }); } catch { console.error(`left behind: ${folder}`); }
 process.exit(failed);

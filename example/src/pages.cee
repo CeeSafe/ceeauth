@@ -37,6 +37,7 @@ const PAGE: StringView = """
         <button>Log in</button>
       </form>
       <p class="passkeys" hidden><button id="passkey-log-in" type="button">Log in with a passkey</button></p>
+      <p id="provider-log-in"></p>
       <p><a href="/forgot">Forgot your password?</a></p>
     </section>
 
@@ -101,6 +102,17 @@ const PAGE: StringView = """
       </form>
     </section>
 
+    <section data-path="/provider" hidden>
+      <h2>Log in with another provider</h2>
+      <form id="provider-link" hidden><button>Yes, it is me</button></form>
+      <form id="provider-code" hidden>
+        <label>Code from your app, or a recovery code
+          <input name="code" autocomplete="one-time-code" autocapitalize="characters" spellcheck="false" required></label>
+        <button>Go on</button>
+      </form>
+      <p><a href="/">Back to the start</a></p>
+    </section>
+
     <section data-path="/account" hidden>
       <h2>Your account</h2>
       <p>You are <strong id="who"></strong>. <button id="log-out" type="button">Log out</button></p>
@@ -137,6 +149,13 @@ const PAGE: StringView = """
       </div>
       <ul id="only-codes"></ul>
 
+      <div id="outside" hidden>
+        <h3>Other providers</h3>
+        <p>An account at one of these logs you in here.</p>
+        <ul id="providers"></ul>
+        <p id="provider-connect"></p>
+      </div>
+
       <h3>Change your address</h3>
       <div id="with-link">
         <p>It begins with a link to the address you have now.</p>
@@ -165,6 +184,7 @@ const PAGE: StringView = """
           <input name="code" autocomplete="one-time-code" autocapitalize="characters" spellcheck="false"></label>
         <button value="go">Go on</button>
         <button id="again-passkey" type="button" class="passkeys" hidden>Use a passkey</button>
+        <p id="provider-again"></p>
       </form>
     </dialog>
     </main>
@@ -215,6 +235,11 @@ const SCRIPT: StringView = """
       "too-long": "That password is too long.",
       "taken": "Another account has that address now.",
       "log-in": "Log in first.",
+      "no-visit": "Open the link in the browser that you began in, and within an hour. Otherwise begin again.",
+      "no-address": "The provider does not say your address. Sign up with it, and connect the provider on your account's page.",
+      "log-in-first": "Log in as you always do, and connect the provider on your account's page.",
+      "too-many-providers": "You have as many providers as you may. Remove one first.",
+      "provider-down": "The provider does not answer. Try again later, or have a link sent to you.",
       "busy": "Too many people are logging in. Try again in a moment.",
       "unavailable": "That does not work at the moment. Try again later.",
     };
@@ -346,6 +371,60 @@ const SCRIPT: StringView = """
       showCodes("codes", r.codes);
       $("recovery").hidden = false;
     }));
+
+    // ---- Other providers
+
+    const titles = { google: "Google", microsoft: "Microsoft" };
+    const title = (name) => titles[name] ?? name;
+
+    // Sends the browser to a provider, to come back to /provider.
+    async function travel(path) {
+      say("");
+      const r = await call("POST", path);
+      if (r.ok) location.assign(r.value.address); else say(r.text);
+    }
+
+    async function showProviders() {
+      const known = await (await fetch("/providers.json")).json();
+      const buttons = (names, text, path) => names.map((name) => button(text + title(name), () => travel(path + name)));
+      $("provider-log-in").replaceChildren(...buttons(known, "Log in with ", "/login/provider/"));
+      if (location.pathname !== "/account") return;
+      const r = await call("GET", "/providers");
+      if (!r.ok) return say(r.text);
+      const own = r.value.providers;
+      $("outside").hidden = !known.length && !own.length;
+      $("provider-connect").replaceChildren(...buttons(known, "Connect ", "/providers/"));
+      $("provider-again").replaceChildren(...buttons(known.filter((name) => own.some((p) => p.provider === name)),
+        "Log in again with ", "/confirm-login/provider/"));
+      $("providers").replaceChildren(...own.map((p) => {
+        const item = document.createElement("li");
+        const used = p.usedAt ? "last used " + new Date(p.usedAt).toLocaleString() : "never used";
+        item.textContent = `${title(p.provider ?? p.issuer)}, ${p.email ?? "without an address"}, ${used} `;
+        item.append(button("Remove", async () => {
+          const done = await call("DELETE", "/providers/" + p.id);
+          say(done.ok ? "It is removed, and you are logged out everywhere else." : done.text);
+          showProviders();
+          showSessions();
+        }));
+        return item;
+      }));
+    }
+
+    const back = () => location.replace("/account");
+    onSubmit("provider-link", () => send("/login/provider/link", { token }, back));
+    onSubmit("provider-code", (f) => send("/login/provider/code", f, back));
+
+    // What came of a visit, once the browser is back.
+    function arrive(result) {
+      history.replaceState(null, "", location.pathname);
+      if (token) return $("provider-link").hidden = false;
+      if (result === "done" || result === "connected") return back();
+      if (result === "mailed") return say("Look at your mailbox: a mail is on its way to the address that the provider has.");
+      $("provider-code").hidden = result !== "needs-code" && result !== "needs-passkey";
+      const other = { "taken": "Somebody logs in with this account of the provider already.",
+        "refused": "The provider did not let you in, or it was too long ago. Begin again.", "too-many": "Too many tries. Wait a while." };
+      if (result) say(other[result] ?? sentence(result));
+    }
 
     // ---- Passkeys
 
@@ -520,8 +599,11 @@ const SCRIPT: StringView = """
           showSessions();
           showFactor();
           showPasskeys();
+          showProviders();
         }
       }
+      if (path === "/log-in") showProviders();
+      if (path === "/provider") arrive(new URLSearchParams(location.search).get("result"));
       if (path === "/choose-password") {
         const r = await call("POST", "/password/check", { token });
         if (!r.ok) return say(r.text);
