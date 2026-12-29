@@ -77,3 +77,8 @@ run code in a sandbox. The specification is embedded in `ceesafec`, so its answe
 - Some keywords read like names (`type`, `move`, `in`, `static`, `yield`); async code uses `AsyncConsole`, not `Console`.
 
 <!--CEESAFE END-->
+
+# Project rules
+
+- Run the full test suite once, on the new code only. Do not run it on the old code first, as a baseline or to show that a
+  new test fails there. If a test fails and it is unclear whether the change caused it, run only that test on the old code.
